@@ -8300,6 +8300,23 @@ fn input_tokens_from_usage(usage: Option<&serde_json::Value>) -> Option<u64> {
         .and_then(serde_json::Value::as_u64)
 }
 
+/// Estimate a request history while counting system-role prompt blocks.
+///
+/// `compact::estimate_rich_messages_tokens` intentionally ignores system
+/// messages because normal provider adapters move them to a separate system
+/// field. The no-usage preflight needs a conservative estimate of the complete
+/// request, so this private copy treats those blocks as user text without
+/// changing the caller's history.
+fn estimate_request_history_tokens(request_history: &[RichMessage]) -> i64 {
+    let mut countable = request_history.to_vec();
+    for message in &mut countable {
+        if message.role == "system" {
+            message.role = "user".into();
+        }
+    }
+    compact::estimate_rich_messages_tokens(&countable)
+}
+
 /// Tokens the model is actually holding in context right now.
 ///
 /// This is the figure the auto-compact threshold and the context panel must
@@ -8313,10 +8330,15 @@ fn input_tokens_from_usage(usage: Option<&serde_json::Value>) -> Option<u64> {
 /// `cached_tokens`/`prompt_tokens_details.cached_tokens`, which
 /// [`attachments::token_count_from_usage`] already knows how to read.
 ///
-/// When the provider reported no usage at all (a resumed session before its
-/// first turn, or a wire that omits it), fall back to the local estimator rather
-/// than reporting zero, which would suppress compaction entirely.
-fn context_tokens_in_use(registry: &ToolRegistry, conversation: &[RichMessage]) -> i64 {
+/// When the provider reported no usable usage (a fresh or resumed session before
+/// its first turn, a zero-only usage object, or a wire that omits it), estimate
+/// the complete request history, including request-only system/context prompt
+/// blocks and the deferred-tool catalog, rather than suppressing compaction.
+fn context_tokens_in_use(
+    registry: &ToolRegistry,
+    conversation: &[RichMessage],
+    provider: api::ProviderKind,
+) -> i64 {
     let Some(tokens) = registry
         .last_usage
         .as_ref()
@@ -8324,7 +8346,16 @@ fn context_tokens_in_use(registry: &ToolRegistry, conversation: &[RichMessage]) 
         .filter(|tokens| *tokens > 0)
         .map(|tokens| i64::try_from(tokens).unwrap_or(i64::MAX))
     else {
-        return compact::estimate_rich_messages_tokens(conversation);
+        // With no provider usage yet (fresh or resumed sessions), count the
+        // request-only prompt and context that `request_history` adds after the
+        // transcript estimate. The token estimator intentionally ignores
+        // system-role messages, so treat those prompt blocks as ordinary text
+        // for this conservative estimate only.
+        let mut request = registry.request_history(conversation);
+        if registry.search_enabled {
+            tool_discovery::insert_catalog(&mut request, &registry.search_pool, provider);
+        }
+        return estimate_request_history_tokens(&request);
     };
     // `tokenCountWithEstimation` (`tokens.ts:214-261`, the input
     // `autoCompact.ts:225` reads) is the newest response's full context PLUS a
@@ -22738,7 +22769,8 @@ fn ask_rich(
                 &compact::TIME_BASED_MC_CONFIG_DEFAULTS,
             );
             let auto_compact_enabled = compact::is_auto_compact_enabled_for_process();
-            let estimated_tokens = context_tokens_in_use(registry, &conversation); // `autoCompactIfNeeded`'s decision (`autoCompact.ts:241-285`): the
+            let estimated_tokens =
+                context_tokens_in_use(registry, &conversation, client.provider()); // `autoCompactIfNeeded`'s decision (`autoCompact.ts:241-285`): the
             // recursion guards, the reactive-only / context-collapse
             // suppressions, the threshold compare and the circuit breaker all
             // live in `compact`. This build is the external one, so every
@@ -23075,7 +23107,7 @@ fn ask_rich(
                         {
                             let _ = ptl.token_gap;
                             let pre_tokens = ptl.counts.actual_tokens.map_or_else(
-                                || context_tokens_in_use(registry, &conversation).max(0) as u64,
+                                || estimate_request_history_tokens(&request_history).max(0) as u64,
                                 |tokens| tokens,
                             );
                             if try_auto_compact_in_turn(
@@ -24879,12 +24911,9 @@ mod command_queue_turn_tests {
         }
     }
 
-    /// `context_tokens_in_use` must be `tokenCountWithEstimation`: the last
-    /// response's usage plus an estimate of everything appended after it
-    /// (`tokens.ts:214-261`, the figure `autoCompact.ts:225` compares). Returning
-    /// the usage alone let the proactive check run against the previous
-    /// request's context, so a turn whose prompt/attachments pushed it over the
-    /// threshold was sent before compaction was considered.
+    /// `context_tokens_in_use` uses `tokenCountWithEstimation` after a provider
+    /// response, and estimates the complete request before the first usable
+    /// usage value (`tokens.ts:214-261`, the figure `autoCompact.ts:225` compares).
     #[test]
     fn context_tokens_in_use_estimates_the_tail_after_the_last_response() {
         let dir = tempfile::tempdir().unwrap();
@@ -24902,8 +24931,26 @@ mod command_queue_turn_tests {
         // No reported usage: the whole conversation is estimated.
         registry.last_usage = None;
         assert_eq!(
-            context_tokens_in_use(&registry, &conversation),
+            context_tokens_in_use(&registry, &conversation, api::ProviderKind::Anthropic),
             compact::estimate_rich_messages_tokens(&conversation)
+        );
+
+        registry.default_prompt = Some(DefaultPrompt {
+            input: system_prompt::PromptInput::default(),
+            index: None,
+            environment: None,
+        });
+        registry.default_prompt_append = Some("project instruction ".repeat(4_000));
+        let request = registry.request_history(&conversation);
+        let request_tokens = estimate_request_history_tokens(&request);
+        assert!(
+            request_tokens > compact::estimate_rich_messages_tokens(&conversation),
+            "the request-only system prompt must contribute to the no-usage estimate"
+        );
+        assert_eq!(
+            context_tokens_in_use(&registry, &conversation, api::ProviderKind::Anthropic),
+            request_tokens,
+            "the first request estimate must include system prompt and appended instructions"
         );
 
         // With usage, the estimate covers only the messages after the last
@@ -24916,9 +24963,147 @@ mod command_queue_turn_tests {
         let tail = compact::estimate_rich_messages_tokens(&conversation[2..]);
         assert!(tail > 0, "the new prompt must contribute tokens");
         assert_eq!(
-            context_tokens_in_use(&registry, &conversation),
+            context_tokens_in_use(&registry, &conversation, api::ProviderKind::Anthropic),
             1_600 + tail,
             "the tail after the last response must be estimated on top of usage"
+        );
+    }
+
+    #[test]
+    fn context_preflight_counts_prompt_and_catalog_without_mutating_or_double_counting() {
+        let dir = tempfile::tempdir().unwrap();
+        let _cwd = crate::test_support::CwdGuard::enter(dir.path());
+        let _env = crate::test_support::EnvGuard::new(&[
+            "NODE_ENV",
+            "CODENESS_CONFIG_DIR",
+            "CLAUDE_CONFIG_DIR",
+            "CLAUDE_CODE_DISABLE_CLAUDE_MDS",
+            "CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS",
+            "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD",
+        ]);
+        unsafe {
+            std::env::set_var("NODE_ENV", "development");
+            std::env::set_var("CODENESS_CONFIG_DIR", dir.path().join("codeness-home"));
+            std::env::set_var("CLAUDE_CONFIG_DIR", dir.path().join("claude-home"));
+            std::env::set_var("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "");
+            std::env::set_var("CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS", "true");
+            std::env::set_var("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", "");
+        }
+        std::fs::write(
+            dir.path().join("CLAUDE.md"),
+            format!("project-context-only {}", "memory ".repeat(3_000)),
+        )
+        .unwrap();
+        let options = Options::try_parse_from(["codeness"]).unwrap();
+        let previous_sources = config::allowed_setting_sources();
+        config::set_allowed_setting_sources(&[config::SettingSource::Project]);
+        let loaded_context_result = context::ConversationContext::load(&options, false, &|| false);
+        config::set_allowed_setting_sources(&previous_sources);
+        let loaded_context = loaded_context_result.expect("isolated project context loads");
+        let mut registry = test_registry(dir.path());
+        registry.default_prompt = Some(DefaultPrompt {
+            input: system_prompt::PromptInput::default(),
+            index: None,
+            environment: None,
+        });
+        registry.default_prompt_append = Some("system-only ".repeat(1_000));
+        registry.context = loaded_context;
+        registry.search_enabled = true;
+        registry.search_pool = vec![tools::tool_search::SearchableTool::new(
+            "mcp__fixture__deferred",
+            "catalog-only description",
+        )];
+        let conversation = vec![RichMessage::user("prompt")];
+        let original = serde_json::to_value(&conversation).unwrap();
+        let transcript_tokens = compact::estimate_rich_messages_tokens(&conversation);
+        let request = registry.request_history(&conversation);
+        assert!(
+            request.iter().any(|message| {
+                message.role == "user"
+                    && message.content.iter().any(|block| match block {
+                        api::ContentBlock::Text(text) => text.contains("project-context-only"),
+                        _ => false,
+                    })
+            }),
+            "loaded project context must reach the request history"
+        );
+        let mut request_with_catalog = request.clone();
+        tool_discovery::insert_catalog(
+            &mut request_with_catalog,
+            &registry.search_pool,
+            api::ProviderKind::Anthropic,
+        );
+        let request_tokens = estimate_request_history_tokens(&request_with_catalog);
+        assert!(
+            request_tokens > transcript_tokens + 1,
+            "request-only prompt and deferred catalog must affect the estimate"
+        );
+
+        registry.last_usage = None;
+        let no_usage =
+            context_tokens_in_use(&registry, &conversation, api::ProviderKind::Anthropic);
+        registry.last_usage = Some(serde_json::json!({
+            "input_tokens": 0,
+            "output_tokens": 0,
+        }));
+        let zero_usage =
+            context_tokens_in_use(&registry, &conversation, api::ProviderKind::Anthropic);
+        assert_eq!(no_usage, request_tokens);
+        assert_eq!(
+            zero_usage, no_usage,
+            "zero usage must use the request estimate"
+        );
+        assert_eq!(
+            serde_json::to_value(&conversation).unwrap(),
+            original,
+            "preflight must not mutate transcript history"
+        );
+
+        assert!(request_with_catalog.iter().any(|message| {
+            message.content.iter().any(|block| match block {
+                api::ContentBlock::Text(text) => text.contains("system-only"),
+                _ => false,
+            })
+        }));
+        assert!(request_with_catalog.iter().any(|message| {
+            message.content.iter().any(|block| match block {
+                api::ContentBlock::Text(text) => {
+                    text.contains("<available-deferred-tools>")
+                        && text.contains("mcp__fixture__deferred")
+                }
+                _ => false,
+            })
+        }));
+
+        let threshold = transcript_tokens + (request_tokens - transcript_tokens) / 2;
+        let inputs = |token_count| compact::AutoCompactInputs {
+            token_count,
+            snip_tokens_freed: 0,
+            auto_compact_threshold: threshold,
+            auto_compact_enabled: true,
+            query_source: Some("repl_main_thread"),
+            gates: compact::CompactFeatureGates::default(),
+        };
+        assert!(matches!(
+            compact::auto_compact_decision(&inputs(transcript_tokens), None, false),
+            compact::AutoCompactDecision::Skip(compact::AutoCompactSkip::BelowThreshold)
+        ));
+        assert!(compact::auto_compact_decision(&inputs(no_usage), None, false).should_compact());
+
+        registry.last_usage = Some(serde_json::json!({
+            "input_tokens": 100,
+            "output_tokens": 20,
+        }));
+        let tail = compact::estimate_rich_messages_tokens(&conversation);
+        assert_eq!(
+            context_tokens_in_use(&registry, &conversation, api::ProviderKind::Anthropic),
+            120 + tail,
+            "reported usage already covers the request-only prompt and catalog"
+        );
+        assert_eq!(
+            serde_json::to_value(&conversation).unwrap(),
+            original,
+            "usage path must not mutate transcript history"
         );
     }
 

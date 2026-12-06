@@ -2,11 +2,11 @@
 
 use std::{collections::BTreeMap, env, fs, path::Path};
 
-use anyhow::{bail, Context, Result};
-use serde_json::{json, Value};
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
 
 use crate::{
-    api::{max_effort_reaches_the_wire, model_supports_effort_for_provider, ApiClient},
+    api::{ApiClient, max_effort_reaches_the_wire, model_supports_effort_for_provider},
     cli_args::Options,
     config::{self, PolicySources, ProviderCatalog, ProviderCatalogEntry, Settings, SettingsPaths},
     model_tiers::ModelTier,
@@ -2778,29 +2778,33 @@ mod tests {
         let config_dir = root.path().join("rust");
         let legacy_dir = root.path().join("doge");
         let settings_file = root.path().join("settings.json");
+        let (base_url, received) = server();
+        let endpoint = format!("{base_url}/v1");
         fs::create_dir_all(&config_dir).unwrap();
         fs::create_dir_all(&legacy_dir).unwrap();
-        fs::write(
-            &settings_file,
-            json!({
-                "current_provider_id": "compatible",
-                "providers": [{
-                    "id": "compatible",
-                    "provider": "openai",
-                    "api_format": "openai",
-                    "base_url": "http://127.0.0.1:9/v1"
-                }]
-            })
-            .to_string(),
-        )
-        .unwrap();
+        let document = json!({
+            "current_provider_id": "compatible",
+            "providers": [{
+                "id": "compatible",
+                "provider": "openai",
+                "api_format": "openai",
+                "base_url": endpoint,
+                "api_key_env": "CODENESS_RUNTIME_FIXTURE_A_KEY"
+            }]
+        })
+        .to_string();
+        fs::write(&settings_file, &document).unwrap();
         let _environment = crate::env_guard::EnvGuard::set_multiple(&[
             ("CODENESS_CONFIG_DIR", config_dir.to_str().unwrap()),
             ("CLAUDE_CONFIG_DIR", legacy_dir.to_str().unwrap()),
             ("CODENESS_MODEL", ""),
             ("ANTHROPIC_MODEL", ""),
             ("CODENESS_API_KEY", ""),
-            ("OPENAI_API_KEY", "fixture-compatible-profile-key"),
+            ("OPENAI_API_KEY", "fixture-unselected-generic-key"),
+            (
+                "CODENESS_RUNTIME_FIXTURE_A_KEY",
+                "fixture-compatible-profile-key",
+            ),
             ("CODENESS_PROVIDER", ""),
             ("CODENESS_API_FORMAT", ""),
             ("CODENESS_BASE_URL", ""),
@@ -2810,11 +2814,19 @@ mod tests {
             ("CLAUDE_CODE_USE_FOUNDRY", "0"),
             ("CLAUDE_CODE_COMPATIBLE_API_PROVIDER", ""),
         ]);
-        let options =
+        let mut options =
             Options::try_parse_from(["codeness", "--settings", settings_file.to_str().unwrap()])
                 .unwrap();
+        let headless_options = Options::try_parse_from([
+            "codeness",
+            "--settings",
+            settings_file.to_str().unwrap(),
+            "-p",
+            "verify missing model",
+        ])
+        .unwrap();
 
-        let strict_error = Settings::load(&options).unwrap_err().to_string();
+        let strict_error = Settings::load(&headless_options).unwrap_err().to_string();
         assert!(
             strict_error.contains("No model configured for this compatible provider"),
             "{strict_error}"
@@ -2826,6 +2838,14 @@ mod tests {
         let mut client =
             ApiClient::new_for_provider(initial.clone(), ProviderKind::OpenAiChat).unwrap();
         let mut runtime = ModelRuntime::new(&options, &initial).unwrap();
+        let headless_error = runtime
+            .reconcile_client(&headless_options, &mut client)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            headless_error.contains("No model configured for this compatible provider"),
+            "{headless_error}"
+        );
 
         // This is the persisted post-`/provider use` state. The compatible
         // profile has no deployment ID yet, so an interactive reload must
@@ -2837,6 +2857,47 @@ mod tests {
             runtime.active_catalog.current_provider_id.as_deref(),
             Some("compatible")
         );
+        assert_eq!(client.settings_snapshot().base_url, endpoint);
+
+        let deployment = "Org/RepairDeployment:V2";
+        runtime
+            .apply_model_name(&mut options, &mut client, deployment)
+            .unwrap();
+        assert_eq!(client.model(), deployment);
+        assert_eq!(client.provider(), ProviderKind::OpenAiChat);
+        assert_eq!(client.settings_snapshot().base_url, endpoint);
+        assert_eq!(
+            client.settings_snapshot().api_key,
+            "fixture-compatible-profile-key"
+        );
+        assert_eq!(
+            runtime.active_catalog.current_provider_id.as_deref(),
+            Some("compatible")
+        );
+        assert_eq!(options.model.as_deref(), Some(deployment));
+        assert_eq!(
+            read_document(&runtime.paths.user_settings_file()).unwrap()["model"],
+            deployment
+        );
+        assert_eq!(fs::read_to_string(&settings_file).unwrap(), document);
+
+        let result = client.send(&[Message::user("verify repaired deployment")]);
+        let request = received.join().unwrap();
+        assert_eq!(result.unwrap(), "runtime-ok");
+        assert_eq!(
+            request.lines().next(),
+            Some("POST /v1/chat/completions HTTP/1.1")
+        );
+        let (headers, body) = request.split_once("\r\n\r\n").unwrap();
+        assert!(
+            headers
+                .to_ascii_lowercase()
+                .contains("authorization: bearer fixture-compatible-profile-key")
+        );
+        assert!(!headers.contains("fixture-unselected-generic-key"));
+        let body: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(body["model"], deployment);
+        assert_eq!(body["messages"][0]["content"], "verify repaired deployment");
     }
 
     #[test]
@@ -3070,9 +3131,11 @@ mod tests {
             "runtime-ok"
         );
         let request_a = server_a.join().unwrap();
-        assert!(request_a
-            .to_ascii_lowercase()
-            .contains("authorization: bearer fake-runtime-a"));
+        assert!(
+            request_a
+                .to_ascii_lowercase()
+                .contains("authorization: bearer fake-runtime-a")
+        );
         runtime
             .apply(
                 &mut options,
@@ -3086,9 +3149,11 @@ mod tests {
             "runtime-ok"
         );
         let request_b = server_b.join().unwrap();
-        assert!(request_b
-            .to_ascii_lowercase()
-            .contains("authorization: bearer fake-runtime-b"));
+        assert!(
+            request_b
+                .to_ascii_lowercase()
+                .contains("authorization: bearer fake-runtime-b")
+        );
         assert!(!request_b.contains("fake-runtime-a"));
         assert!(request_b.contains("\"model\":\"saved-second\""));
         assert_eq!(read_document(&file).unwrap()["current_provider_id"], "a");
@@ -3425,9 +3490,11 @@ mod tests {
             defaults.resolve_profile_model("opus", None).unwrap(),
             "Lab/Allowed"
         );
-        assert!(defaults
-            .resolve_profile_model("opus", Some(&profile))
-            .is_err());
+        assert!(
+            defaults
+                .resolve_profile_model("opus", Some(&profile))
+                .is_err()
+        );
         assert!(compat_deployment_allowed("Lab/Allowed", &settings));
     }
 
@@ -3504,9 +3571,11 @@ mod tests {
         assert_eq!(options.effort.as_deref(), Some("max"));
         assert_eq!(runtime.request_effort().as_deref(), Some("max"));
 
-        assert!(runtime
-            .set_effort_level(&mut options, Some("none"))
-            .unwrap());
+        assert!(
+            runtime
+                .set_effort_level(&mut options, Some("none"))
+                .unwrap()
+        );
         assert_eq!(runtime.app_effort_level().as_deref(), Some("none"));
         assert!(runtime.set_effort_level(&mut options, None).unwrap());
         assert!(options.effort.is_none());
@@ -3606,9 +3675,11 @@ mod tests {
             "runtime-ok"
         );
         let request = server_b.join().unwrap();
-        assert!(request
-            .to_ascii_lowercase()
-            .contains("authorization: bearer fake-runtime-b"));
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("authorization: bearer fake-runtime-b")
+        );
         assert!(!request.contains("fake-runtime-a"));
         assert_eq!(
             unused.accept().unwrap_err().kind(),
@@ -3660,9 +3731,11 @@ mod tests {
             "runtime-ok"
         );
         let request = server.join().unwrap();
-        assert!(request
-            .to_ascii_lowercase()
-            .contains("authorization: bearer fake-refreshed"));
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("authorization: bearer fake-refreshed")
+        );
         assert!(request.contains("\"model\":\"configured-default\""));
     }
 
@@ -3981,9 +4054,11 @@ mod tests {
             ]
         );
         assert_eq!(rows[0].label, "Default (recommended)");
-        assert!(rows[0]
-            .description
-            .starts_with("Use the default model (currently Sonnet 4.6)"));
+        assert!(
+            rows[0]
+                .description
+                .starts_with("Use the default model (currently Sonnet 4.6)")
+        );
         assert!(
             rows[0].description.contains("per Mtok"),
             "the first-party Default row keeps its pricing suffix"
@@ -3999,10 +4074,11 @@ mod tests {
                 row.label
             );
             assert_eq!(row.description, description);
-            assert!(row
-                .model
-                .as_deref()
-                .is_some_and(|model| !model.contains("[1m]")));
+            assert!(
+                row.model
+                    .as_deref()
+                    .is_some_and(|model| !model.contains("[1m]"))
+            );
         }
         // An unknown OAuth account no longer changes which rows exist: there is
         // no synthetic 1M row to suppress.

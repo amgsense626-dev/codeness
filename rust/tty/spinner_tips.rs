@@ -369,6 +369,8 @@ pub struct SpinnerTipState {
     picked_this_turn: bool,
     /// Once per process: whether the startup counter has been bumped.
     advanced_startups: bool,
+    /// Rendering and rotation are disabled without loading tip history.
+    suppressed: bool,
 }
 
 impl SpinnerTipState {
@@ -377,6 +379,14 @@ impl SpinnerTipState {
     /// than guess at a rotation position.
     pub fn disabled() -> Self {
         Self::default()
+    }
+
+    /// A permanently hidden tip state with no config access or rotation store.
+    pub fn suppressed() -> Self {
+        Self {
+            suppressed: true,
+            ..Self::default()
+        }
     }
 
     /// Resolve everything the tip system needs from `config_dir` (the
@@ -395,6 +405,7 @@ impl SpinnerTipState {
             env: ContentEnv::default(),
             picked_this_turn: false,
             advanced_startups: false,
+            suppressed: false,
         }
     }
 
@@ -403,9 +414,10 @@ impl SpinnerTipState {
         self.tip.as_deref()
     }
 
-    /// Is there a tip to show at all?
-    pub fn has_tip(&self) -> bool {
-        self.tip.is_some()
+    /// Drop any selected tip and config-backed state so no future pick can
+    /// advance or persist the rotation.
+    pub fn suppress(&mut self) {
+        *self = Self::suppressed();
     }
 
     /// Set the shown tip directly, bypassing selection. Used by the tests that
@@ -425,7 +437,7 @@ impl SpinnerTipState {
     /// `REPL.tsx:1559-1561` documents. A call for a *new* turn bumps the startup
     /// clock first, because that is the only place in this build that reads it.
     pub fn pick_for_next_turn(&mut self, now_ms: u64) {
-        if self.picked_this_turn {
+        if self.suppressed || self.picked_this_turn {
             return;
         }
         self.picked_this_turn = true;
@@ -951,6 +963,11 @@ mod tests {
         state.pick_for_next_turn(0);
         state.pick_for_next_turn(0);
         assert_eq!(
+            state.tip(),
+            first.as_deref(),
+            "a repeated pick must retain the current turn's selected tip"
+        );
+        assert_eq!(
             TipStore::read(&dir).history.len(),
             history_after_one,
             "a second pick in the same turn recorded another tip"
@@ -978,7 +995,43 @@ mod tests {
         let mut state = SpinnerTipState::disabled();
         state.pick_for_next_turn(0);
         assert_eq!(state.tip(), None);
-        assert!(!state.has_tip());
+    }
+
+    #[test]
+    fn suppressed_tip_rotation_does_not_modify_global_history() {
+        let dir = temp_dir("suppressed");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.json");
+        let original = br#"{"numStartups":9,"tipsHistory":{"seen":8}}"#;
+        std::fs::write(&file, original).unwrap();
+        let settings: serde_json::Value = serde_json::from_str("{}").unwrap();
+        let mut state = SpinnerTipState::load(&dir, &settings);
+        state.suppress();
+        assert!(
+            state.store.is_none(),
+            "suppression retained the config store"
+        );
+        assert!(
+            state.settings.is_none(),
+            "suppression retained tip settings"
+        );
+        state.pick_for_next_turn(0);
+        state.pick_for_next_turn(0);
+        assert_eq!(state.tip(), None);
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_suppressed_state_starts_without_reading_or_writing_tip_history() {
+        let mut state = SpinnerTipState::suppressed();
+        assert!(state.store.is_none());
+        assert!(state.settings.is_none());
+        state.pick_for_next_turn(0);
+        state.on_submit();
+        state.pick_for_next_turn(1);
+        assert_eq!(state.tip(), None);
+        assert!(state.store.is_none());
     }
 
     #[test]

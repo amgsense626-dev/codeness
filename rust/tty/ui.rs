@@ -3991,7 +3991,7 @@ mod composer_frame_tests {
     }
 
     #[test]
-    fn the_effort_level_is_visible_below_the_editor_across_widths() {
+    fn the_compact_model_effort_and_context_are_visible_below_the_editor() {
         use crate::api::EffortReport;
         let mut state = editor();
         state.identity.model = "opus".into();
@@ -4001,7 +4001,11 @@ mod composer_frame_tests {
             let (frame, rows) = draw(&state);
             let below = &rows[usize::from(frame.caret.unwrap().1) + 1..];
             assert!(
-                below.iter().any(|row| row.contains("Effort high")),
+                below.iter().any(|row| row.contains("opus high")),
+                "{width}: {rows:?}"
+            );
+            assert!(
+                below.iter().any(|row| row.contains("上下文")),
                 "{width}: {rows:?}"
             );
             assert!(!rows.iter().any(|row| row.contains("ctrl+o history")));
@@ -4049,12 +4053,15 @@ mod composer_frame_tests {
                     assert_eq!(header.len(), 4);
                 }
                 7 => {
-                    // Seven rows leave the welcome header no budget: the
-                    // composer, its status and the request metrics take them
-                    // all (`prompt_layout`'s section priority), so the header
-                    // is empty and the identity moves into the footer rows.
-                    assert!(header.is_empty(), "rows={rows:?} header={header:?}");
-                    assert!(rows.iter().any(|row| row.contains("Model Sonnet 4.6")));
+                    // The compact footer leaves room for the short welcome
+                    // identity above the composer at this height.
+                    assert_eq!(header, rows[..header.len()], "rows={rows:?}");
+                    assert!(
+                        header
+                            .iter()
+                            .any(|row| row.contains("Sonnet 4.6 · Team API"))
+                    );
+                    assert!(rows.iter().any(|row| row.contains("上下文")));
                     assert!(!rows.iter().any(|row| row.contains("Start ·")));
                 }
                 5 => assert_eq!(header, ["Sonnet 4.6 · Team API", state.project.as_str()]),
@@ -4152,7 +4159,7 @@ mod composer_frame_tests {
         assert!(
             rows[status + 1..]
                 .iter()
-                .any(|row| row.contains("Effort auto"))
+                .any(|row| row.contains("Balance auto"))
         );
         state.input.set_text("界e\u{301}");
         let (frame, rows) = draw(&state);
@@ -4649,7 +4656,7 @@ mod first_run_tests {
     }
 
     #[test]
-    fn signed_in_screen_restores_the_welcome_action_and_footer_metrics() {
+    fn signed_in_screen_restores_the_welcome_action_and_compact_footer() {
         let now = Instant::now();
         let mut state = no_credential_state(100, 30);
         state.status = None;
@@ -4657,7 +4664,7 @@ mod first_run_tests {
         let rows = plain_rows(&render(&state, 100, now).buffer);
         let text = rows.join("\n");
         assert!(text.contains("Getting started"), "{text}");
-        assert!(text.contains("Model Balance"), "{text}");
+        assert!(text.contains("Balance auto · 上下文"), "{text}");
         assert!(!text.contains("No credential configured"), "{text}");
         assert!(
             rows.iter()

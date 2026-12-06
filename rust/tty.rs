@@ -711,7 +711,7 @@ mod native_clipboard_paste {
     use std::ffi::c_void;
 
     #[repr(C)]
-    #[derive(Clone, Copy, Default)]
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     struct KeyRecord {
         down: i32,
         repeat: u16,
@@ -722,7 +722,7 @@ mod native_clipboard_paste {
     }
 
     #[repr(C)]
-    #[derive(Clone, Copy, Default)]
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     struct InputRecord {
         kind: u16,
         key: KeyRecord,
@@ -744,6 +744,59 @@ mod native_clipboard_paste {
             length: u32,
             read: *mut u32,
         ) -> i32;
+    }
+
+    trait NativeInputQueue {
+        fn count(&mut self) -> Option<usize>;
+        fn peek(&mut self, length: usize) -> Option<Vec<InputRecord>>;
+        fn consume(&mut self, length: usize) -> io::Result<usize>;
+    }
+
+    struct Win32InputQueue {
+        handle: *mut c_void,
+    }
+
+    impl NativeInputQueue for Win32InputQueue {
+        fn count(&mut self) -> Option<usize> {
+            let mut count = 0;
+            (unsafe { GetNumberOfConsoleInputEvents(self.handle, &mut count) } != 0)
+                .then_some(count as usize)
+        }
+
+        fn peek(&mut self, length: usize) -> Option<Vec<InputRecord>> {
+            let mut records = vec![InputRecord::default(); length];
+            let mut read = 0;
+            if unsafe {
+                PeekConsoleInputW(
+                    self.handle,
+                    records.as_mut_ptr(),
+                    u32::try_from(length).ok()?,
+                    &mut read,
+                )
+            } == 0
+            {
+                return None;
+            }
+            records.truncate(read as usize);
+            Some(records)
+        }
+
+        fn consume(&mut self, length: usize) -> io::Result<usize> {
+            let mut records = vec![InputRecord::default(); length];
+            let mut read = 0;
+            if unsafe {
+                ReadConsoleInputW(
+                    self.handle,
+                    records.as_mut_ptr(),
+                    u32::try_from(length).unwrap_or(u32::MAX),
+                    &mut read,
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(read as usize)
+        }
     }
 
     fn synthetic(record: &InputRecord) -> bool {
@@ -819,31 +872,30 @@ mod native_clipboard_paste {
         (position == expected.len() && consumed > 0).then_some(consumed)
     }
 
-    pub(super) fn coalesce(first: Event) -> io::Result<Event> {
+    fn coalesce_with_queue(
+        first: Event,
+        clipboard_text: impl FnOnce() -> Option<String>,
+        queue: &mut impl NativeInputQueue,
+    ) -> io::Result<Event> {
         let Event::Key(key) = &first else {
             return Ok(first);
         };
         if key.kind != KeyEventKind::Press || !key.modifiers.is_empty() {
             return Ok(first);
         }
-        let handle = unsafe { GetStdHandle(-10_i32 as u32) };
-        let mut count = 0;
-        if handle.is_null()
-            || handle as isize == -1
-            || unsafe { GetNumberOfConsoleInputEvents(handle, &mut count) } == 0
-            || count == 0
-        {
+        let Some(count) = queue.count().filter(|count| *count > 0) else {
+            return Ok(first);
+        };
+        let Some(next) = queue
+            .peek(1)
+            .and_then(|mut records| (records.len() == 1).then(|| records.remove(0)))
+        else {
+            return Ok(first);
+        };
+        if !synthetic(&next) {
             return Ok(first);
         }
-        let mut next = InputRecord::default();
-        let mut read = 0;
-        if unsafe { PeekConsoleInputW(handle, &mut next, 1, &mut read) } == 0
-            || read != 1
-            || !synthetic(&next)
-        {
-            return Ok(first);
-        }
-        let Some(clipboard) = image_paste::Win32Clipboard::new().read_text() else {
+        let Some(clipboard) = clipboard_text() else {
             return Ok(first);
         };
         if !clipboard.contains(['\r', '\n']) {
@@ -854,28 +906,56 @@ mod native_clipboard_paste {
             .count()
             .saturating_mul(2)
             .saturating_add(4);
-        let length = usize::try_from(count).unwrap_or(usize::MAX).min(limit);
-        let mut records = vec![InputRecord::default(); length];
-        if unsafe { PeekConsoleInputW(handle, records.as_mut_ptr(), length as u32, &mut read) } == 0
-        {
+        let length = count.min(limit);
+        let Some(records) = queue.peek(length) else {
             return Ok(first);
-        }
-        records.truncate(read as usize);
+        };
         let Some(consumed) = matching_suffix(key, &records, &clipboard) else {
             return Ok(first);
         };
-        if unsafe { ReadConsoleInputW(handle, records.as_mut_ptr(), consumed as u32, &mut read) }
-            == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        if read as usize != consumed {
+        let read = queue.consume(consumed)?;
+        if read != consumed {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "native paste input changed while reading",
             ));
         }
         Ok(Event::Paste(clipboard))
+    }
+
+    pub(super) fn coalesce(first: Event) -> io::Result<Event> {
+        let handle = unsafe { GetStdHandle(-10_i32 as u32) };
+        if handle.is_null() || handle as isize == -1 {
+            return Ok(first);
+        }
+        let mut queue = Win32InputQueue { handle };
+        coalesce_with_queue(
+            first,
+            || image_paste::Win32Clipboard::new().read_text(),
+            &mut queue,
+        )
+    }
+
+    #[cfg(test)]
+    struct FixtureQueue {
+        records: Vec<InputRecord>,
+    }
+
+    #[cfg(test)]
+    impl NativeInputQueue for FixtureQueue {
+        fn count(&mut self) -> Option<usize> {
+            Some(self.records.len())
+        }
+
+        fn peek(&mut self, length: usize) -> Option<Vec<InputRecord>> {
+            Some(self.records.iter().take(length).copied().collect())
+        }
+
+        fn consume(&mut self, length: usize) -> io::Result<usize> {
+            let consumed = length.min(self.records.len());
+            self.records.drain(..consumed);
+            Ok(consumed)
+        }
     }
 
     #[cfg(test)]
@@ -907,7 +987,7 @@ mod native_clipboard_paste {
                 ]
             })
             .collect();
-        records.push(InputRecord {
+        let physical_enter = InputRecord {
             kind: 1,
             key: KeyRecord {
                 down: 1,
@@ -917,16 +997,20 @@ mod native_clipboard_paste {
                 character: 13,
                 ..Default::default()
             },
-        });
-        let consumed =
-            matching_suffix(&first, &records, clipboard).expect("native clipboard burst");
+        };
+        records.push(physical_enter);
+        let mut queue = FixtureQueue { records };
+        let coalesced =
+            coalesce_with_queue(Event::Key(first), || Some(clipboard.to_owned()), &mut queue)
+                .expect("native paste coalescing");
+        assert_eq!(coalesced, Event::Paste(clipboard.to_owned()));
         assert_eq!(
-            consumed,
-            records.len() - 1,
-            "a distinct physical Enter must remain queued"
+            queue.records,
+            vec![physical_enter],
+            "physical Enter was consumed"
         );
         vec![
-            Event::Paste(clipboard.to_owned()),
+            coalesced,
             Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
         ]
     }
@@ -1006,6 +1090,116 @@ mod native_clipboard_paste {
                 map_key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
                 InputEvent::Submit
             );
+        }
+
+        #[test]
+        fn native_coalescer_rejects_partial_or_mismatched_input_without_consuming_it() {
+            let first = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE);
+            let mut records = "irst"
+                .encode_utf16()
+                .flat_map(|character| {
+                    let key = KeyRecord {
+                        down: 1,
+                        repeat: 1,
+                        character,
+                        ..Default::default()
+                    };
+                    [
+                        InputRecord { kind: 1, key },
+                        InputRecord {
+                            kind: 1,
+                            key: KeyRecord { down: 0, ..key },
+                        },
+                    ]
+                })
+                .collect::<Vec<_>>();
+            let original = records.clone();
+            let mut partial = FixtureQueue { records };
+            let first_event = Event::Key(first.clone());
+            let returned = coalesce_with_queue(
+                first_event.clone(),
+                || Some("first\nsecond".to_owned()),
+                &mut partial,
+            )
+            .unwrap();
+            assert_eq!(returned, first_event);
+            assert_eq!(
+                partial.records, original,
+                "partial paste records were consumed"
+            );
+
+            records = "first\nsecond"
+                .encode_utf16()
+                .flat_map(|character| {
+                    let key = KeyRecord {
+                        down: 1,
+                        repeat: 1,
+                        character,
+                        ..Default::default()
+                    };
+                    [
+                        InputRecord { kind: 1, key },
+                        InputRecord {
+                            kind: 1,
+                            key: KeyRecord { down: 0, ..key },
+                        },
+                    ]
+                })
+                .collect();
+            let original = records.clone();
+            let mut mismatch = FixtureQueue { records };
+            let returned = coalesce_with_queue(
+                Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
+                || Some("first\nsecond".to_owned()),
+                &mut mismatch,
+            )
+            .unwrap();
+            assert_eq!(
+                returned,
+                Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE))
+            );
+            assert_eq!(mismatch.records, original, "mismatched input was consumed");
+        }
+
+        #[test]
+        fn native_coalescer_keeps_a_leading_crlf_pair_with_the_enter_event() {
+            let mut records = Vec::new();
+            for character in "\nbody\r\n".encode_utf16() {
+                let key = KeyRecord {
+                    down: 1,
+                    repeat: 1,
+                    character,
+                    ..Default::default()
+                };
+                records.extend([
+                    InputRecord { kind: 1, key },
+                    InputRecord {
+                        kind: 1,
+                        key: KeyRecord { down: 0, ..key },
+                    },
+                ]);
+            }
+            let physical_enter = InputRecord {
+                kind: 1,
+                key: KeyRecord {
+                    down: 1,
+                    repeat: 1,
+                    virtual_key: 13,
+                    scan_code: 28,
+                    character: 13,
+                    ..Default::default()
+                },
+            };
+            records.push(physical_enter);
+            let mut queue = FixtureQueue { records };
+            let result = coalesce_with_queue(
+                Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+                || Some("\r\nbody\r\n".to_owned()),
+                &mut queue,
+            )
+            .unwrap();
+            assert_eq!(result, Event::Paste("\r\nbody\r\n".to_owned()));
+            assert_eq!(queue.records, [physical_enter]);
         }
     }
 }
@@ -22757,18 +22951,8 @@ fn run_tui(
     let suggestion_config_dir = crate::bootstrap::LifecyclePaths::resolve()
         .map(|paths| paths.config_dir)
         .ok();
-    // The spinner tip. Same config-dir precedent as the suggestion controller
-    // just above (`crate::bootstrap::LifecyclePaths::resolve()`), and the same
-    // policy: a tip is an enhancement, so a missing or unreadable config leaves
-    // the state with no store and the footer without a row, never a TUI that
-    // fails to open.
-    //
-    // The settings are read through the merged-source path `context.rs:38-41`
-    // uses, because `spinnerTipsEnabled` / `spinnerTipsOverride` are settings
-    // keys (`src/utils/settings/types.ts:698`, `:711`) and not config keys --
-    // legacy reads them from `getSettings_DEPRECATED()` (`tipScheduler.ts:36`).
-    // The same read feeds `spinnerVerbs` (`types.ts:702`), which is why the verb
-    // pool is resolved here rather than at the footer.
+    // Spinner verbs and voice intent use merged settings, while the busy tip
+    // is deliberately disabled and never reads or writes tip history.
     let spinner_settings = match crate::config::SettingsPaths::resolve_with_settings(None) {
         Ok(sp) => {
             let enabled = crate::config::enabled_setting_sources();
@@ -22789,10 +22973,7 @@ fn run_tui(
         .and_then(|value| value.as_bool())
         .unwrap_or(false);
     state.set_voice_user_intent(voice_enabled);
-    state.spinner_tip = match crate::bootstrap::LifecyclePaths::resolve() {
-        Ok(paths) => spinner_tips::SpinnerTipState::load(&paths.config_dir, &spinner_settings),
-        Err(_) => spinner_tips::SpinnerTipState::disabled(),
-    };
+    state.spinner_tip = spinner_tips::SpinnerTipState::suppressed();
     state.prompt_suggestion = Some(prompt_suggestion::PromptSuggestionController::new(
         suggestion_enabled,
         suggestion_provider,
@@ -23216,9 +23397,9 @@ fn run_tui(
                     let local_bypass = matches!(&outcome, InteractiveOutcome::LocalBypass(_));
                     match outcome {
                         InteractiveOutcome::Submit(text) | InteractiveOutcome::LocalBypass(text) => {
-                            // `REPL.tsx:3394` clears the once-per-turn guard at
-                            // submit, so the busy period about to start is
-                            // entitled to a fresh tip.
+                            // The suppressed state keeps this lifecycle hook
+                            // harmless while preserving the normal once-per-turn
+                            // contract for any future visible tip state.
                             state.spinner_tip.on_submit();
                             // Legacy's `logOutcomeAtSubmission` runs on every
                             // submission while a suggestion is valid, so an
@@ -23246,8 +23427,7 @@ fn run_tui(
                             let starts_turn = submit_starts_turn(&state.project, text.as_str());
                             if starts_turn {
                                 reset_turn_tool_activity();
-                                // Mark the busy period: tips and the busy footer now show.
-                                // Cleared at turn end (below, after `pick_for_next_turn`).
+                                // Mark the busy period so the busy row and footer can render.
                                 state.busy = true;
                                 // The spinner "mounts" here, so this is where legacy's
                                 // `useState(() => sample(getSpinnerVerbs()))`
@@ -23622,20 +23802,9 @@ fn run_tui(
                                 });
                                 print_tui_system_message(&message);
                             }
-                            // The turn is over, so this is legacy's
-                            // `resetLoadingState` → `pickNewSpinnerTip()`
-                            // (`REPL.tsx:1613`): choose the tip for the *next*
-                            // busy period and record the one just shown, which is
-                            // what advances the rotation. Runs before the raw-mode
-                            // handshake so a slash command and a model turn take
-                            // the same path, and it is guarded against firing
-                            // twice per turn by `picked_this_turn`.
-                            state.spinner_tip.pick_for_next_turn(
-                                std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .map(|d| d.as_millis() as u64)
-                                    .unwrap_or(0),
-                            );
+                            // Preserve the turn-boundary hook. In the current
+                            // suppressed state this performs no read or write.
+                            state.spinner_tip.pick_for_next_turn(0);
                             // Clear the busy flag: the turn is finished.
                             state.busy = false;
                             enable_raw_mode()?;
@@ -29307,18 +29476,19 @@ mod interactive_tests {
         for width in [22, 60, 120] {
             state.resize(width, 24);
             let rows = ui::plain_rows(&ui::render(&state, width, now).buffer);
-            let effort = rows.iter().position(|row| row.contains("Effort high"));
+            let effort = rows.iter().position(|row| row.contains("Balance high"));
             assert!(
                 effort.is_some(),
-                "the effort level must survive every usable width: {rows:?}"
+                "the compact model-and-effort label must survive every usable width: {rows:?}"
+            );
+            assert!(
+                rows.iter().any(|row| row.contains("上下文")),
+                "the compact context indicator must survive every usable width: {rows:?}"
             );
             if width == 22 {
-                // A 22-column footer cannot carry both the hint and a level,
-                // so the level wins and the hint yields. The important part is
-                // that a bare `●` never replaces the word "high".
                 assert!(
-                    !rows.iter().any(|row| row.trim() == "●"),
-                    "a bare effort badge is ambiguous: {rows:?}"
+                    rows.iter().any(|row| row.contains("Balance high")),
+                    "{rows:?}"
                 );
             } else {
                 let hint = rows
@@ -29327,7 +29497,7 @@ mod interactive_tests {
                     .unwrap();
                 assert!(
                     effort.unwrap() > hint,
-                    "effort is below the shortcut row: {rows:?}"
+                    "model and effort are below the shortcut row: {rows:?}"
                 );
             }
         }
