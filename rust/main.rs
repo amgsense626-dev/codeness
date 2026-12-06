@@ -1528,6 +1528,19 @@ fn run() -> Result<()> {
 
 fn run_with_argv(argv: Vec<String>) -> Result<()> {
     let mut argv = argv;
+    // `assistant` is the legacy alias for remote-control, but clap resolves
+    // aliases to the canonical variant before dispatch and therefore cannot
+    // preserve the alias-specific error stream contract. Handle its help
+    // request before parsing so it reports the connection usage on stderr
+    // instead of emitting the remote-control help block on stdout.
+    if argv.get(1).map(String::as_str) == Some("assistant")
+        && argv
+            .iter()
+            .skip(2)
+            .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
+    {
+        bail!("usage: codeness remote-control connect <URL>");
+    }
     // Legacy answers a top-level help request before its parser or any action
     // runs, and the flag's position relative to a subcommand decides which
     // page: the static 8-command page here, a verb's own page when the verb
