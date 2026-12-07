@@ -59,7 +59,7 @@ use crate::config::Settings;
 use crate::model_tiers::{AgentModelRoutes, ModelTier};
 use crate::permissions::{PermissionContext, PermissionDecision, Permissions};
 use crate::session::legacy_project_dir;
-use crate::session_jsonl::{EntryKind, TranscriptWrite, append_line, parse_transcript};
+use crate::session_jsonl::{EntryKind, TranscriptWrite, append_line, read_transcript_strict};
 use crate::tool_loop::dispatch_one;
 use crate::tools::tool_result_budget::{
     ContentReplacementState, ToolResultReplacementRecord, enforce_tool_result_budget,
@@ -4178,9 +4178,12 @@ fn filter_whitespace_only_assistant_messages(turns: Vec<ResumeTurn>) -> Vec<Resu
 /// a resumed tool result keeps its block-array shape where the transcript
 /// preserved it.
 pub fn load_resumed_agent(transcript_path: &Path, agent_id: &str) -> Result<ResumedAgent> {
-    let contents = std::fs::read_to_string(transcript_path)
-        .with_context(|| format!("No transcript found for agent ID: {agent_id}"))?;
-    let transcript = parse_transcript(transcript_path, &contents);
+    let transcript = read_transcript_strict(transcript_path).with_context(|| {
+        format!(
+            "could not resume agent ID {agent_id} from {}",
+            transcript_path.display()
+        )
+    })?;
     let mut turns = Vec::new();
     for index in transcript.conversation_chain() {
         let entry = &transcript.entries[index];
@@ -9950,6 +9953,131 @@ mod resume_tests {
         .concat();
         std::fs::write(&path, body).expect("write fixture");
         path
+    }
+
+    #[test]
+    fn bounded_child_resume_refuses_a_sparse_file_above_the_shared_cap() {
+        let root = crate::test_support::tempdir();
+        let path = root.path().join("agent-huge.jsonl");
+        let size = crate::session_jsonl::MAX_TRANSCRIPT_READ_BYTES + 1;
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(size).unwrap();
+        drop(file);
+        let error = load_resumed_agent(&path, "agent-huge").unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("agent-huge"), "{message}");
+        assert!(message.contains(&path.display().to_string()), "{message}");
+        assert!(message.contains("read limit; it was not read"), "{message}");
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), size);
+    }
+
+    #[test]
+    fn bounded_child_resume_keeps_strict_utf8_for_valid_and_truncated_records() {
+        let root = crate::test_support::tempdir();
+        let path = resume_fixture(root.path(), "preview");
+        let original = std::fs::read(&path).unwrap();
+        for tail in [b"\xff\n".as_slice(), b"\xe4\xb8".as_slice()] {
+            let mut contents = original.clone();
+            contents.extend_from_slice(tail);
+            std::fs::write(&path, &contents).unwrap();
+            let error = load_resumed_agent(&path, "agent-1").unwrap_err();
+            let message = format!("{error:#}");
+            assert!(message.contains("valid UTF-8"), "{message}");
+            assert!(message.contains(&path.display().to_string()), "{message}");
+            assert_eq!(std::fs::read(&path).unwrap(), contents);
+        }
+        // A well-formed non-ASCII tool-result preview remains byte exact.
+        let path = resume_fixture(root.path(), "é中🦀");
+        let resumed = load_resumed_agent(&path, "agent-1").unwrap();
+        assert_eq!(resumed.records[0].replacement, "é中🦀");
+    }
+
+    fn bounded_child_resume_write_oversized_prefix(path: &Path, invalid_utf8: bool) {
+        use std::io::{Read as _, Write as _};
+        let original = std::fs::read(path).unwrap();
+        let mut file = std::fs::File::create(path).unwrap();
+        std::io::copy(
+            &mut std::io::repeat(b'x')
+                .take(crate::session_jsonl::MAX_TRANSCRIPT_LINE_BYTES as u64 + 64),
+            &mut file,
+        )
+        .unwrap();
+        if invalid_utf8 {
+            file.write_all(&[0xff]).unwrap();
+        }
+        file.write_all(b"\n").unwrap();
+        file.write_all(&original).unwrap();
+    }
+
+    #[test]
+    fn bounded_child_resume_quarantines_one_oversized_record_and_keeps_its_neighbours() {
+        let root = crate::test_support::tempdir();
+        let path = resume_fixture(root.path(), "preview");
+        bounded_child_resume_write_oversized_prefix(&path, false);
+        let transcript = read_transcript_strict(&path).unwrap();
+        assert_eq!(transcript.stats.oversized_lines, 1);
+        assert_eq!(transcript.quarantine.len(), 1);
+        assert_eq!(transcript.quarantine[0].line, 1);
+        assert!(transcript.quarantine[0].raw.is_empty());
+        let resumed = load_resumed_agent(&path, "agent-1").unwrap();
+        assert_eq!(resumed.messages.len(), 3);
+        assert_eq!(resumed.records[0].replacement, "preview");
+    }
+
+    #[test]
+    fn bounded_child_resume_invalid_utf8_inside_a_discarded_record_still_fails() {
+        let root = crate::test_support::tempdir();
+        let path = resume_fixture(root.path(), "preview");
+        bounded_child_resume_write_oversized_prefix(&path, true);
+        let error = load_resumed_agent(&path, "agent-1").unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("valid UTF-8"), "{message}");
+    }
+
+    #[test]
+    fn bounded_child_resume_keeps_pre_boundary_replacements_above_the_main_window_threshold() {
+        let root = crate::test_support::tempdir();
+        let path = resume_fixture(root.path(), "old-preview");
+        let filler = "x".repeat(crate::session_jsonl::SKIP_PRECOMPACT_THRESHOLD as usize + 1);
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(line(json!({"type":"tag", "tag":filler})).as_bytes())
+            .unwrap();
+        file.write_all(
+            line(json!({
+                "type":"system", "uuid":"boundary", "parentUuid":"u2",
+                "sessionId":"agent-1", "agentId":"agent-1", "isSidechain":true,
+                "subtype":"compact_boundary", "compactMetadata":{"trigger":"auto"}
+            }))
+            .as_bytes(),
+        )
+        .unwrap();
+        file.write_all(
+            line(json!({
+                "type":"assistant", "uuid":"after", "parentUuid":"boundary",
+                "sessionId":"agent-1", "agentId":"agent-1", "isSidechain":true,
+                "message":{"role":"assistant", "content":"after compact"}
+            }))
+            .as_bytes(),
+        )
+        .unwrap();
+        drop(file);
+        assert!(
+            std::fs::metadata(&path).unwrap().len()
+                > crate::session_jsonl::SKIP_PRECOMPACT_THRESHOLD
+        );
+        let resumed = load_resumed_agent(&path, "agent-1").unwrap();
+        assert_eq!(resumed.messages.len(), 4);
+        assert_eq!(resumed.records.len(), 1);
+        assert_eq!(resumed.records[0].replacement, "old-preview");
+        assert!(
+            matches!(resumed.messages[0].content.first(), Some(ContentBlock::Text(text)) if text == "run it")
+        );
+        assert!(
+            matches!(resumed.messages[3].content.first(), Some(ContentBlock::Text(text)) if text == "after compact")
+        );
     }
 
     #[test]

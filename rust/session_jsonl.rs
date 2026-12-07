@@ -1364,6 +1364,19 @@ pub const TRANSCRIPT_PREVIEW_READ_BYTES: u64 = 2 * 1024 * 1024;
 /// including the leading-BOM strip, CRLF handling, duplicate-uuid quarantine
 /// and line numbering.
 pub fn read_transcript(path: &Path) -> Result<LegacyTranscript> {
+    read_transcript_with_encoding(path, false)
+}
+
+/// Read the complete transcript with the bounded streaming parser while
+/// retaining the strict UTF-8 contract of child-agent resume. This deliberately
+/// does not apply the main-resume compact-window optimization: replacement
+/// records and sidechain entries before a boundary must remain available.
+/// Invalid UTF-8 is rejected even inside an oversized, quarantined record.
+pub fn read_transcript_strict(path: &Path) -> Result<LegacyTranscript> {
+    read_transcript_with_encoding(path, true)
+}
+
+fn read_transcript_with_encoding(path: &Path, strict_utf8: bool) -> Result<LegacyTranscript> {
     let metadata = fs::metadata(path)
         .with_context(|| format!("could not read legacy JSONL transcript {}", path.display()))?;
     if metadata.len() > MAX_TRANSCRIPT_READ_BYTES {
@@ -1375,11 +1388,24 @@ pub fn read_transcript(path: &Path) -> Result<LegacyTranscript> {
     }
     let file = fs::File::open(path)
         .with_context(|| format!("could not read legacy JSONL transcript {}", path.display()))?;
-    // `take` also bounds a file that is one huge line with no newline:
-    // `read_line_capped` cannot grow the reusable buffer past the per-record
-    // cap, and the outer `take` still bounds a file that grows while it is read.
-    let mut reader =
-        std::io::BufReader::new(file).take(MAX_TRANSCRIPT_READ_BYTES.saturating_add(1));
+    read_transcript_stream(path, file, MAX_TRANSCRIPT_READ_BYTES, strict_utf8)
+}
+
+fn read_transcript_stream<R: Read>(
+    path: &Path,
+    source: R,
+    max_bytes: u64,
+    strict_utf8: bool,
+) -> Result<LegacyTranscript> {
+    // Bound the raw reader before buffering/decoding so growth and even one
+    // unterminated oversized record cannot cause unbounded reads. Validation
+    // happens below the capped-line reader, including bytes it discards.
+    let mut reader = std::io::BufReader::new(Utf8CheckedRead {
+        inner: source.take(max_bytes.saturating_add(1)),
+        max_bytes,
+        consumed: 0,
+        utf8: strict_utf8.then(Utf8Pending::default),
+    });
     let mut parser = TranscriptParser::new(path);
     let mut line = Vec::new();
     let mut consumed = 0u64;
@@ -1392,9 +1418,9 @@ pub fn read_transcript(path: &Path) -> Result<LegacyTranscript> {
             break;
         }
         consumed = consumed.saturating_add(line_bytes as u64);
-        if consumed > MAX_TRANSCRIPT_READ_BYTES {
+        if consumed > max_bytes {
             bail!(
-                "legacy JSONL transcript {} grew past the {MAX_TRANSCRIPT_READ_BYTES}-byte read limit; reading stopped",
+                "legacy JSONL transcript {} grew past the {max_bytes}-byte read limit; reading stopped",
                 path.display()
             );
         }
@@ -1413,6 +1439,98 @@ pub fn read_transcript(path: &Path) -> Result<LegacyTranscript> {
     }
     parser.bytes_read = consumed;
     Ok(parser.finish())
+}
+
+/// A UTF-8 character may cross raw-read boundaries. Retain only its incomplete
+/// suffix (at most three bytes), never a copy of the transcript payload.
+#[derive(Default)]
+struct Utf8Pending {
+    bytes: [u8; 4],
+    len: usize,
+}
+
+impl Utf8Pending {
+    fn invalid() -> std::io::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        )
+    }
+
+    fn push(&mut self, mut bytes: &[u8]) -> std::io::Result<()> {
+        if self.len > 0 {
+            // The retained suffix came from an otherwise-valid UTF-8 prefix,
+            // so its first byte is a valid two-, three- or four-byte leader.
+            let width = match self.bytes[0] {
+                0xc2..=0xdf => 2,
+                0xe0..=0xef => 3,
+                _ => 4,
+            };
+            let take = bytes.len().min(width - self.len);
+            self.bytes[self.len..self.len + take].copy_from_slice(&bytes[..take]);
+            self.len += take;
+            bytes = &bytes[take..];
+            match std::str::from_utf8(&self.bytes[..self.len]) {
+                Ok(_) => self.len = 0,
+                Err(error) if error.error_len().is_some() => return Err(Self::invalid()),
+                Err(_) => return Ok(()),
+            }
+        }
+        if let Err(error) = std::str::from_utf8(bytes) {
+            if error.error_len().is_some() {
+                return Err(Self::invalid());
+            }
+            let suffix = &bytes[error.valid_up_to()..];
+            self.bytes[..suffix.len()].copy_from_slice(suffix);
+            self.len = suffix.len();
+        }
+        Ok(())
+    }
+
+    fn finish(&self) -> std::io::Result<()> {
+        if self.len == 0 {
+            Ok(())
+        } else {
+            Err(Self::invalid())
+        }
+    }
+}
+
+struct Utf8CheckedRead<R> {
+    inner: R,
+    max_bytes: u64,
+    consumed: u64,
+    utf8: Option<Utf8Pending>,
+}
+
+impl<R: Read> Read for Utf8CheckedRead<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        let count = self.inner.read(buffer)?;
+        self.consumed = self.consumed.saturating_add(count as u64);
+        // The take() sentinel can split a valid character. Diagnose the raw
+        // budget before UTF-8 validation/EOF so that artificial boundary is
+        // never mistaken for an invalid or truncated source character.
+        if self.consumed > self.max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "grew past the {}-byte read limit; reading stopped",
+                    self.max_bytes
+                ),
+            ));
+        }
+        if let Some(utf8) = &mut self.utf8 {
+            if count == 0 {
+                utf8.finish()?;
+            } else {
+                utf8.push(&buffer[..count])?;
+            }
+        }
+        Ok(count)
+    }
 }
 
 /// Read a bounded prefix of a transcript for a resume preview.
@@ -6306,6 +6424,127 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::fs;
+
+    #[test]
+    fn strict_transcript_utf8_accepts_every_character_boundary_split() {
+        let text = "ASCIIé中🦀tail";
+        for split in 0..=text.len() {
+            let mut utf8 = Utf8Pending::default();
+            utf8.push(&text.as_bytes()[..split]).unwrap();
+            utf8.push(&text.as_bytes()[split..]).unwrap();
+            utf8.finish().unwrap();
+        }
+        let mut utf8 = Utf8Pending::default();
+        for byte in text.as_bytes() {
+            utf8.push(std::slice::from_ref(byte)).unwrap();
+        }
+        utf8.finish().unwrap();
+    }
+
+    #[test]
+    fn strict_transcript_stream_handles_one_byte_reads_with_bom_and_unicode() {
+        struct OneByteRead<'a>(&'a [u8]);
+        impl Read for OneByteRead<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                let count = buffer.len().min(self.0.len()).min(1);
+                buffer[..count].copy_from_slice(&self.0[..count]);
+                self.0 = &self.0[count..];
+                Ok(count)
+            }
+        }
+        let source = format!(
+            "\u{feff}{}\r\n",
+            json!({
+                "type":"user", "uuid":"one", "message":{"content":"é中🦀"}
+            })
+        );
+        let transcript = read_transcript_stream(
+            Path::new("one-byte-child.jsonl"),
+            OneByteRead(source.as_bytes()),
+            source.len() as u64,
+            true,
+        )
+        .unwrap();
+        assert_eq!(transcript.entries.len(), 1);
+        assert!(transcript.quarantine.is_empty());
+        assert_eq!(transcript.entries[0].raw["message"]["content"], "é中🦀");
+        assert_eq!(transcript.stats.bytes_read, source.len() as u64);
+    }
+
+    #[test]
+    fn strict_transcript_utf8_rejects_invalid_and_incomplete_sequences() {
+        let invalid: &[&[u8]] = &[
+            b"\xff",
+            b"\xc0\xaf",
+            b"\xe0\x80\x80",
+            b"\xed\xa0\x80",
+            b"\xf4\x90\x80\x80",
+            b"\xf5\x80\x80\x80",
+            b"\x80",
+            b"\xc2A",
+            b"\xe4\xb8",
+            b"\xf0\x9f\xa6",
+        ];
+        for bytes in invalid {
+            for split in 0..=bytes.len() {
+                let mut utf8 = Utf8Pending::default();
+                let result = utf8
+                    .push(&bytes[..split])
+                    .and_then(|()| utf8.push(&bytes[split..]))
+                    .and_then(|()| utf8.finish());
+                assert!(result.is_err(), "bytes={bytes:?}, split={split}");
+            }
+        }
+    }
+
+    #[test]
+    fn strict_transcript_growth_after_the_stat_gate_is_bounded() {
+        struct CountedRead {
+            bytes: std::io::Cursor<Vec<u8>>,
+            count: std::rc::Rc<std::cell::Cell<usize>>,
+        }
+        impl Read for CountedRead {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                let count = self.bytes.read(buffer)?;
+                self.count.set(self.count.get() + count);
+                Ok(count)
+            }
+        }
+        // A source that was admitted by stat may subsequently grow. The stream
+        // parser must stop at budget+1, including an unterminated physical line.
+        let count = std::rc::Rc::new(std::cell::Cell::new(0));
+        let source = CountedRead {
+            bytes: std::io::Cursor::new(vec![b'x'; 4096]),
+            count: count.clone(),
+        };
+        let path = Path::new("grew-child.jsonl");
+        let error = read_transcript_stream(path, source, 64, true).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("grew-child.jsonl"), "{message}");
+        assert!(
+            message.contains("grew past the 64-byte read limit"),
+            "{message}"
+        );
+        assert_eq!(count.get(), 65, "the underlying source stays bounded");
+    }
+
+    #[test]
+    fn strict_transcript_budget_sentinel_does_not_turn_valid_unicode_into_invalid_utf8() {
+        // Both limits force Take's sentinel to cut a complete source character.
+        // This is a grown source, not a source containing invalid UTF-8.
+        for (source, budget) in [("中".as_bytes(), 1), ("🦀".as_bytes(), 2)] {
+            let error = read_transcript_stream(
+                Path::new("unicode-grown-child.jsonl"),
+                std::io::Cursor::new(source),
+                budget,
+                true,
+            )
+            .unwrap_err();
+            let message = format!("{error:#}");
+            assert!(message.contains("read limit; reading stopped"), "{message}");
+            assert!(!message.contains("valid UTF-8"), "{message}");
+        }
+    }
 
     /// Legacy `stripBOM` parity (`src/utils/jsonRead.ts`, probed under bun):
     /// a leading document BOM is stripped, so the first entry loads with an
