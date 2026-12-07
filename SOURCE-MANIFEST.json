@@ -87,7 +87,7 @@
     "rust/file_history.rs": "7d9237d2c189e7ba58e064dfcb8f1668c17417b4f899f3c5ad1000d825b8b7b2",
     "rust/files_api.rs": "8abea6e9473c291b225e04d64f4982111c36ffce850ebc55a9b34534c3a19958",
     "rust/format.rs": "cc8a2e955ff6dba50a95dce75b2635d5628ecb04eed8f852d98fd032d1515580",
-    "rust/fs_atomic.rs": "12452ab46cb8cecb7ed98e6eb6e5ed013ad033f8f0850d979c8bbef1792ec801",
+    "rust/fs_atomic.rs": "6b9b2131389a5edcbe4e115ce9500ae2d026f1228c0afe5e69e39e68c0e01873",
     "rust/fs_operations.rs": "488df69dfd50e4b9cb622539df2fc23f74639de416ad6a7c8df44eb196e68111",
     "rust/git_diff.rs": "da936f2a25d8ff3091d1c98eab8e4f11319a14559058ccf8b75cd79704d02c0e",
     "rust/git_operation.rs": "11f059de56db91e43d65526ec88be209919b69067b516ce56d7fd1797456fe8c",

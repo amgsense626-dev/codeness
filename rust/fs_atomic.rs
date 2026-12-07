@@ -361,22 +361,35 @@ mod windows_long_path_tests {
     }
 
     #[test]
-    fn bare_filename_in_a_long_current_directory_commits() {
-        let (_scratch, parent) = long_windows_test_parent();
-        // SetCurrentDirectoryW needs the verbatim spelling for this fixture.
-        // Keep the write relative so it still exercises a real long cwd.
-        let cwd_parent = fs::canonicalize(&parent).unwrap();
+    fn relative_long_destination_from_a_short_current_directory_commits() {
+        use std::os::windows::ffi::OsStrExt;
+        let scratch = crate::test_support::tempdir();
+        let cwd_parent = fs::canonicalize(scratch.path()).unwrap();
+        assert!(
+            cwd_parent.as_os_str().encode_wide().count() < 260,
+            "use a short CODENESS_TEST_ROOT for this fixture"
+        );
+        // Windows rejected entering the long parent with error 206 even when
+        // canonicalized. Exercise a relative long destination from a short cwd.
         let _cwd = crate::test_support::CwdGuard::enter(&cwd_parent);
         assert_eq!(
             fs::canonicalize(std::env::current_dir().unwrap()).unwrap(),
             cwd_parent
         );
-        write_atomic(
-            Path::new("relative.json"),
-            b"relative",
-            &WriteOptions::default(),
-        )
-        .unwrap();
+        let mut relative_parent = PathBuf::from("relative-parent");
+        while relative_parent.as_os_str().encode_wide().count() < 330 {
+            relative_parent.push("long-path-segment-pppppppppppppppppppppppppppp");
+        }
+        let relative_target = relative_parent.join("relative.json");
+        assert!(relative_target.is_relative());
+        assert!(relative_target.as_os_str().encode_wide().count() > 330);
+        let parent = cwd_parent.join(&relative_parent);
+        fs::create_dir_all(&parent).unwrap();
+        write_atomic(&relative_target, b"relative", &WriteOptions::default()).unwrap();
+        let actual = fs::canonicalize(&relative_target).unwrap();
+        assert_eq!(actual.parent().unwrap(), fs::canonicalize(&parent).unwrap());
         assert_eq!(fs::read(parent.join("relative.json")).unwrap(), b"relative");
+        assert!(!cwd_parent.join("relative.json").exists());
+        assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
     }
 }
