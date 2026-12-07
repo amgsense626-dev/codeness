@@ -341,9 +341,10 @@ pub fn write_graceful_terminal_restore(out: &mut impl Write, armed: bool, is_ter
         // stop, so a terminal the user asked to keep its title keeps it.
         // The sequence is the fixed layout documented on
         // `graceful_terminal_restore_sequence`; the title leg occupies
-        // the trailing `ESC]0; BEL` (6 bytes).
+        // the trailing `ESC]0; BEL` (5 bytes). Preserve the preceding
+        // progress-clear BEL so the OSC command remains terminated.
         let sequence = graceful_terminal_restore_sequence();
-        let split = sequence.len().saturating_sub(6);
+        let split = sequence.len() - b"\x1b]0;\x07".len();
         let _ = out.write_all(&sequence[..split]);
         let _ = out.flush();
         return;
@@ -5114,6 +5115,7 @@ mod tests {
 
     #[test]
     fn graceful_restore_writer_respects_armed_and_title_gates() {
+        let _env = crate::env_guard::EnvGuard::remove("CLAUDE_CODE_DISABLE_TERMINAL_TITLE");
         #[derive(Default)]
         struct FakeStdout {
             bytes: Vec<u8>,
@@ -5143,6 +5145,18 @@ mod tests {
         let mut out = FakeStdout::default();
         write_graceful_terminal_restore(&mut out, true, true);
         assert_eq!(out.bytes, graceful_terminal_restore_sequence());
+    }
+
+    #[test]
+    fn disabled_title_restore_preserves_progress_terminator() {
+        let _env = crate::env_guard::EnvGuard::set("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "true");
+        let mut out = Vec::new();
+        write_graceful_terminal_restore(&mut out, true, true);
+        assert_eq!(
+            out,
+            b"\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1049l\x1b[?2004l\x1b[?25h\x1b]9;4;0\x07"
+        );
+        assert!(!out.ends_with(b"\x1b]0;\x07"));
     }
 
     #[test]

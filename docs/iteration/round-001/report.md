@@ -18,9 +18,9 @@ No model requests or acceptance commands from input records were executed by the
 
 ## Still pending
 
-- R001-T01: developer reports deterministic old-code failures for both incoming/outgoing edge preservation, plus a fix and five concurrency/compatibility tests in only `rust/tools/task_store.rs`. Focused validation remains queued behind Cargo build locking; no test pass claimed yet. Independent code review returned PASS with no introduced defect found, but post-fix executable tests remain BLOCKED by iteration.rs compilation; this task is not accepted.
-- R001-T03: conservative background registration timeout implemented in lifecycle.rs (213 insertions, 10 deletions), including late-publication terminal-state preservation. Independent code review PASS. Developer's focused test hit the same iteration.rs compile blocker; main sequential post-repair run pending. No executable acceptance claimed yet.
-- R001-T04: durable bounded iteration bookkeeping library, minimal library export and filesystem tests. Latest library iteration gate: 12 passed, zero failed (b3itwhh5a); independent read-only review found no concrete introduced bug. TaskStore/lifecycle stages of the sequential command remain pending. This is NOT a wired autonomous worker or CLI.
+- R001-T01: deterministic old-code edge-loss reproduction, reviewed fix and five concurrency/compatibility regressions; post-fix TaskStore suite PASS, 53 tests. The original fs4 compilation blocker was repaired. Existing delete/reset races remain outside this change.
+- R001-T03: conservative registration timeout and late-publication preservation implemented and independently reviewed. Lifecycle suite: 64 passed, 2 failed; the complete lifecycle gate remains failed. Terminal restoration and unavailable host symlink privilege are being reconciled separately.
+- R001-T04: bounded iteration bookkeeping library independently reviewed; 12 library tests PASS, and the dedicated iteration_state integration target has completed successfully. This is not a wired autonomous worker or CLI.
 
 ## PR handoff — latest executable results
 
@@ -44,14 +44,42 @@ The working-tree global formatting PASS included an excluded file_tools.rs line-
 | cargo audit | NOT RUN: not installed |
 | cargo nextest | NOT RUN: not installed |
 | Broad CI-style binary/lib suite | FAIL: 10,620 passed, 89 failed, 9 ignored; four excluded tests. Log includes uncontrolled host-environment failures and TaskStore intentional old-source reproduction tests overlapping a Cargo rebuild. Classification and corrected sequential focused runs pending. |
-| Latest focused TaskStore gate | BLOCKED before tests by new iteration.rs fs4 API mismatch. Source now uses explicit `FileExt::try_lock` plus `TryLockError::WouldBlock`; post-repair sequential gate b3itwhh5a is pending. |
-| Independent TaskStore review | PASS for narrow introduced changes; pre-existing delete/reset races remain. No post-fix executable acceptance until focused gate runs. |
-| Full integration suite | NOT RUN yet |
+| Latest focused TaskStore gate | PASS, 53 tests after fs4 API repair (b3itwhh5a). |
+| Independent TaskStore review | PASS for narrow introduced changes; pre-existing delete/reset races remain. |
+| Dedicated iteration_state integration target | PASS, 6 tests / 0 failures (btqheg5h9). |
+| Full integration suite | NOT RUN; cli_fixture CI repair/validation in progress. |
 | Live multi-round/24-hour execution | NOT RUN; do not equate mock-clock tests with live evidence |
+
+## CLI repair review rejection — 2026-12-07T11:55:36+08:00
+
+First repair result: 62 passed / 3 failed, then two additional assertion corrections without a rerun. Independent review FAIL: help-only Chrome checks did not exercise parsing; exact auth output depended on inherited proxy/CA/mTLS configuration; a no-provider assertion could wait through request timeouts; plugin commands could select real checkout settings. A tautological fixture-written final-state assertion also needs replacement. These are test-quality findings, not approval to alter production behavior or skip checks.
+
+Repair attempt 2 runs as wf_2056fda0-74b (task wkbz5be0o), with one writer owning only tests/cli_fixture.rs and a separate non-writing reviewer. The remaining observed marketplace scratch push failed with Git Bash access denied; it remains unmodified and unresolved until rerun evidence. No current-source green CLI suite, remote CI recovery, full integration acceptance or 24-hour completion is claimed.
+
+## Third CLI isolation repair — 2026-12-07T12:35:48+08:00
+
+Second review reproduced two remaining isolation failures. Main explicitly nulled branch-child stdin and scrubbed OAuth client ID plus token/API/authorize/redirect overrides in the fixture helper. Targeted reproductions now PASS with harness stdin held open (1 test, 0.47s) and deliberately contaminated OAuth destinations (1 test, 0.15s).
+
+Final edited full CLI fixture command completed: **64 passed, 1 failed**, no ignored/filtered tests, 20.10s, exit 101. The only failure is the unchanged marketplace scratch Git push, where Git for Windows sh.exe reports NtCreateDirectoryObject 0xC0000022 before product update behavior. All seven originally supplied failures are absent. The suite remains failed; no elevated execution or test skip applied. Third independent review wf_fbd046fc-3c3 returned PASS for the two requested isolation fixes and substantive remaining assertions. It noted pre-existing CLAUDE_CODE_CUSTOM_OAUTH_URL sensitivity not covered by the specific passing probes. The overall CLI gate remains BLOCKED by the local Git scratch failure; after three repair attempts, further fixture defects are to be checkpointed rather than retried indefinitely.
+
+Owned Rust formatting and diff checks passed. No new commits/pushes; original user changes remain separate. Local working-tree tests still do not prove the clean PR snapshot, coverage percentages, entire integration suite, continuous execution, or 24-hour goal.
+
+## Isolated reviewed-source snapshot validation
+
+Task b471nlirg completed against committed HEAD 8959d30 plus only reviewed lifecycle.rs and cli_fixture.rs overlays in a fresh ignored source directory, excluding original user dirty production changes. Formatting passed; iteration library 12/12 and iteration integration 6/6 passed. CLI fixtures: 64 passed / 1 failed, 20.08s, exit 101; the same fixture Git push failed with sh.exe NtCreateDirectoryObject 0xC0000022 before product update behavior. Overlay hashes and logs remain under target/iteration-ci-logs/reviewed-snapshot*. This confirms the reviewed source reproduces the narrow results without unrelated changes; it does not establish remote CI recovery or whole-round acceptance. The user subsequently explicitly authorized committing and pushing these reviewed CI repairs and their records to the existing PR; earlier no-new-commit/push statements are historical checkpoints.
+
+## Continuing validation / CI repair
+
+- Dedicated iteration_state integration target: **6 passed, 0 failed** (0.18s).
+- Terminal restore regression fix: disabled-title suffix uses its actual five-byte length, preserving the preceding progress OSC terminator. Existing writer test now explicitly isolates the title environment setting. Independent review PASS; focused `restore` filter **93 passed, 0 failed** (4.58s). No blanket test skips or permission elevation.
+- Supplied remote failures are from main `8c99617`, not PR `8959d30`. Integration and both coverage jobs stop at the same seven cli_fixture assertions, before coverage percentage gates. Those fixtures are being reconciled against intentional current contracts with byte-preservation and negative-path checks; see `run-2026-12-07/ci-diagnosis.md`. The remote gates have not been rerun or declared green.
+- Background registration timeout regressions: **6 passed, 0 failed** (0.34s). The previously unresolved `permissions::tests::shell_grants_never_override_path_denies` assertion passed its exact single-thread rerun (**1 passed**, 13.19s); no permission implementation or assertion was altered. This isolated result does not establish the root cause of the earlier broad-suite failure.
+- Lifecycle serial rerun after terminal fix: **66 passed, 0 failed** in 31.66s (bhqepl1m2), with the one named worktree symlink test explicitly excluded because its OS privilege prerequisite is unavailable. That excluded test is NOT RUN in this command, not passed; this is not a green full lifecycle suite without exclusions.
+- New terminal/CLI fixes are local and uncommitted at this checkpoint. Worktree symlink privilege remains an unresolved validation limitation.
 
 ## Broad-failure classification (independent read-only pass)
 
-The completed baseline log contains 22 missing-ripgrep failures, seven Windows symlink-privilege failures, two deterministic old-source TaskStore edge-loss reproductions, and additional environment/global-state/shell or unresolved source issues. Do not sum overlapping groups as a proven full root-cause partition. A permission allow/deny assertion remains important and needs controlled rerun; it has not been dismissed as environment-only.
+The completed baseline log contains 22 missing-ripgrep failures, seven Windows symlink-privilege failures, two deterministic old-source TaskStore edge-loss reproductions, and additional environment/global-state/shell or unresolved source issues. Do not sum overlapping groups as a proven full root-cause partition. The permission allow/deny assertion passed the recorded exact single-thread rerun; its earlier broad-run failure root cause remains unresolved and has not been dismissed as environment-only.
 
 Independent iteration-state code review found no concrete introduced bug, but did not run tests or inspect fs_atomic/dependency implementation. Main verified the locked fs4 1.1.0 source API separately. Review is not executable acceptance.
 

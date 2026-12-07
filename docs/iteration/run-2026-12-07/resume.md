@@ -1,48 +1,49 @@
 # Resume this improvement run
 
-This is an engineering handoff, not a product runtime state format. Do not treat this document as proof that an autonomous scheduler exists.
+Engineering handoff only, not product scheduler runtime state. Latest checkpoint: 2026-12-07T12:22:23+08:00.
 
-## Run boundary
+## Boundaries
 
-- Started: 2026-12-07T10:04:12+08:00.
-- Requested deadline: 2026-12-08T10:04:12+08:00.
-- Repository branch at start: `codex/codenness-round7`; HEAD `8c99617`.
-- Read `baseline.md` in this directory before changing files. Its starting-diff hash distinguishes the user's original edits from run changes.
-- Never reset, stash, overwrite, or include the user's original changes in a blanket commit.
-- No remote pushes, releases, publication, permission elevation, destructive Git operations, or commits are authorized automatically.
+- Run started 2026-12-07T10:04:12+08:00; requested deadline 2026-12-08T10:04:12+08:00.
+- Branch codex/codenness-round7; starting HEAD 8c99617. Latest authorized pushed HEAD 8959d30 (feature commit 6a2f98e plus PR handoff docs).
+- Existing ready PR: https://github.com/amgsense626-dev/codeness/pull/4, base main. Desktop binding failed; Auto-fix not enabled. Do not poll CI or infer remote success from local tests.
+- The user subsequently explicitly requested pushing the CI fixes. This authorizes committing/pushing the reviewed CLI fixture and terminal restore changes plus their records to the existing PR branch; it does not authorize staging unrelated dirty files, merging, or future uploads outside this scope.
+- No automatic publication, release, merge, permission escalation, destructive Git action, reset, stash, or blanket staging.
 
-## In progress
+## Original changes to preserve
 
-- Read-only architecture/iteration/security audit workflow: `wf_41320a57-965` (await notification; do not duplicate its search).
-- Round 001 development/review workflow: `wf_9c1e0ca0-b1a`. Exclusive writer owns `rust/tools/task_store.rs`; do not edit it concurrently. Plan is `docs/iteration/round-001/plan.md`.
-- Baseline compilation: PASS, background task `b7ihbeohf` (12 binary warnings, three manifest warnings).
-- Baseline formatting: FAIL, background task `bbsut6xyz`. Main later made ONLY the exact rustfmt-required one-call line-wrapping change at file_tools.rs:1705 (same arguments/behavior), not a blanket format. Original user changes otherwise remain; final global format check pending. New iteration.rs/tests formatted individually after writer stopped.
-- Baseline task-store tests: background task `bsn8rmlx5` (await notification).
-- Strict Clippy baseline: background task `blxic3elf` (await notification).
-- Library baseline tests: background task `buz2scdup` (await notification).
-- `cargo nextest`: unavailable (not installed). `git diff --check`: PASS (line-ending warnings only).
-- Task-store baseline: PASS (48 tests, 0 failures).
-- Library baseline: PASS (101 tests, 0 failures).
-- Strict all-target Clippy: FAIL (153 library / 188 library-test errors; pre-existing lint debt such as unnested-or-patterns and doc-markdown). Do not claim strict lint readiness.
-- Audit workflow completed with synthesis recommending conservative abandoned `Starting` background-record reconciliation in `rust/lifecycle.rs`; implementation remains pending in workflow `wf_21a0703e-8d6`.
-- Dependency policy: `cargo deny check` passed with warnings.
-- `cargo audit` unavailable: cargo-audit is not installed. Do not report it as passed.
+Read baseline.md for original dirty inventory and diff hash. Original source/tests remain uncommitted. Pre-existing untracked quality_pair.py/schema/test_quality_pair.py also remain local; only import repairs were made here. The single local file_tools.rs line-wrap is declared in the report and excluded from the PR.
 
-Background task IDs are local to the original process. After restart, inspect actual process status and available command output; do not presume a task completed. Completed work requires source changes, independent review, and test evidence. If execution status is uncertain, reconcile it rather than silently re-running side effects.
+## Verified evidence (not whole-round acceptance)
 
-## Current implementation ownership and continuation
+- Iteration bookkeeping library tests: 12/12 PASS.
+- Dedicated iteration_state integration target: 6/6 PASS.
+- TaskStore suite after concurrent additive-edge fix: 53/53 PASS; independent narrow review PASS. Existing delete/reset races are not fixed.
+- Background registration timeout regressions: 6/6 PASS; independent narrow review PASS.
+- Local terminal restore suffix fix: independent review PASS; restore filter 93/93 PASS. Lifecycle serial filter: 66/66 PASS with the one named symlink-privilege-dependent test excluded, NOT counted as passed.
+- permissions::tests::shell_grants_never_override_path_denies exact single-thread rerun: 1/1 PASS; earlier broad-run root cause not proved.
+- Offline pre-existing quality script tests after two import repairs: 10/10 PASS; scripts excluded from PR.
+- Global formatting passed in dirty working tree, not a clean PR-snapshot check. Strict Clippy failed with existing lint debt. cargo deny passed with warnings. cargo audit/nextest unavailable.
 
-- wf_9c1e0ca0-b1a / task wz7bab4ds: single writer for rust/tools/task_store.rs, then independent reviewer. Await result; no concurrent edits.
-- wf_21a0703e-8d6 / task w0xlg3ipl: single writer for rust/lifecycle.rs, then independent reviewer. Conservative no-PID launch timeout only.
-- wf_32789759-35a / task wyz5sk37h: writer stopped by main after fs4 compile mismatch blocked peer tests. Workflow ended writer_missing; do not treat as completed implementation/review. Writer repaired FileExt::try_lock and TryLockError matching before stopping; source verified but test pass still pending. No writer currently owns iteration.rs/lib.rs/tests/iteration_state.rs.
-- wf_19daeaa6-23d / task w464osbph: read-only independent iteration-state review and classification of completed broad-suite failures; no cargo subprocesses in these agents.
-- Main sequential validation task b3itwhh5a: library iteration tests, then binary TaskStore tests, then lifecycle tests, chained with && (later steps NOT RUN if an earlier one fails). Await notification; no duplicate builds.
-- Reporting repairs: workflows wf_27d6cb10-cc7 and wf_f5e347b9-bce completed. quality_pair.py adds only import os; test_quality_pair.py explicitly imports patch. Main reran offline tests: 10/10 PASS (0.017s). These remain user-owned untracked files: do not blanket-commit them.
-- Broad suite b3bbir39r FAILED: 10,620 passed, 89 failed, 9 ignored, 4 filtered. Included deliberate TaskStore old-source regressions and numerous env/tool/symlink/global-state problems. Initial invocation did not clear host provider variables or set CI thread limit, so do not blame all failures on source or call it a clean CI baseline. Classify, then use a controlled rerun. Cargo builds serialize; avoid duplicated queued builds.
-- Read docs/iteration/round-001/report.md and run-2026-12-07/audit.md for evidence and unresolved gates. No whole-round acceptance yet.
+## Current CLI repair
+
+Old main CI runs 47692315282 and 47692315451 both checked out 8c99617. Integration and both coverage jobs fail at the same seven cli_fixture assertions; coverage thresholds were not reached. See ci-diagnosis.md.
+
+- First writer/review workflow wf_4f32afb7-e60: 62 passed / 3 failed before two later corrections; independent review FAIL (test coverage/isolation). Do not use that as final evidence.
+- Second workflow wf_2056fda0-74b completed with review FAIL: held-open harness stdin and inherited OAuth authorize URL caused reproducible fixture failures. Main applied third repair (null branch stdin, scrub explicit OAuth destinations/client ID). Third review wf_fbd046fc-3c3 PASS. Specific open-stdin and OAuth-contamination probes each passed. No writer/reviewer remains active for this file; do not restart old workflows.
+- Second writer's run was invalidated by accidentally exporting ARGV0=rg globally, causing CLI children to dispatch embedded search. Stopped after 600s; failures are not meaningful product evidence. This was a testing error, not a passing run.
+- Main corrected child-only launcher removed ARGV0, cleared existing CI provider inventory, and left ARGV0 scoped only inside the ignored rg.cmd adapter. Main run be2tjlvyj completed normally: 64 passed / 1 failed, exit 101, 22.57s. Log target/iteration-ci-logs/cli-fixture-controlled.log. All seven original assertion failures absent.
+- Sole remaining failure marketplace_update_pulls_git_cache_and_records_timestamp occurs during fixture git push, with Git for Windows sh.exe NtCreateDirectoryObject 0xC0000022. No test skip, permission escalation, or product workaround applied. Suite is not green.
+- Read-only launcher review wf_a59fa1f1-828 found timeout cleanup was unbounded. Main bounded taskkill/wait and made unverified cleanup explicit in the ignored launcher after the normal-exit run. No timeout path test performed.
+
+## Local uncommitted session changes
+
+rust/lifecycle.rs (terminal restore only); tests/cli_fixture.rs (CLI contract and isolation repair); docs/iteration/round-001/report.md; docs/iteration/run-2026-12-07/ci-diagnosis.md; this handoff and ignored progress.json. Keep these separate from original user files. Ignored target/iteration-test-tools scripts/logs are not deliverables to commit.
 
 ## Next action
 
-Use the independent audit synthesis to choose a small, high-value implementation with clear acceptance tests. Assign one writer per file; independent reviewers must not implement the code they approve. Preserve existing TaskStore, BackgroundTasks, permissions, Session format, and Worktree APIs. Avoid building a second task scheduler or claiming a 24-hour live result based on a mock-clock test.
+The third repair final full working-tree suite (bex9fdlg4) completed 64 passed / 1 failed in 20.10s, same Git scratch failure. Review PASS is narrow: general CLAUDE_CODE_CUSTOM_OAUTH_URL contamination remains an uncovered pre-existing boundary. Three repair rounds are exhausted; no indefinite test-patching loop.
 
-Record each round under `docs/iteration/round-N/report.md`, with PASS/FAIL/NOT RUN evidence and unresolved blockers. Re-read the previous round before planning the next. Stop creating non-urgent tasks at the requested deadline, checkpoint unfinished work, and report what actually ran.
+Isolated snapshot validation b471nlirg completed against committed HEAD 8959d30 plus ONLY reviewed rust/lifecycle.rs and tests/cli_fixture.rs overlays, excluding original user dirty production code. Formatting passed; iteration library 12/12 and iteration integration 6/6 passed. Full CLI fixtures: 64 passed / 1 failed, 20.08s, exit 101; the same fixture Git push failed with sh.exe NtCreateDirectoryObject 0xC0000022 before product update behavior. Logs/overlay hashes are under target/iteration-ci-logs/reviewed-snapshot*. The CLI gate remains BLOCKED, not accepted. The user explicitly authorized pushing these CI repairs to the existing PR; no unrelated files may be included.
+
+Whole-round acceptance, continuous coordinator/iterate CLI, real multi-round run and live 24-hour validation remain unfulfilled. The iteration library is bookkeeping only. At the requested deadline, stop creating nonurgent work and checkpoint unfinished tasks truthfully.

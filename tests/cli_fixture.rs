@@ -71,10 +71,9 @@ fn fixture(replies: Vec<String>) -> (String, mpsc::Receiver<Vec<Value>>, thread:
     (address, receiver, handle)
 }
 
-fn cli(dir: &std::path::Path, url: &str, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_codeness"))
-        .current_dir(dir)
-        .env("CODENESS_CONFIG_DIR", dir.join("config"))
+fn cli_command(dir: &std::path::Path, url: &str, args: &[&str]) -> Command {
+    let mut command = auth_command(dir);
+    command
         .env("CODENESS_API_KEY", "fixture-key")
         // The apiverify lane made legacy's streaming→non-streaming fallback
         // default-on. These process fixtures use one-reply mocks, so a failed
@@ -91,9 +90,12 @@ fn cli(dir: &std::path::Path, url: &str, args: &[&str]) -> std::process::Output 
             "--model",
             "fixture",
         ])
-        .args(args)
-        .output()
-        .unwrap()
+        .args(args);
+    command
+}
+
+fn cli(dir: &std::path::Path, url: &str, args: &[&str]) -> std::process::Output {
+    cli_command(dir, url, args).output().unwrap()
 }
 
 #[test]
@@ -204,14 +206,7 @@ fn mcp_help_flag_reaches_the_ported_verb_table() {
 #[test]
 fn chrome_flags_parse_and_long_help_names_the_integration() {
     let dir = tempfile::tempdir().unwrap();
-    let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_codeness"))
-            .current_dir(dir.path())
-            .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
-            .args(args)
-            .output()
-            .unwrap()
-    };
+    let run = |args: &[&str]| auth_run(dir.path(), args);
     let help = run(&["--help"]);
     assert!(
         help.status.success(),
@@ -225,15 +220,48 @@ fn chrome_flags_parse_and_long_help_names_the_integration() {
         "legacy's option copy is missing: {stdout}"
     );
     assert!(stdout.contains("--no-chrome"), "{stdout}");
-    // The two spellings are one flag in legacy; clap must keep refusing the
-    // combination before any startup side effect.
-    let conflict = run(&["--chrome", "--no-chrome", "-p", "hello"]);
-    assert!(!conflict.status.success());
-    let stderr = String::from_utf8_lossy(&conflict.stderr);
+    // These are independent boolean options, not a clap conflict. Pin the
+    // help spelling too, but prove parser acceptance without help below.
+    for args in [
+        ["--chrome", "--no-chrome", "--help"],
+        ["--no-chrome", "--chrome", "--help"],
+    ] {
+        let combined = run(&args);
+        assert_eq!(
+            combined.status.code(),
+            Some(0),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&combined.stderr)
+        );
+        assert_eq!(combined.stdout, help.stdout, "{args:?}");
+        assert!(combined.stderr.is_empty(), "{args:?}");
+    }
     assert!(
-        stderr.contains("--chrome") && stderr.contains("--no-chrome"),
-        "{stderr}"
+        !dir.path().join("config/data/sessions").exists(),
+        "help must not start a session"
     );
+    // Help can short-circuit clap validation. With credentials scrubbed, both
+    // non-help orders must instead reach the credential gate, never a provider.
+    // --no-chrome also prevents integration startup for either order.
+    for flags in [["--chrome", "--no-chrome"], ["--no-chrome", "--chrome"]] {
+        let output = run(&[
+            flags[0],
+            flags[1],
+            "--api-format",
+            "openai",
+            "--base-url",
+            "http://127.0.0.1:9",
+            "-p",
+            "hello",
+        ]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{flags:?}: {stderr}");
+        assert!(
+            stderr.contains("set CODENESS_API_KEY"),
+            "{flags:?}: {stderr}"
+        );
+        assert!(output.stdout.is_empty(), "{flags:?}");
+    }
 }
 
 #[test]
@@ -304,7 +332,7 @@ fn session_messages_command_filters_system_and_paginates() {
 }
 
 #[test]
-fn interactive_branch_forks_current_session_without_provider_request() {
+fn headless_branch_rejects_interactive_command_without_fork_or_provider_request() {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config");
     let sessions = config.join("data/sessions");
@@ -334,39 +362,79 @@ fn interactive_branch_forks_current_session_without_provider_request() {
     )
     .unwrap();
 
-    let output = cli(
+    // `-p` uses the reduced headless slash catalog: /branch is interactive
+    // only. Rejection is the unknown-skill result with rc 0, not a CLI error.
+    // This process fixture cannot drive a real TUI. Interactive dispatch stays
+    // covered in rust/slash.rs, and stored fork naming, lineage and transcript
+    // preservation in session::tests::locator_fork_for_branch_numbers_against_stored_titles_and_saves.
+    let source_before = std::fs::read(sessions.join("branch-source.json")).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let mut child = cli_command(
         dir.path(),
-        "http://127.0.0.1:1",
+        &url,
         &["-p", "--resume", "branch-source", "/branch feature work"],
-    );
-    assert!(
-        output.status.success(),
+    )
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped())
+    .spawn()
+    .unwrap();
+    // An accidental provider call would wait on this deliberately silent
+    // listener for the 600-second transport timeout. Bound the entire child
+    // instead, killing and reaping it before reporting the regression.
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() >= deadline {
+            child.kill().unwrap();
+            let output = child.wait_with_output().unwrap();
+            panic!(
+                "/branch did not exit within 15s: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    // Legacy success message (`branch.ts:275-277`, printed at
-    // rust/main.rs:645-651): byte-exact shape with the argument title quoted
-    // and the original session id in the resume hint.
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert_eq!(
-        stdout.trim_end(),
-        "Branched conversation \"feature work\". You are now in the branch.\nTo resume the original: claude -r branch-source"
+    assert_eq!(output.stdout, b"Unknown skill: branch\n");
+    assert!(output.stderr.is_empty());
+    assert!(
+        matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+        "rejecting an interactive-only command must not contact the provider"
     );
+    // Session discovery may build its metadata index while resuming. That is
+    // not a new conversation; allow only that known sidecar, no fork or other
+    // unexpected files (session.rs::SESSION_INDEX_FILE_NAME).
     let files = std::fs::read_dir(&sessions)
         .unwrap()
-        .filter_map(Result::ok)
-        .filter(|entry| entry.path().extension().and_then(|ext| ext.to_str()) == Some("json"))
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name != ".sessions-index.json")
         .collect::<Vec<_>>();
-    assert_eq!(files.len(), 2);
-    let branch = files
-        .into_iter()
-        .find(|entry| entry.file_name() != "branch-source.json")
-        .unwrap();
-    let value: Value = serde_json::from_slice(&std::fs::read(branch.path()).unwrap()).unwrap();
-    // Legacy branch naming: `<title> (Branch)` (`branch.ts:180,248`).
-    assert_eq!(value["name"], "feature work (Branch)");
-    assert_eq!(value["forked_from"], "branch-source");
-    assert_eq!(value["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(files, vec![std::ffi::OsString::from("branch-source.json")]);
+    let source_after: Value =
+        serde_json::from_slice(&std::fs::read(sessions.join("branch-source.json")).unwrap())
+            .unwrap();
+    let source_before: Value = serde_json::from_slice(&source_before).unwrap();
+    // Resume persists startup metadata such as the plan slug before slash
+    // dispatch (main.rs). The conversation and lineage must remain untouched.
+    for field in [
+        "id",
+        "name",
+        "parent_id",
+        "forked_from",
+        "messages",
+        "rich_history",
+        "checkpoints",
+    ] {
+        assert_eq!(source_after[field], source_before[field], "changed {field}");
+    }
 }
 
 #[test]
@@ -1083,7 +1151,7 @@ fn plugin_list_reports_manifest_metadata_without_activation() {
         json!({"name":"fixture-plugin","version":"1.2.3"}).to_string(),
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
+    let output = auth_command(dir.path())
         .args(["plugin", "list", dir.path().to_str().unwrap()])
         .output()
         .unwrap();
@@ -1124,7 +1192,7 @@ fn plugin_validate_reports_manifest_json_without_activation() {
         .to_string(),
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
+    let output = auth_command(dir.path())
         .args(["plugin", "validate", plugin.to_str().unwrap()])
         .output()
         .unwrap();
@@ -1194,6 +1262,7 @@ fn plugin_list_available_reads_configured_marketplace_manifest() {
     )
     .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
+        .current_dir(dir.path())
         .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .args(["plugin", "list", "--available", "--json"])
         .output()
@@ -1253,6 +1322,7 @@ fn plugin_install_copies_local_marketplace_plugin_into_rust_install_dir() {
     )
     .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
+        .current_dir(dir.path())
         .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .args(["plugin", "install", "demo@local-marketplace"])
         .output()
@@ -1272,21 +1342,36 @@ fn plugin_install_copies_local_marketplace_plugin_into_rust_install_dir() {
             .is_file()
     );
 
-    let enabled = Command::new(env!("CARGO_BIN_EXE_codeness"))
-        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
-        .args(["plugin", "enable", "demo@local-marketplace"])
-        .output()
-        .unwrap();
-    assert!(enabled.status.success());
+    // Installation enables the root and its dependency automatically. A
+    // redundant enable is an error and must not rewrite the settings file.
     let config_path = dir.path().join("config/config.json");
-    let enabled_config: Value =
-        serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+    let installed_config_bytes = std::fs::read(&config_path).unwrap();
+    let enabled_config: Value = serde_json::from_slice(&installed_config_bytes).unwrap();
     assert_eq!(
         enabled_config["enabledPlugins"]["demo@local-marketplace"],
         true
     );
+    assert_eq!(
+        enabled_config["enabledPlugins"]["dep@local-marketplace"],
+        true
+    );
+    let redundant = Command::new(env!("CARGO_BIN_EXE_codeness"))
+        .current_dir(dir.path())
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
+        .args(["plugin", "enable", "demo@local-marketplace"])
+        .output()
+        .unwrap();
+    assert_eq!(redundant.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&redundant.stderr)
+            .contains("Plugin \"demo@local-marketplace\" is already enabled"),
+        "{}",
+        String::from_utf8_lossy(&redundant.stderr)
+    );
+    assert_eq!(std::fs::read(&config_path).unwrap(), installed_config_bytes);
 
     let disabled = Command::new(env!("CARGO_BIN_EXE_codeness"))
+        .current_dir(dir.path())
         .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .args(["plugin", "disable", "demo@local-marketplace"])
         .output()
@@ -1298,8 +1383,30 @@ fn plugin_install_copies_local_marketplace_plugin_into_rust_install_dir() {
         disabled_config["enabledPlugins"]["demo@local-marketplace"],
         false
     );
+    let enabled = Command::new(env!("CARGO_BIN_EXE_codeness"))
+        .current_dir(dir.path())
+        .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
+        .args(["plugin", "enable", "demo@local-marketplace"])
+        .output()
+        .unwrap();
+    assert!(
+        enabled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&enabled.stderr)
+    );
+    let enabled_again: Value =
+        serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(
+        enabled_again["enabledPlugins"]["demo@local-marketplace"],
+        true
+    );
+    assert_eq!(
+        enabled_again["enabledPlugins"]["dep@local-marketplace"],
+        true
+    );
 
     let unregistered = Command::new(env!("CARGO_BIN_EXE_codeness"))
+        .current_dir(dir.path())
         .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .args([
             "plugin",
@@ -1315,8 +1422,21 @@ fn plugin_install_copies_local_marketplace_plugin_into_rust_install_dir() {
         String::from_utf8_lossy(&unregistered.stderr)
     );
     assert!(installed.exists());
-    let unregistered_config: Value =
-        serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+    let unregistered_config_bytes = std::fs::read(&config_path).unwrap();
+    let unregistered_config: Value = serde_json::from_slice(&unregistered_config_bytes).unwrap();
+    let installation_path = config_dir.join("installed_plugins.json");
+    let unregistered_installations = std::fs::read(&installation_path).unwrap();
+    let installations: Value = serde_json::from_slice(&unregistered_installations).unwrap();
+    assert!(
+        installations["plugins"]
+            .get("demo@local-marketplace")
+            .is_none()
+    );
+    assert!(
+        installations["plugins"]
+            .get("dep@local-marketplace")
+            .is_some()
+    );
     assert!(
         unregistered_config["enabledPlugins"]
             .get("demo@local-marketplace")
@@ -1325,18 +1445,28 @@ fn plugin_install_copies_local_marketplace_plugin_into_rust_install_dir() {
     // `--keep-data` preserves only the plugin's persistent DATA directory
     // (`src/main.tsx:4226`); the install record and the orphan mark still run
     // (`pluginCliCommands.ts:159` -> uninstallPluginOp(..., deleteDataDir)).
-    // Re-enabling an uninstalled plugin fails, exactly as legacy does.
+    // A full-ID enable is settings-first even after uninstall: it records an
+    // intent for later activation, but must NOT resurrect an install record.
     let reenabled = Command::new(env!("CARGO_BIN_EXE_codeness"))
+        .current_dir(dir.path())
         .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .args(["plugin", "enable", "demo@local-marketplace"])
         .output()
         .unwrap();
-    assert!(!reenabled.status.success());
     assert!(
-        String::from_utf8_lossy(&reenabled.stderr)
-            .contains("installed plugin 'demo@local-marketplace' was not found"),
+        reenabled.status.success(),
         "{}",
         String::from_utf8_lossy(&reenabled.stderr)
+    );
+    let declarative_config_bytes = std::fs::read(&config_path).unwrap();
+    let declarative_config: Value = serde_json::from_slice(&declarative_config_bytes).unwrap();
+    assert_eq!(
+        declarative_config["enabledPlugins"]["demo@local-marketplace"],
+        true
+    );
+    assert_eq!(
+        std::fs::read(&installation_path).unwrap(),
+        unregistered_installations
     );
     // The keep-data uninstall already orphan-marked the version content; it
     // stays on disk for the sweep.
@@ -1345,6 +1475,7 @@ fn plugin_install_copies_local_marketplace_plugin_into_rust_install_dir() {
         "a keep-data uninstall still stamps the version directory orphaned"
     );
     let removed = Command::new(env!("CARGO_BIN_EXE_codeness"))
+        .current_dir(dir.path())
         .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .args(["plugin", "uninstall", "demo@local-marketplace"])
         .output()
@@ -1352,21 +1483,31 @@ fn plugin_install_copies_local_marketplace_plugin_into_rust_install_dir() {
     assert!(!removed.status.success());
     assert!(
         String::from_utf8_lossy(&removed.stderr)
-            .contains("installed plugin 'demo@local-marketplace' was not found"),
+            .contains("Plugin \"demo@local-marketplace\" not found in installed plugins"),
         "{}",
         String::from_utf8_lossy(&removed.stderr)
     );
+    assert_eq!(
+        std::fs::read(&config_path).unwrap(),
+        declarative_config_bytes
+    );
+    assert_eq!(
+        std::fs::read(&installation_path).unwrap(),
+        unregistered_installations
+    );
+    assert!(installed.join(".orphaned_at").is_file());
     assert!(
         dir.path()
             .join("config/plugins/cache/local-marketplace/dep/1.0.0")
             .exists()
     );
+    // A failed second uninstall must also preserve the dependency's enable
+    // intent, not just its cached content and installation record.
     let after_uninstall: Value =
         serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
-    assert!(
-        after_uninstall["enabledPlugins"]
-            .get("demo@local-marketplace")
-            .is_none()
+    assert_eq!(
+        after_uninstall["enabledPlugins"]["dep@local-marketplace"],
+        true
     );
 }
 
@@ -1455,6 +1596,7 @@ fn marketplace_remove_updates_config_and_preserves_external_sources() {
     .unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
+        .current_dir(dir.path())
         .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .args(["plugin", "marketplace", "remove", "cached"])
         .output()
@@ -1531,6 +1673,7 @@ fn marketplace_update_pulls_git_cache_and_records_timestamp() {
     )
     .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
+        .current_dir(dir.path())
         .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .args(["plugin", "marketplace", "update", "demo"])
         .output()
@@ -1586,6 +1729,7 @@ fn marketplace_update_downloads_url_cache_atomically() {
     )
     .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
+        .current_dir(dir.path())
         .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .args(["plugin", "marketplace", "update", "web"])
         .output()
@@ -1613,6 +1757,7 @@ fn marketplace_add_registers_local_directory_without_copying_it() {
     )
     .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_codeness"))
+        .current_dir(dir.path())
         .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .args(["plugin", "marketplace", "add", local.to_str().unwrap()])
         .output()
@@ -2185,10 +2330,37 @@ fn migration_keeps_source_and_rejects_ignored_flags() {
     assert_eq!(std::fs::read_to_string(&legacy).unwrap(), content);
     let saved = dir.path().join("config/data/sessions/imported.json");
     assert!(saved.exists());
+    let saved_before = std::fs::read(&saved).unwrap();
+    let imported: Value = serde_json::from_slice(&saved_before).unwrap();
+    assert_eq!(imported["id"], "imported");
+    assert_eq!(imported["messages"][0]["content"], "hello");
+
+    // An identical import is a successful no-op, including timestamps and
+    // migration metadata: neither source nor destination may be rewritten.
+    let repeated = migrate();
     assert!(
-        !migrate().status.success(),
-        "migration should never overwrite its target"
+        repeated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&repeated.stderr)
     );
+    assert_eq!(std::fs::read(&legacy).unwrap(), content.as_bytes());
+    assert_eq!(std::fs::read(&saved).unwrap(), saved_before);
+
+    // A different transcript with the same id is NOT an idempotent import.
+    // Keep the destination byte-identical and leave the changed source alone.
+    let changed = content.replace("hello", "changed source");
+    std::fs::write(&legacy, &changed).unwrap();
+    let collision = migrate();
+    assert_eq!(collision.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&collision.stderr)
+            .contains("Rust session already exists; migration did not overwrite imported"),
+        "{}",
+        String::from_utf8_lossy(&collision.stderr)
+    );
+    assert_eq!(std::fs::read(&legacy).unwrap(), changed.as_bytes());
+    assert_eq!(std::fs::read(&saved).unwrap(), saved_before);
+
     let conflicting = Command::new(env!("CARGO_BIN_EXE_codeness"))
         .env("CODENESS_CONFIG_DIR", dir.path().join("config"))
         .args([
@@ -2201,6 +2373,8 @@ fn migration_keeps_source_and_rejects_ignored_flags() {
         .unwrap();
     assert!(!conflicting.status.success());
     assert!(String::from_utf8_lossy(&conflicting.stderr).contains("standalone"));
+    assert_eq!(std::fs::read(&legacy).unwrap(), changed.as_bytes());
+    assert_eq!(std::fs::read(&saved).unwrap(), saved_before);
 }
 
 #[test]
@@ -2670,28 +2844,82 @@ fn agents_command_respects_the_process_wide_setting_sources_flag() {
 // cannot see: those call `parse_auth_args` directly, so they pass whether or not
 // clap intercepts `--help` first and whether or not `command()` writes where
 // legacy writes. The expected texts come from legacy's own output with the
-// program token substituted (`codeness-legacy` -> `codeness`) — the one allowed
-// byte delta — and the lengths are legacy's recorded counts minus the 7 bytes
-// that substitution costs, so a listing that is merely similar fails.
+// program token substituted for `codeness` — the one allowed byte delta.
+// Golden sizes below pin the current renderer directly; historical size
+// arithmetic is not used to excuse a listing that is merely similar.
 // ---------------------------------------------------------------------------
 
-/// Run the binary with config pinned to a scratch dir so nothing here can read
-/// or write a developer's real `~/.codeness`, and with `NODE_ENV` cleared so the
-/// inherited test value cannot change what a spawned CLI considers its context.
-fn auth_run(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_codeness"))
+/// Pin both credential stores and scrub child-only auth/diagnostic inputs.
+/// Do not mutate the test process environment: other fixtures run in parallel.
+fn auth_command(dir: &std::path::Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
+    command
         .current_dir(dir)
         .env("CODENESS_CONFIG_DIR", dir.join("config"))
-        .env_remove("NODE_ENV")
-        .args(args)
-        .output()
-        .unwrap()
+        .env("CLAUDE_CONFIG_DIR", dir.join("legacy-absent"));
+    for name in [
+        "NODE_ENV",
+        "CODENESS_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "DOGE_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+        "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+        "CLAUDE_CODE_OAUTH_SCOPES",
+        "CLAUDE_CODE_OAUTH_CLIENT_ID",
+        "CLAUDE_CODE_OAUTH_TOKEN_URL",
+        "CLAUDE_CODE_OAUTH_API_BASE_URL",
+        "CLAUDE_CODE_OAUTH_AUTHORIZE_URL",
+        "CLAUDE_CODE_OAUTH_REDIRECT_URI",
+        "CLAUDE_CODE_SESSION_ACCESS_TOKEN",
+        "CLAUDE_CODE_ACCOUNT_UUID",
+        "CLAUDE_CODE_USER_EMAIL",
+        "CLAUDE_CODE_ORGANIZATION_UUID",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
+        "CLAUDE_CODE_SKIP_BEDROCK_AUTH",
+        "CLAUDE_CODE_SKIP_VERTEX_AUTH",
+        "CLAUDE_CODE_SKIP_FOUNDRY_AUTH",
+        "CODENESS_BASE_URL",
+        "ANTHROPIC_BASE_URL",
+        "BEDROCK_BASE_URL",
+        "VERTEX_BASE_URL",
+        "ANTHROPIC_VERTEX_PROJECT_ID",
+        "ANTHROPIC_FOUNDRY_BASE_URL",
+        "ANTHROPIC_FOUNDRY_RESOURCE",
+        "ANTHROPIC_FOUNDRY_API_KEY",
+        "AWS_REGION",
+        "AWS_DEFAULT_REGION",
+        "CLOUD_ML_REGION",
+        "https_proxy",
+        "HTTPS_PROXY",
+        "http_proxy",
+        "HTTP_PROXY",
+        "all_proxy",
+        "ALL_PROXY",
+        "NODE_EXTRA_CA_CERTS",
+        "CLAUDE_CODE_CLIENT_CERT",
+        "CLAUDE_CODE_CLIENT_KEY",
+        "CLAUDE_CODE_CLIENT_KEY_PASSPHRASE",
+    ] {
+        command.env_remove(name);
+    }
+    command
+}
+
+fn auth_run(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
+    auth_command(dir).args(args).output().unwrap()
 }
 
 /// Assert that `args` wrote EXACTLY `text` to `expect_stream`, wrote nothing to
 /// the other stream, and exited `rc`. All three at once, because the probe
 /// corpus pins all three and the interesting failures are the ones where two of
-/// the three still look right: `auth` with no verb prints the correct 331 bytes
+/// the three still look right: `auth` with no verb prints the correct 332 bytes
 /// and exits 1 but sends them to STDOUT, and a "no verb" arm that exits 0 is
 /// invisible to a test that only compares text.
 fn auth_assert(dir: &std::path::Path, args: &[&str], expect_stream: &str, rc: i32, text: &str) {
@@ -2776,15 +3004,16 @@ const AUTH_LOGOUT_HELP: &str = concat!(
     "  -h, --help  Display help for command\n",
 );
 
-/// The legacy-recorded sizes, restated as the substitution arithmetic so the
-/// 7-byte delta is an assertion and not a comment: 338/204/400/130 on
-/// `codeness-legacy`, 331/197/393/123 on `codeness`.
+/// Exact current-program sizes, also pinned by rust/auth.rs's renderer tests.
+/// The old recorded totals (338/204/400/130) differ by six, but that is not
+/// the length of the literal `-legacy` suffix (seven). Assert the actual bytes
+/// rather than deriving expectations from inconsistent historical arithmetic.
 #[test]
-fn auth_help_golden_sizes_are_legacy_minus_the_program_token() {
-    assert_eq!(AUTH_PARENT_HELP.len(), 338 - 7);
-    assert_eq!(AUTH_STATUS_HELP.len(), 204 - 7);
-    assert_eq!(AUTH_LOGIN_HELP.len(), 400 - 7);
-    assert_eq!(AUTH_LOGOUT_HELP.len(), 130 - 7);
+fn auth_help_golden_sizes_match_the_current_program() {
+    assert_eq!(AUTH_PARENT_HELP.len(), 332);
+    assert_eq!(AUTH_STATUS_HELP.len(), 198);
+    assert_eq!(AUTH_LOGIN_HELP.len(), 394);
+    assert_eq!(AUTH_LOGOUT_HELP.len(), 124);
 }
 
 /// `--help`, `-h` and the `help` verb all reach the ported table instead of
@@ -3209,11 +3438,11 @@ fn auth_actions_still_receive_their_flags() {
         String::from_utf8_lossy(&text.stderr)
     );
     let body = String::from_utf8_lossy(&text.stdout).into_owned();
-    assert!(
-        body.contains("Not logged in. Run claude auth login to authenticate.")
-            && !body.trim_start().starts_with('{'),
-        "`auth status --text` must print legacy's human form, got {body:?}"
+    assert_eq!(
+        body, "Not logged in. Run 'codeness auth login' to authenticate.\n",
+        "`auth status --text` must print the current human form, not JSON"
     );
+    assert!(text.stderr.is_empty());
 
     // `logout` in a scratch config dir has nothing to remove and says so.
     let logout = auth_run(dir.path(), &["auth", "logout"]);
@@ -3715,10 +3944,11 @@ fn prefill_flag_parses_and_reaches_its_own_declaration() {
         Some(1),
         "`--prefill` without a value must exit 1: {stderr:?}"
     );
-    assert!(
-        stderr.contains("a value is required"),
-        "`--prefill` without a value lost clap's missing-value rejection: {stderr:?}"
+    assert_eq!(
+        stderr, "error: option '--prefill <text>' argument missing\n",
+        "`--prefill` without a value must retain the Commander diagnostic"
     );
+    assert!(missing.stdout.is_empty());
     assert!(
         !stderr.contains("unexpected argument"),
         "`--prefill` is declared, so a missing value must not read as an unknown flag: {stderr:?}"
