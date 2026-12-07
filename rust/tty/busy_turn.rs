@@ -94,7 +94,7 @@ use std::sync::{Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crossterm::event::{self, Event, KeyEvent, KeyEventKind, MouseEvent};
+use crossterm::event::{Event, KeyEvent, KeyEventKind, MouseEvent};
 #[cfg(windows)]
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 
@@ -1025,19 +1025,18 @@ impl Drop for DialogPause {
 /// erase-and-reprint pair.
 fn pump_loop() {
     while PUMP_RUNNING.load(Ordering::SeqCst) {
-        let Ok(true) = event::poll(PUMP_POLL) else {
-            // A poll *failure* (a vanished console) ends the thread; a
-            // timeout loops on and re-checks the stop flag.
-            if event::poll(Duration::ZERO).is_err() {
-                return;
+        match super::poll_composer_event(PUMP_POLL) {
+            Ok(true) => {}
+            Ok(false) => {
+                // Nothing to read is the idle tick: advance the busy frame if
+                // its interval has come round, then re-check the stop flag.
+                super::publish_turn_tick();
+                continue;
             }
-            // Nothing to read is the idle tick: advance the busy frame if its
-            // interval has come round. Cheap and self-cancelling - with no frame
-            // live, and on any path where no band is armed at all, it paints zero
-            // bytes.
-            super::publish_turn_tick();
-            continue;
-        };
+            // A vanished console ends this reader. Do not poll again merely to
+            // diagnose an error: that could prefetch a later event at handoff.
+            Err(_) => return,
+        }
         let Ok(ev) = super::read_composer_event() else {
             return;
         };

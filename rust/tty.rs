@@ -695,13 +695,22 @@ use serde::{Deserialize, Serialize};
 
 use crate::permissions;
 
-fn read_composer_event() -> io::Result<crossterm::event::Event> {
-    let event = crossterm::event::read()?;
+fn poll_composer_event(timeout: Duration) -> io::Result<bool> {
     #[cfg(windows)]
     if std::env::var_os("SSH_CONNECTION").is_none() {
-        return native_clipboard_paste::coalesce(event);
+        return native_clipboard_paste::poll(timeout);
     }
-    Ok(event)
+    crossterm::event::poll(timeout)
+}
+
+fn read_composer_event() -> io::Result<crossterm::event::Event> {
+    #[cfg(windows)]
+    if let Some(event) = native_clipboard_paste::take_ready() {
+        return Ok(event);
+    }
+    // Without the original console record, a KeyEvent has no scan-code
+    // provenance. In particular, an Enter here must remain an ordinary Enter.
+    crossterm::event::read()
 }
 
 #[cfg(windows)]
@@ -744,6 +753,7 @@ mod native_clipboard_paste {
             length: u32,
             read: *mut u32,
         ) -> i32;
+        fn WaitForSingleObject(handle: *mut c_void, milliseconds: u32) -> u32;
     }
 
     trait NativeInputQueue {
@@ -799,6 +809,223 @@ mod native_clipboard_paste {
         }
     }
 
+    #[derive(Default)]
+    struct ComposerInput {
+        ready: Option<Event>,
+        paste: Option<PendingPaste>,
+    }
+
+    fn composer_input() -> &'static Mutex<ComposerInput> {
+        static INPUT: OnceLock<Mutex<ComposerInput>> = OnceLock::new();
+        INPUT.get_or_init(|| Mutex::new(ComposerInput::default()))
+    }
+
+    pub(super) fn take_ready() -> Option<Event> {
+        composer_input()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .ready
+            .take()
+    }
+
+    /// Some local console hosts encode pasted text as scan-zero records. Check
+    /// those before crossterm converts the first record into a KeyEvent and
+    /// loses that provenance. The single composer input owner pairs this poll
+    /// with read; caching the Event keeps repeated polls from consuming it.
+    pub(super) fn poll(timeout: Duration) -> io::Result<bool> {
+        let mut input = composer_input()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if input.ready.is_some() {
+            return Ok(true);
+        }
+        let handle = unsafe { GetStdHandle(-10_i32 as u32) };
+        if handle.is_null() || handle as isize == -1 {
+            return crossterm::event::poll(timeout);
+        }
+        let mut queue = Win32InputQueue { handle };
+        let deadline = Instant::now().checked_add(timeout);
+        loop {
+            if let Some(event) = queued_paste(
+                &mut input.paste,
+                || image_paste::Win32Clipboard::new().read_text(),
+                &mut queue,
+            )? {
+                input.ready = Some(event);
+                return Ok(true);
+            }
+            // This pair owns crossterm's prefetched event. Never associate a
+            // guessed raw record with it: modifiers, mouse records and UTF-16
+            // surrogate halves can be skipped by its Windows parser.
+            if crossterm::event::poll(Duration::ZERO)? {
+                let event = crossterm::event::read()?;
+                if matches!(&event, Event::Key(key) if key.kind == KeyEventKind::Press)
+                    || matches!(&event, Event::Paste(_))
+                {
+                    // A key not intercepted with raw synthetic provenance is
+                    // a real boundary. In particular, never swallow Enter from
+                    // another surface's already-prefetched crossterm event.
+                    input.paste = None;
+                }
+                input.ready = Some(event);
+                return Ok(true);
+            }
+            let remaining = deadline
+                .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or(timeout);
+            if remaining.is_zero() {
+                return Ok(false);
+            }
+            let milliseconds = remaining.as_millis().max(1).min(u128::from(u32::MAX - 1));
+            match unsafe { WaitForSingleObject(handle, milliseconds as u32) } {
+                0 => {}
+                258 => return Ok(false),
+                u32::MAX => return Err(io::Error::last_os_error()),
+                _ => return Err(io::Error::other("unexpected console input wait result")),
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct PendingPaste {
+        carriage_return: bool,
+        high_surrogate: Option<u16>,
+    }
+
+    impl PendingPaste {
+        fn begins_with(text: &str, character: u16) -> bool {
+            let expected = text.encode_utf16().next();
+            text.contains(['\r', '\n'])
+                && expected.map(normalize_newline) == Some(normalize_newline(character))
+        }
+
+        fn push(&mut self, character: u16, output: &mut String) {
+            if character == u16::from(b'\n') && self.carriage_return {
+                self.carriage_return = false;
+                return;
+            }
+            self.carriage_return = character == u16::from(b'\r');
+            let character = normalize_newline(character);
+            if let Some(high) = self.high_surrogate.take() {
+                if (0xdc00..=0xdfff).contains(&character) {
+                    if let Some(Ok(character)) = char::decode_utf16([high, character]).next() {
+                        output.push(character);
+                    }
+                    return;
+                }
+                output.push(char::REPLACEMENT_CHARACTER);
+            }
+            if (0xd800..=0xdbff).contains(&character) {
+                self.high_surrogate = Some(character);
+            } else {
+                output.push(
+                    char::from_u32(u32::from(character)).unwrap_or(char::REPLACEMENT_CHARACTER),
+                );
+            }
+        }
+
+        fn finish(&mut self, output: &mut String) {
+            if self.high_surrogate.take().is_some() {
+                output.push(char::REPLACEMENT_CHARACTER);
+            }
+        }
+    }
+
+    fn normalize_newline(character: u16) -> u16 {
+        if character == u16::from(b'\r') {
+            u16::from(b'\n')
+        } else {
+            character
+        }
+    }
+
+    fn record_character(record: &InputRecord) -> u16 {
+        if record.key.character == 0 {
+            record.key.virtual_key
+        } else {
+            record.key.character
+        }
+    }
+
+    /// Recognize the start from synthetic native provenance plus the clipboard
+    /// prefix, then retain paste provenance until a physical key boundary. The
+    /// payload may arrive in arbitrarily small chunks or the clipboard may
+    /// change after the terminal captured it. Neither turns a synthetic newline
+    /// back into a Submit key. Once confirmed, scan-zero unmodified input stays
+    /// editable until a physical key boundary; it is not a claim that a later
+    /// clipboard snapshot still describes the terminal's pending paste. Physical
+    /// keys remain queued for crossterm.
+    fn queued_paste(
+        pending: &mut Option<PendingPaste>,
+        clipboard_text: impl FnOnce() -> Option<String>,
+        queue: &mut impl NativeInputQueue,
+    ) -> io::Result<Option<Event>> {
+        let Some(count) = queue.count().filter(|count| *count > 0) else {
+            return Ok(None);
+        };
+        let Some(first) = queue.peek(1).and_then(|records| records.first().copied()) else {
+            return Ok(None);
+        };
+        if !synthetic(&first) {
+            // Resize/focus/mouse notifications do not end the input payload;
+            // a physical key is a real boundary, including physical Enter.
+            if first.kind == 1 && first.key.down != 0 {
+                if let Some(mut paste) = pending.take() {
+                    let mut output = String::new();
+                    paste.finish(&mut output);
+                    if !output.is_empty() {
+                        return Ok(Some(Event::Paste(output)));
+                    }
+                }
+            }
+            return Ok(None);
+        }
+        if pending.is_none() {
+            if first.key.down == 0
+                || !clipboard_text()
+                    .as_deref()
+                    .is_some_and(|text| PendingPaste::begins_with(text, record_character(&first)))
+            {
+                return Ok(None);
+            }
+            *pending = Some(PendingPaste::default());
+        }
+        let Some(paste) = pending.as_mut() else {
+            return Ok(None);
+        };
+        // Keep each poll/read bounded even for a large native paste. A tail
+        // remains in the real console queue and the next poll sees it at once.
+        let Some(records) = queue.peek(count.min(4096)) else {
+            return Ok(None);
+        };
+        let mut output = String::new();
+        let mut consumed = 0;
+        let mut interrupted = false;
+        for record in records {
+            if !synthetic(&record) {
+                interrupted = record.kind == 1 && record.key.down != 0;
+                break;
+            }
+            if record.key.down != 0 {
+                paste.push(record_character(&record), &mut output);
+            }
+            consumed += 1;
+        }
+        let read = queue.consume(consumed)?;
+        if read != consumed {
+            *pending = None;
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "native paste input changed while reading",
+            ));
+        }
+        if interrupted {
+            paste.finish(&mut output);
+            *pending = None;
+        }
+        Ok(Some(Event::Paste(output)))
+    }
+
     fn synthetic(record: &InputRecord) -> bool {
         record.kind == 1
             && record.key.scan_code == 0
@@ -807,6 +1034,7 @@ mod native_clipboard_paste {
             && (record.key.character != 0 || matches!(record.key.virtual_key, 9 | 13))
     }
 
+    #[cfg(test)]
     fn matching_suffix(
         first: &KeyEvent,
         records: &[InputRecord],
@@ -872,6 +1100,7 @@ mod native_clipboard_paste {
         (position == expected.len() && consumed > 0).then_some(consumed)
     }
 
+    #[cfg(test)]
     fn coalesce_with_queue(
         first: Event,
         clipboard_text: impl FnOnce() -> Option<String>,
@@ -923,19 +1152,6 @@ mod native_clipboard_paste {
         Ok(Event::Paste(clipboard))
     }
 
-    pub(super) fn coalesce(first: Event) -> io::Result<Event> {
-        let handle = unsafe { GetStdHandle(-10_i32 as u32) };
-        if handle.is_null() || handle as isize == -1 {
-            return Ok(first);
-        }
-        let mut queue = Win32InputQueue { handle };
-        coalesce_with_queue(
-            first,
-            || image_paste::Win32Clipboard::new().read_text(),
-            &mut queue,
-        )
-    }
-
     #[cfg(test)]
     struct FixtureQueue {
         records: Vec<InputRecord>,
@@ -960,15 +1176,12 @@ mod native_clipboard_paste {
 
     #[cfg(test)]
     pub(super) fn fixture_events(clipboard: &str, collapse_crlf: bool) -> Vec<Event> {
-        let first_character = clipboard.chars().next().unwrap();
-        let first = KeyEvent::new(KeyCode::Char(first_character), KeyModifiers::NONE);
-        let remaining = &clipboard[first_character.len_utf8()..];
-        let remaining = if collapse_crlf {
-            remaining.replace("\r\n", "\r")
+        let delivered = if collapse_crlf {
+            clipboard.replace("\r\n", "\r")
         } else {
-            remaining.to_owned()
+            clipboard.to_owned()
         };
-        let mut records: Vec<_> = remaining
+        let mut records: Vec<_> = delivered
             .encode_utf16()
             .flat_map(|character| {
                 let key = KeyRecord {
@@ -1000,10 +1213,18 @@ mod native_clipboard_paste {
         };
         records.push(physical_enter);
         let mut queue = FixtureQueue { records };
-        let coalesced =
-            coalesce_with_queue(Event::Key(first), || Some(clipboard.to_owned()), &mut queue)
-                .expect("native paste coalescing");
-        assert_eq!(coalesced, Event::Paste(clipboard.to_owned()));
+        let mut pending = None;
+        let coalesced = queued_paste(&mut pending, || Some(clipboard.to_owned()), &mut queue)
+            .expect("native paste coalescing")
+            .expect("synthetic console records form an editable paste");
+        assert_eq!(
+            coalesced,
+            Event::Paste(clipboard.replace("\r\n", "\n").replace('\r', "\n"))
+        );
+        assert!(
+            pending.is_none(),
+            "physical Enter did not end the native run"
+        );
         assert_eq!(
             queue.records,
             vec![physical_enter],
@@ -1018,6 +1239,332 @@ mod native_clipboard_paste {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        fn native_records(text: &str) -> Vec<InputRecord> {
+            text.encode_utf16()
+                .flat_map(|character| {
+                    let key = KeyRecord {
+                        down: 1,
+                        repeat: 1,
+                        virtual_key: if character == 13 { 13 } else { 0 },
+                        character,
+                        ..Default::default()
+                    };
+                    [
+                        InputRecord { kind: 1, key },
+                        InputRecord {
+                            kind: 1,
+                            key: KeyRecord { down: 0, ..key },
+                        },
+                    ]
+                })
+                .collect()
+        }
+
+        fn physical_enter() -> InputRecord {
+            InputRecord {
+                kind: 1,
+                key: KeyRecord {
+                    down: 1,
+                    repeat: 1,
+                    virtual_key: 13,
+                    scan_code: 28,
+                    character: 13,
+                    ..Default::default()
+                },
+            }
+        }
+
+        fn drain_native_pastes(
+            pending: &mut Option<PendingPaste>,
+            clipboard: &str,
+            queue: &mut FixtureQueue,
+        ) -> Vec<String> {
+            let mut chunks = Vec::new();
+            for _ in 0..queue.records.len().saturating_add(2) {
+                let Some(event) =
+                    queued_paste(pending, || Some(clipboard.to_owned()), queue).unwrap()
+                else {
+                    return chunks;
+                };
+                let Event::Paste(text) = event else {
+                    panic!("native paste became a key event: {event:?}");
+                };
+                chunks.push(text);
+            }
+            panic!("native paste drain did not stop");
+        }
+
+        #[test]
+        fn native_paste_accepts_every_record_split_without_submitting_or_losing_crlf() {
+            for clipboard in [
+                "first\r\nsecond\r\n",
+                "\r\nbody\r\n",
+                "\n",
+                "甲👩‍💻\r\n尾\r\n",
+            ] {
+                for collapse_crlf in [false, true] {
+                    let delivered = if collapse_crlf {
+                        clipboard.replace("\r\n", "\r")
+                    } else {
+                        clipboard.to_owned()
+                    };
+                    let records = native_records(&delivered);
+                    for split in 0..=records.len() {
+                        let mut pending = None;
+                        let mut queue = FixtureQueue {
+                            records: records[..split].to_vec(),
+                        };
+                        let mut chunks = drain_native_pastes(&mut pending, clipboard, &mut queue);
+                        assert!(
+                            queue.records.is_empty(),
+                            "unconsumed first chunk at {split}"
+                        );
+                        assert!(
+                            queued_paste(
+                                &mut pending,
+                                || panic!("empty queue read clipboard"),
+                                &mut queue
+                            )
+                            .unwrap()
+                            .is_none()
+                        );
+                        queue.records.extend_from_slice(&records[split..]);
+                        chunks.extend(drain_native_pastes(&mut pending, clipboard, &mut queue));
+                        assert!(queue.records.is_empty(), "unconsumed tail at {split}");
+                        assert_eq!(chunks.concat(), normalize_pasted_text(clipboard));
+
+                        let mut state = InteractiveState::with_history(
+                            HistoryStore::in_memory("native-chunked-paste", None),
+                            (80, 30),
+                        );
+                        for chunk in chunks {
+                            assert_eq!(
+                                state.apply(InputEvent::Paste(chunk), Instant::now()),
+                                InteractiveOutcome::Redraw,
+                                "paste submitted at record split {split}"
+                            );
+                        }
+                        assert_eq!(
+                            prompt_editor::expand_pasted_text(
+                                &state.input.text(),
+                                &state.pasted_contents,
+                            ),
+                            normalize_pasted_text(clipboard),
+                            "draft changed at record split {split}"
+                        );
+                        assert_eq!(
+                            state.apply(InputEvent::Char('!'), Instant::now()),
+                            InteractiveOutcome::Redraw
+                        );
+                        queue.records.push(physical_enter());
+                        assert!(
+                            queued_paste(
+                                &mut pending,
+                                || panic!("physical Enter read clipboard"),
+                                &mut queue
+                            )
+                            .unwrap()
+                            .is_none()
+                        );
+                        assert!(pending.is_none());
+                        assert_eq!(queue.records, [physical_enter()]);
+                        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+                        let expected = prompt_editor::expand_pasted_text(
+                            state.input.text().trim(),
+                            &state.pasted_contents,
+                        );
+                        assert_eq!(
+                            state.apply(state.map_key(&enter), Instant::now()),
+                            InteractiveOutcome::Submit(expected),
+                            "independent Enter did not submit at record split {split}"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn native_paste_survives_one_record_chunks_and_clipboard_changes() {
+            let clipboard = "first\r\nsecond\r\n";
+            let mut pending = None;
+            let mut output = String::new();
+            let mut reads = 0;
+            for record in native_records(clipboard) {
+                let mut queue = FixtureQueue {
+                    records: vec![record],
+                };
+                let event = queued_paste(
+                    &mut pending,
+                    || {
+                        reads += 1;
+                        Some(clipboard.to_owned())
+                    },
+                    &mut queue,
+                )
+                .unwrap()
+                .expect("a single native paste record remains editable");
+                let Event::Paste(text) = event else {
+                    panic!("a native newline became a key: {event:?}");
+                };
+                output.push_str(&text);
+                assert!(queue.records.is_empty());
+            }
+            assert_eq!(reads, 1, "a running paste reread a changed clipboard");
+            let mut tail = FixtureQueue {
+                records: native_records("extra\r\n"),
+            };
+            let Some(Event::Paste(text)) = queued_paste(
+                &mut pending,
+                || panic!("confirmed native paste must not reread clipboard"),
+                &mut tail,
+            )
+            .unwrap() else {
+                panic!("synthetic tail was not a paste");
+            };
+            output.push_str(&text);
+            assert_eq!(output, "first\nsecond\nextra\n");
+        }
+
+        #[test]
+        fn native_paste_keeps_provenance_across_resize_and_stops_at_physical_enter() {
+            let mut pending = None;
+            let mut queue = FixtureQueue {
+                records: native_records("f"),
+            };
+            assert_eq!(
+                drain_native_pastes(&mut pending, "first\n", &mut queue).concat(),
+                "f"
+            );
+            let resize = InputRecord {
+                kind: 4,
+                ..Default::default()
+            };
+            queue.records.push(resize);
+            queue.records.extend(native_records("irst\n"));
+            queue.records.push(physical_enter());
+            assert!(
+                queued_paste(&mut pending, || None, &mut queue)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(pending.is_some(), "resize ended a partial paste");
+            assert_eq!(queue.records[0], resize);
+            assert_eq!(queue.consume(1).unwrap(), 1);
+            assert_eq!(
+                drain_native_pastes(&mut pending, "changed clipboard\n", &mut queue).concat(),
+                "irst\n"
+            );
+            assert!(pending.is_none());
+            assert_eq!(queue.records, [physical_enter()]);
+        }
+
+        #[test]
+        fn native_paste_never_claims_a_physical_or_unmatched_first_key() {
+            for first in [
+                physical_enter(),
+                InputRecord {
+                    kind: 1,
+                    key: KeyRecord {
+                        down: 1,
+                        virtual_key: 16,
+                        ..Default::default()
+                    },
+                },
+                native_records("x")[0],
+            ] {
+                let mut pending = None;
+                let mut records = vec![first];
+                records.extend(native_records("irst\n"));
+                let mut queue = FixtureQueue {
+                    records: records.clone(),
+                };
+                assert!(
+                    queued_paste(&mut pending, || Some("first\n".to_owned()), &mut queue)
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(pending.is_none());
+                assert_eq!(queue.records, records);
+            }
+            assert_eq!(
+                map_key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+                InputEvent::Submit
+            );
+        }
+
+        #[test]
+        fn native_paste_checks_the_head_again_after_an_ignored_modifier_record() {
+            let modifier = InputRecord {
+                kind: 1,
+                key: KeyRecord {
+                    down: 1,
+                    virtual_key: 16,
+                    ..Default::default()
+                },
+            };
+            let mut queue = FixtureQueue {
+                records: vec![modifier],
+            };
+            queue.records.extend(native_records("first\n"));
+            let mut pending = None;
+            assert!(
+                queued_paste(&mut pending, || Some("first\n".to_owned()), &mut queue)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(queue.records[0], modifier);
+            // crossterm 0.29's zero-timeout poll consumes this ignored modifier
+            // and returns without prefetching the following console record.
+            assert_eq!(queue.consume(1).unwrap(), 1);
+            assert_eq!(
+                drain_native_pastes(&mut pending, "first\n", &mut queue).concat(),
+                "first\n"
+            );
+            assert!(queue.records.is_empty());
+        }
+
+        #[test]
+        fn native_paste_matches_utf16_prefix_and_preserves_an_interrupted_surrogate() {
+            let mut pending = None;
+            let high = native_records("😀")[0];
+            let mut queue = FixtureQueue {
+                records: vec![high],
+            };
+            let Some(Event::Paste(text)) =
+                queued_paste(&mut pending, || Some("😃\n".to_owned()), &mut queue).unwrap()
+            else {
+                panic!("matching UTF-16 high half was not retained");
+            };
+            assert!(text.is_empty());
+            queue.records.push(physical_enter());
+            let Some(Event::Paste(text)) = queued_paste(&mut pending, || None, &mut queue).unwrap()
+            else {
+                panic!("unpaired UTF-16 half was silently dropped");
+            };
+            assert_eq!(text, "�");
+            assert!(pending.is_none());
+            assert_eq!(queue.records, [physical_enter()]);
+        }
+
+        #[test]
+        fn native_paste_drains_large_payload_in_bounded_chunks() {
+            let text = format!("{}\n", "x".repeat(5000));
+            let mut queue = FixtureQueue {
+                records: native_records(&text),
+            };
+            let original_count = queue.records.len();
+            let mut pending = None;
+            let Some(Event::Paste(first)) =
+                queued_paste(&mut pending, || Some(text.clone()), &mut queue).unwrap()
+            else {
+                panic!("large native paste was not recognized");
+            };
+            assert_eq!(original_count - queue.records.len(), 4096);
+            let rest = drain_native_pastes(&mut pending, "changed\n", &mut queue).concat();
+            assert_eq!(first + &rest, text);
+            assert!(queue.records.is_empty());
+        }
 
         #[test]
         fn native_multiline_paste_waits_for_a_distinct_enter_in_the_idle_composer() {
@@ -20213,6 +20760,8 @@ pub(crate) struct LiveBand {
     /// the probe to [`TERMINAL_SIZE_PROBE_INTERVAL`]; fixture bands disable
     /// the guard entirely so their byte output stays terminal-independent.
     last_size_probe: Option<Instant>,
+    #[cfg(test)]
+    size_reader: Option<fn() -> io::Result<(u16, u16)>>,
 }
 
 /// One tool call the band has seen start and not yet finish.
@@ -20408,6 +20957,8 @@ impl LiveBand {
             // depend on the console that happens to run `cargo test`.
             resize_guard: !cfg!(test),
             last_size_probe: None,
+            #[cfg(test)]
+            size_reader: None,
         }
     }
 
@@ -20960,7 +21511,10 @@ impl LiveBand {
             self.printed = Some((self.kind, level, painted));
             return out.flush();
         }
-        self.erase(out)?;
+        // `painted` was laid out after this repaint's forced size probe. A
+        // second probe here could change width/budget and then paint this old
+        // frame while recording its geometry as belonging to the new size.
+        self.erase_current_frame(out)?;
         for (index, row) in painted.rows.iter().enumerate() {
             let attributes = if index < painted.answer_rows {
                 attributes
@@ -21000,7 +21554,13 @@ impl LiveBand {
                 return Ok(());
             }
             self.last_size_probe = Some(now);
-            if let Ok((width, height)) = crossterm::terminal::size() {
+            #[cfg(test)]
+            let size = self
+                .size_reader
+                .map_or_else(crossterm::terminal::size, |read| read());
+            #[cfg(not(test))]
+            let size = crossterm::terminal::size();
+            if let Ok((width, height)) = size {
                 self.resize_for(out, width, height)?;
             }
         }
@@ -21067,6 +21627,11 @@ impl LiveBand {
     /// Walk back over what the last repaint printed and clear down from there.
     fn erase<W: Write>(&mut self, out: &mut W) -> io::Result<()> {
         self.sync_terminal_size_force(out)?;
+        self.erase_current_frame(out)
+    }
+
+    /// Erase against the geometry already synchronized by the caller.
+    fn erase_current_frame<W: Write>(&mut self, out: &mut W) -> io::Result<()> {
         if self.visible == 0 {
             return Ok(());
         }
@@ -23376,7 +23941,7 @@ fn run_tui(
             } else {
                 poll_for
             };
-            if !event::poll(poll_for)? {
+            if !poll_composer_event(poll_for)? {
                 state.apply(InputEvent::Tick, Instant::now());
                 // The idle path is the one a held recording key runs on: with
                 // no keystrokes arriving, this is where interim transcripts
@@ -29501,9 +30066,8 @@ mod interactive_tests {
                 "the compact model-and-effort label must survive every usable width: {rows:?}"
             );
             assert!(
-                rows.iter().any(|row| {
-                    row.trim() == "—% ~200k" || row.ends_with(" · —% ~200k")
-                }),
+                rows.iter()
+                    .any(|row| { row.trim() == "—% ~200k" || row.ends_with(" · —% ~200k") }),
                 "the compact context indicator must survive every usable width: {rows:?}"
             );
             if width == 22 {
@@ -35004,7 +35568,7 @@ mod interactive_tests {
         // The tick has to be on the poll-TIMEOUT branch, not after a key: a spinner
         // that only moves while the human types is not an in-flight indication.
         let after_poll = pump
-            .split_once("let Ok(true) = event::poll(PUMP_POLL)")
+            .split_once("match super::poll_composer_event(PUMP_POLL)")
             .map(|(_, rest)| rest)
             .expect("the pump's poll structure changed shape");
         let timeout_branch = after_poll
@@ -35013,6 +35577,11 @@ mod interactive_tests {
         assert!(
             timeout_branch.contains("publish_turn_tick()"),
             "the tick moved off the poll-timeout branch"
+        );
+        assert_eq!(
+            pump.matches("super::poll_composer_event(").count(),
+            1,
+            "a diagnostic second poll could prefetch an event at the modal handoff"
         );
     }
 
@@ -40891,7 +41460,7 @@ mod drag_to_scroll_timer_tests {
             "`event::poll` no longer waits on the auto-scroll deadline"
         );
         let poll_at = body
-            .find("event::poll(poll_for)")
+            .find("poll_composer_event(poll_for)")
             .expect("the loop no longer polls with the computed wait");
         assert!(
             poll_at
@@ -41084,6 +41653,159 @@ mod startup_git_probe_tests {
 #[cfg(test)]
 mod live_band_probe_tests {
     use super::*;
+    use std::cell::RefCell;
+
+    thread_local! {
+        static PAINT_SIZES: RefCell<(VecDeque<(u16, u16)>, (u16, u16))> =
+            const { RefCell::new((VecDeque::new(), (80, 30))) };
+    }
+
+    fn next_paint_size() -> io::Result<(u16, u16)> {
+        PAINT_SIZES.with(|sizes| {
+            let mut sizes = sizes.borrow_mut();
+            if let Some(next) = sizes.0.pop_front() {
+                sizes.1 = next;
+            }
+            Ok(sizes.1)
+        })
+    }
+
+    fn resizing_band(sizes: &[(u16, u16)]) -> LiveBand {
+        let first = sizes[0];
+        PAINT_SIZES.with(|scheduled| {
+            *scheduled.borrow_mut() = (sizes.iter().copied().collect(), first);
+        });
+        let mut band = LiveBand::with_rows(first.0, STREAM_BAND_ROWS);
+        band.resize_guard = true;
+        band.size_reader = Some(next_paint_size);
+        band.draft = vec![
+            "❯ UNSENT_DRAFT".into(),
+            "draft middle".into(),
+            "draft tail".into(),
+        ];
+        band.draft_caret = Some((9, 0));
+        band
+    }
+
+    fn assert_painted_geometry(band: &LiveBand) {
+        let (_, _, frame) = band.printed.as_ref().expect("a complete frame was painted");
+        assert_eq!(band.visible, frame.rows.len());
+        assert!(
+            frame.rows.len() <= band.budget,
+            "{} painted rows exceed the {}-row budget",
+            frame.rows.len(),
+            band.budget
+        );
+        assert!(
+            frame
+                .rows
+                .iter()
+                .all(|row| row.width() <= usize::from(band.width)),
+            "stored frame exceeds the current {} columns: {:?}",
+            band.width,
+            frame.rows.iter().map(Line::to_string).collect::<Vec<_>>()
+        );
+        assert_eq!(frame, &band.block_parts());
+        if let Some((column, row)) = frame.caret {
+            assert!(column < band.width);
+            assert!(row < frame.rows.len());
+            assert!(
+                row + 1 < frame.rows.len(),
+                "fixture caret must be above the band bottom"
+            );
+        }
+    }
+
+    fn finish_resized_band(band: &mut LiveBand) {
+        let mut output = Vec::new();
+        band.apply(&mut output, &TurnEvent::TurnFinished).unwrap();
+        assert_eq!(band.visible, 0);
+        assert!(band.block_parts().rows.is_empty());
+        assert_painted_geometry(band);
+        let output = String::from_utf8(output).unwrap();
+        assert!(
+            output.contains("\x1b[J"),
+            "finish must erase the live frame: {output:?}"
+        );
+        assert!(!output.contains("\x1b[3J"));
+        assert!(strip_ansi_sequences(&output).is_empty());
+    }
+
+    #[test]
+    fn full_repaint_keeps_its_size_snapshot_until_the_next_frame() {
+        let mut band = resizing_band(&[(80, 30), (20, 8)]);
+        band.push(BandKind::Reasoning, &"x".repeat(60)).unwrap();
+        let mut output = Vec::new();
+
+        // Negative control: changing repaint's erase_current_frame call back
+        // to erase consumes 20x8 AFTER computing the 80-column BandFrame.
+        // The stored frame then violates these geometry checks immediately.
+        band.repaint_at(&mut output, colour::LEVEL_NONE).unwrap();
+        assert_painted_geometry(&band);
+        assert_eq!((band.width, band.terminal_height), (80, Some(30)));
+        assert!(
+            band.printed
+                .as_ref()
+                .unwrap()
+                .2
+                .rows
+                .iter()
+                .any(|row| row.width() > 20),
+            "the first frame must expose a stale-width negative control"
+        );
+
+        output.clear();
+        band.repaint_at(&mut output, colour::LEVEL_NONE).unwrap();
+        assert_eq!((band.width, band.terminal_height), (20, Some(8)));
+        assert_painted_geometry(&band);
+        assert_eq!(band.draft[0], "❯ UNSENT_DRAFT");
+        finish_resized_band(&mut band);
+    }
+
+    #[test]
+    fn full_repaint_keeps_its_height_budget_until_the_next_frame() {
+        let mut band = resizing_band(&[(80, 30), (80, 5)]);
+        let text = (0..12)
+            .map(|n| format!("reasoning row {n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        band.push(BandKind::Reasoning, &text).unwrap();
+        let mut output = Vec::new();
+
+        band.repaint_at(&mut output, colour::LEVEL_NONE).unwrap();
+        assert_painted_geometry(&band);
+        assert!(
+            band.visible > 4,
+            "the old frame must exceed the next height budget"
+        );
+        assert_eq!(band.terminal_height, Some(30));
+
+        output.clear();
+        band.repaint_at(&mut output, colour::LEVEL_NONE).unwrap();
+        assert_eq!((band.width, band.terminal_height), (80, Some(5)));
+        assert_eq!(band.budget, 4);
+        assert_painted_geometry(&band);
+        assert_eq!(band.draft.len(), 3);
+        finish_resized_band(&mut band);
+    }
+
+    #[test]
+    fn external_erase_still_probes_before_erasing_a_resized_frame() {
+        let mut band = resizing_band(&[(80, 30), (20, 8)]);
+        band.push(BandKind::Reasoning, &"x".repeat(60)).unwrap();
+        let mut output = Vec::new();
+        band.repaint_at(&mut output, colour::LEVEL_NONE).unwrap();
+        assert_eq!(band.width, 80);
+
+        output.clear();
+        band.erase(&mut output).unwrap();
+        assert_eq!((band.width, band.terminal_height), (20, Some(8)));
+        assert_eq!(band.visible, 0);
+        assert!(band.printed.is_none());
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("\x1b[J"));
+        assert!(!output.contains("\x1b[3J"));
+    }
 
     #[test]
     fn terminal_size_probes_are_coalesced_to_the_frame_interval() {
