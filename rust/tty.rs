@@ -29501,7 +29501,9 @@ mod interactive_tests {
                 "the compact model-and-effort label must survive every usable width: {rows:?}"
             );
             assert!(
-                rows.iter().any(|row| row.contains("上下文")),
+                rows.iter().any(|row| {
+                    row.trim() == "—% ~200k" || row.ends_with(" · —% ~200k")
+                }),
                 "the compact context indicator must survive every usable width: {rows:?}"
             );
             if width == 22 {
@@ -35431,7 +35433,7 @@ mod interactive_tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(rows.contains("model auto"), "{rows}");
-        assert!(rows.contains("上下文 1%"), "{rows}");
+        assert_eq!(rows.trim(), "model auto · 1% ~200k", "{rows}");
         for removed in ["Model ", "Output avg", "Effort ", "Context 13/"] {
             assert!(!rows.contains(removed), "{rows}");
         }

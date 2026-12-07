@@ -3824,6 +3824,23 @@ fn is_local_command_display(message: &RichMessage) -> bool {
     .any(|prefix| text.starts_with(prefix))
 }
 
+/// Remove complete local-command display rows from a provider-only copy.
+/// A mixed user turn may contain a real tool result, image or instruction next
+/// to text, so the display prefix alone must never discard that turn.
+pub(crate) fn provider_history_without_local_commands(history: &[RichMessage]) -> Vec<RichMessage> {
+    history
+        .iter()
+        .filter(|message| {
+            !is_local_command_display(message)
+                || message
+                    .content
+                    .iter()
+                    .any(|block| !matches!(block, ContentBlock::Text(_)))
+        })
+        .cloned()
+        .collect()
+}
+
 fn contains_unreplayable_reasoning(rich: &[RichMessage]) -> bool {
     rich.iter().any(|message| {
         message
@@ -5099,7 +5116,9 @@ impl SessionStore {
         // session file into data loss. `persist` never removes the destination:
         // if the commit fails, the temp file is dropped and the original is
         // exactly where it was.
-        let parent = path
+        let destination = crate::fs_atomic::persist_destination(&path)
+            .with_context(|| format!("could not resolve session parent for {}", path.display()))?;
+        let parent = destination
             .parent()
             .with_context(|| format!("session file {} has no parent directory", path.display()))?;
         let bytes = serde_json::to_vec_pretty(&consistent).context("could not encode session")?;
@@ -5114,7 +5133,7 @@ impl SessionStore {
         // faked.) A brand-new session does get 0o600 rather than the old code's
         // `0o666 & !umask`; that is a deliberate tightening, matching what the
         // credentials path already does for a file holding conversation content.
-        if let Ok(metadata) = fs::metadata(&path) {
+        if let Ok(metadata) = fs::metadata(&destination) {
             temporary
                 .as_file()
                 .set_permissions(metadata.permissions())
@@ -5135,7 +5154,7 @@ impl SessionStore {
             format!("could not flush session replacement for {}", path.display())
         })?;
         temporary
-            .persist(&path)
+            .persist(&destination)
             .map_err(|error| error.error)
             .with_context(|| format!("could not commit session {}", path.display()))?;
         if let Err(error) = self.update_index_after_save(&consistent, &bytes, &path) {
@@ -5461,10 +5480,20 @@ impl SessionStore {
             entries,
         };
         let bytes = serde_json::to_vec_pretty(&index)?;
+        let target = self.index_path();
+        let destination = crate::fs_atomic::persist_destination(&target).with_context(|| {
+            format!(
+                "could not resolve session index parent for {}",
+                target.display()
+            )
+        })?;
+        let parent = destination
+            .parent()
+            .context("session index has no parent")?;
         let mut temporary = tempfile::Builder::new()
             .prefix(SESSION_INDEX_TEMP_PREFIX)
             .suffix(SESSION_INDEX_TEMP_SUFFIX)
-            .tempfile_in(&self.root)
+            .tempfile_in(parent)
             .with_context(|| {
                 format!(
                     "could not create a temporary index file in {}",
@@ -5475,10 +5504,9 @@ impl SessionStore {
             .write_all(&bytes)
             .with_context(|| format!("could not write {}", temporary.path().display()))?;
         temporary.as_file().sync_all().ok();
-        let target = self.index_path();
         let mut attempt = 0u32;
         loop {
-            match temporary.persist(&target) {
+            match temporary.persist(&destination) {
                 Ok(_) => break,
                 Err(error) if attempt < 8 && is_transient_index_commit(&error.error) => {
                     // Another reader or writer briefly holds the destination
@@ -14003,5 +14031,74 @@ mod p4c_resume_tests {
         assert_eq!(rest, expected, "{line}");
         assert!(!line.contains("\"uuid\""), "{line}");
         assert!(!line.contains("\"parentUuid\""), "{line}");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_long_path_tests {
+    use super::*;
+
+    #[test]
+    fn long_parent_session_and_index_save_update_and_reload() {
+        let (_scratch, parent) = crate::fs_atomic::long_windows_test_parent();
+        let store = SessionStore::new_with_legacy_home(&parent, None).unwrap();
+        let mut session = store.create(None);
+        session.id = "long-path-session".into();
+        session.messages.push(Message::user("first"));
+        store.save(&session).unwrap();
+        session.messages.push(Message::assistant("second".into()));
+        session.touch();
+        store.save(&session).unwrap();
+        let loaded = store.load(&session.id).unwrap();
+        assert_eq!(
+            serde_json::to_value(&loaded.messages).unwrap(),
+            serde_json::to_value(&session.messages).unwrap()
+        );
+        let index: Value = serde_json::from_slice(&fs::read(store.index_path()).unwrap()).unwrap();
+        assert!(
+            index["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["id"] == session.id)
+        );
+        assert!(
+            store
+                .list()
+                .unwrap()
+                .iter()
+                .any(|entry| entry.id == session.id)
+        );
+        assert!(!store.root().read_dir().unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|suffix| suffix == "tmp")
+        }));
+    }
+
+    #[test]
+    fn long_parent_failed_session_commit_preserves_old_and_releases_own_lock() {
+        let (_scratch, parent) = crate::fs_atomic::long_windows_test_parent();
+        let store = SessionStore::new_with_legacy_home(&parent, None).unwrap();
+        let mut session = store.create(None);
+        session.id = "long-path-protected".into();
+        session.messages.push(Message::user("old"));
+        store.save(&session).unwrap();
+        let target = store.path_for(&session.id);
+        let old = fs::read(&target).unwrap();
+        let permissions = fs::metadata(&target).unwrap().permissions();
+        let mut readonly = permissions.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&target, readonly).unwrap();
+        session.messages.push(Message::user("new"));
+        session.touch();
+        let outcome = store.save(&session);
+        fs::set_permissions(&target, permissions).unwrap();
+        assert!(outcome.is_err());
+        assert_eq!(fs::read(&target).unwrap(), old);
+        assert!(!target.with_extension("json.lock").exists());
+        store.save(&session).unwrap();
     }
 }

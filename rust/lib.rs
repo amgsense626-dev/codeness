@@ -44,6 +44,9 @@
 #[cfg(not(target_os = "windows"))]
 compile_error!("CodeNess is Windows-only; macOS/Linux builds are unsupported.");
 
+#[cfg(test)]
+mod test_support;
+
 // ── Leaf modules (no intra-crate `crate::` references) ───────────────────────
 
 /// Attributed text helpers (commit/PR authorship lines, header rendering).

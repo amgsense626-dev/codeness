@@ -126,6 +126,17 @@ pub trait SubagentToolHost: Send + Sync {
         false
     }
 
+    /// Initial instruction context for this run's actual workspace. The runner
+    /// inserts it into each request copy; it never becomes transcript history.
+    /// Custom hosts without a local instruction surface keep an empty context.
+    fn initial_context(
+        &self,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<crate::context::ConversationContext> {
+        let _ = cancelled;
+        Ok(crate::context::ConversationContext::default())
+    }
+
     /// Drain this tool batch's lazy (Read-triggered) instruction targets.
     ///
     /// Lives on the host rather than taking `&mut Workspace` because the child's
@@ -430,12 +441,23 @@ impl LocalToolsHost {
     /// Pin the settings chain a child resolves its lazy instructions against,
     /// instead of the ambient one. The root stays the child's own workspace root.
     ///
-    /// Tests need this: this machine has a real `~/.claude/CLAUDE.md` and
-    /// `~/.codeness`/`~/.doge` homes, so a fixture that let a child read the
-    /// ambient settings would be asserting on the operator's box rather than on
-    /// the code.
-    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
-    pub fn with_lazy_paths(mut self, paths: crate::config::SettingsPaths, bare: bool) -> Self {
+    /// Resolve relative homes and flag files against the parent's original cwd
+    /// now. A background child may initialize after /resume changes process cwd.
+    pub fn with_lazy_paths(mut self, mut paths: crate::config::SettingsPaths, bare: bool) -> Self {
+        let parent_cwd = paths.cwd.clone();
+        let pin = |path: PathBuf| {
+            if path.is_relative() {
+                parent_cwd.join(path)
+            } else {
+                path
+            }
+        };
+        paths.codeness_home = pin(paths.codeness_home);
+        paths.legacy_home = pin(paths.legacy_home);
+        paths.managed_dir = pin(paths.managed_dir);
+        if let Some(crate::config::FlagSettings::File(path)) = &mut paths.flag {
+            *path = pin(std::mem::take(path));
+        }
         self.lazy_base = Some(LazyBase {
             paths: Some(paths),
             bare,
@@ -539,6 +561,52 @@ impl LocalToolsHost {
 }
 
 impl SubagentToolHost for LocalToolsHost {
+    fn initial_context(
+        &self,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<crate::context::ConversationContext> {
+        let Some(base) = &self.lazy_base else {
+            return Ok(crate::context::ConversationContext::default());
+        };
+        let mut paths = match &base.paths {
+            Some(paths) => paths.clone(),
+            None => crate::config::SettingsPaths::resolve()?,
+        };
+        paths.cwd = self.root();
+        // for_run derived these only from the parent's opted-in extra roots.
+        // Its primary root, added as a tool-access root by for_subagent, must
+        // never accidentally become an eager --add-dir instruction source.
+        let additional = self
+            .lazy_settings
+            .as_ref()
+            .map(|settings| settings.options.additional_directories.as_slice())
+            .unwrap_or(&[]);
+        let context = crate::context::ConversationContext::load_at(
+            &paths,
+            additional,
+            base.bare,
+            true,
+            &|| cancelled(),
+        )?;
+        if context.files.is_empty() {
+            // The enhanced child system prompt already supplies the date. No
+            // extra reminder is needed when all instruction loads are disabled.
+            return Ok(crate::context::ConversationContext::default());
+        }
+        // Eager context is guidance, not a model Read: seed only instruction
+        // dedup, never a full read snapshot that could authorize an Edit.
+        let mut tools = self
+            .tools
+            .lock()
+            .map_err(|_| anyhow::anyhow!("subagent tools are poisoned"))?;
+        for file in &context.files {
+            tools
+                .workspace_mut()
+                .mark_instruction_loaded(file.path.clone());
+        }
+        Ok(context)
+    }
+
     fn for_run(
         &self,
         request: &SubagentRequest,
@@ -1690,6 +1758,9 @@ impl SubagentRunnerImpl {
                 || monitor_for_cancel.is_timed_out()
         }));
         let cancellation = RunCancellation::new(cancellation_probe, Some(cancel.clone()));
+        let context = host
+            .initial_context(&|| cancel.is_cancelled())
+            .context("could not load the subagent's initial instructions")?;
         let mut child_mcp = child_mcp::ChildMcp::connect(
             &self.mcp_entries,
             &tool_names,
@@ -1821,15 +1892,10 @@ impl SubagentRunnerImpl {
         // check as the parent (`auto_compact_subagent_if_needed`), so it needs
         // the same state to avoid compacting in a loop after a failed summary.
         let mut auto_compact_tracking = crate::compact::AutoCompactTracking::default();
-        // The full context size the provider last reported for this child
-        // (prompt + both cache buckets + output), the child's analogue of the
-        // parent's `registry.last_usage` -> `context_tokens_in_use`. `None`
-        // falls back to the estimator. Reading only `input_tokens` here — the
-        // previous shape — dropped `cache_read_input_tokens`, which on a cached
-        // child session is the overwhelming majority of the context, so the
-        // proactive check never fired and a long run died on its first
-        // prompt-too-long instead of compacting first.
-        let mut last_usage_tokens: Option<u64> = None;
+        // Anchor usage to the actual sent request, not the newest committed
+        // assistant: cut/reasoning-only responses do not enter `messages`, so
+        // transcript position is not a reliable boundary during recovery.
+        let mut request_usage = SubagentRequestUsage::default();
         // Consecutive proactive compactions that have ended in `continue`
         // WITHOUT the request being sent in between. The child compacts BEFORE
         // the send (unlike the parent, which always sends after its check), so a
@@ -1859,8 +1925,9 @@ impl SubagentRunnerImpl {
                 search_enabled,
                 &policy,
             );
-            let mut request_messages =
-                crate::tool_discovery::request_history(&messages, search_enabled);
+            let mut request_messages = context.request_history(
+                &crate::tool_discovery::request_history(&messages, search_enabled),
+            );
             continuation.append_to_request(&mut request_messages);
             final_answer.prepare(
                 &mut request_messages,
@@ -1889,6 +1956,12 @@ impl SubagentRunnerImpl {
                     client.provider(),
                 );
             }
+            // Count the request that will really be sent: root instruction
+            // context, system prompt, selected tool schemas, discovery catalog,
+            // and request-only output/final-answer recovery messages. This is
+            // after tool-result budgeting so a replacement is counted once.
+            let request_tokens =
+                estimate_subagent_request_tokens(&request_messages, &options.tools)?;
             // Proactive auto-compaction, before the request goes out. The child
             // used to compact only after a prompt-too-long rejection and only
             // once; a long run that crossed the threshold twice died on the
@@ -1902,7 +1975,7 @@ impl SubagentRunnerImpl {
                 auto_compact_subagent_if_needed(
                     &client,
                     &mut messages,
-                    last_usage_tokens,
+                    request_usage.estimate(request_tokens),
                     &auto_compact_tracking,
                     &cancel,
                 )
@@ -1913,7 +1986,7 @@ impl SubagentRunnerImpl {
                     auto_compact_tracking.record_auto_compact_success(crate::api::new_uuid());
                     // The compaction rewrote the history, so the provider's last
                     // usage no longer describes the prompt.
-                    last_usage_tokens = None;
+                    request_usage.clear();
                     // A compaction is not a model turn; carry the index over so
                     // it does not consume one of the child's `max_turns`.
                     turns = turns.saturating_sub(1);
@@ -1960,6 +2033,9 @@ impl SubagentRunnerImpl {
                             && reactive_compact.try_begin()
                             && compact_subagent_messages(&client, &mut messages, &cancel)?
                         {
+                            // The history changed; its measured request is no
+                            // longer a valid estimate anchor.
+                            request_usage.clear();
                             // The recovery carries the turn index over
                             // (`query.ts:1231-1244`), so it must not consume
                             // one of the child's `max_turns`.
@@ -1976,22 +2052,11 @@ impl SubagentRunnerImpl {
                 .as_ref()
                 .map(usage_from_value)
                 .unwrap_or_default();
-            // The provider's own count of the context it just saw is the best
-            // estimate the next proactive check can use, read exactly as the
-            // parent reads it: `attachments::token_count_from_usage` sums the
-            // prompt with BOTH cache buckets (and the output), which is what
-            // `main.rs::context_tokens_in_use` feeds the parent's threshold.
-            // The previous shape took the bare `input_tokens` field, so on a
-            // prompt-cached child the count was a few hundred tokens while the
-            // context held hundreds of thousands.
-            if let Some(tokens) = turn
-                .usage
-                .as_ref()
-                .map(crate::attachments::token_count_from_usage)
-                .filter(|tokens| *tokens > 0)
-            {
-                last_usage_tokens = Some(tokens);
-            }
+            // Input usage measures this exact request. Output is counted when
+            // it actually appears in the next request (a cut continuation, a
+            // tool turn, etc.); counting response output here as well would
+            // charge it twice. Missing input usage clears a stale anchor.
+            request_usage.observe(client.provider(), turn.usage.as_ref(), request_tokens);
             // Same withheld-output-limit recovery as the parent's turn loop: a
             // subagent runs legacy's `query()` too, so an output cut is resumed
             // rather than reported as a failure. See `api::is_output_limit_stop`
@@ -2012,6 +2077,13 @@ impl SubagentRunnerImpl {
                     );
                 }
                 if turn.tool_calls.is_empty() {
+                    // A continuation is paid even though the logical turn has
+                    // not finished. Enforce per-request and runtime limits now.
+                    monitor.complete_continuation_request(
+                        turn_usage.input_tokens,
+                        turn_usage.output_tokens,
+                        turn_duration,
+                    )?;
                     output_limit_recoveries += 1;
                     // The cut turn still billed its tokens, so account for them
                     // exactly as the completed path below does.
@@ -2029,23 +2101,36 @@ impl SubagentRunnerImpl {
             }
             match final_answer.observe(&turn, &options, continuation.awaiting_fragment()) {
                 Ok(false) => {}
-                disposition => {
+                Ok(true) => {
                     usage.add_assign(&turn_usage);
                     if let Some(parent) = &parent_tool_use_id {
                         crate::tty::note_agent_tokens(parent, usage.total_tokens());
                     }
-                    monitor.complete_turn(
+                    monitor.complete_continuation_request(
                         turn_usage.input_tokens,
                         turn_usage.output_tokens,
                         turn_duration,
-                        false,
                     )?;
-                    disposition?;
                     // A reasoning-only completed reply did not finish the
                     // requested model turn. The continuation request is part of
                     // that same turn, just like the output-limit recovery above.
                     turns = turns.saturating_sub(1);
                     continue;
+                }
+                Err(error) => {
+                    usage.add_assign(&turn_usage);
+                    if let Some(parent) = &parent_tool_use_id {
+                        crate::tty::note_agent_tokens(parent, usage.total_tokens());
+                    }
+                    // The bounded recovery failed: bill this response once and
+                    // close the logical turn as a failure before settling it.
+                    let _ = monitor.complete_turn(
+                        turn_usage.input_tokens,
+                        turn_usage.output_tokens,
+                        turn_duration,
+                        false,
+                    );
+                    return Err(error);
                 }
             }
             match &turn.status {
@@ -4208,18 +4293,16 @@ const SUBAGENT_COMPACT_TOOL_RESULT_CHARS: usize = 4_000;
 /// through the same [`compact_subagent_messages`] the reactive path already
 /// uses — so there is no second compaction implementation to drift.
 ///
-/// `token_count` is [`subagent_context_tokens`]: the provider's last reported
-/// usage plus an estimate of the turns appended since, exactly the arithmetic
-/// the parent's `context_tokens_in_use` performs. With no reported usage the
-/// whole conversation is estimated.
+/// `estimated_tokens` measures the fully assembled, budgeted request, adjusted
+/// by the most recent matching input-usage anchor when one exists. The caller
+/// rebuilds that request after a successful compaction before retrying.
 fn auto_compact_subagent_if_needed(
     client: &ApiClient,
     messages: &mut Vec<RichMessage>,
-    last_usage_tokens: Option<u64>,
+    estimated_tokens: i64,
     tracking: &crate::compact::AutoCompactTracking,
     cancel: &CancellationToken,
 ) -> Result<bool> {
-    let estimated_tokens = subagent_context_tokens(messages, last_usage_tokens);
     let decision = crate::compact::auto_compact_decision(
         &crate::compact::AutoCompactInputs {
             token_count: estimated_tokens,
@@ -4245,26 +4328,90 @@ fn auto_compact_subagent_if_needed(
     compact_subagent_messages(client, messages, cancel)
 }
 
-/// The context size the child's next request will carry.
-///
-/// `last_usage_tokens` is the provider's total for its newest response (prompt,
-/// both cache buckets and output — [`crate::attachments::token_count_from_usage`]),
-/// and every message appended after that response is estimated on top. That is
-/// the child's copy of `main.rs::context_tokens_in_use`'s
-/// `tokenCountWithEstimation` shape: the reported usage alone describes the
-/// PREVIOUS request, and the tool results of this batch are not in it yet.
-fn subagent_context_tokens(messages: &[RichMessage], last_usage_tokens: Option<u64>) -> i64 {
-    let Some(tokens) = last_usage_tokens else {
-        return crate::compact::estimate_rich_messages_tokens(messages);
+/// The input usage belongs to a specific complete request, including its
+/// static context and schemas. Estimate only the difference to the next request.
+/// This remains correct when a response is retained only in OutputContinuation,
+/// when a final-answer retry drops private reasoning, or when ToolSearch changes
+/// the advertised schemas. None of those transitions has a stable transcript
+/// "last assistant" boundary.
+#[derive(Clone, Copy, Debug, Default)]
+struct SubagentRequestUsage {
+    anchor: Option<(i64, i64)>,
+}
+
+impl SubagentRequestUsage {
+    fn estimate(&self, request_tokens: i64) -> i64 {
+        self.anchor
+            .map_or(request_tokens, |(input_tokens, previous_estimate)| {
+                input_tokens
+                    .saturating_add(request_tokens.saturating_sub(previous_estimate))
+                    .max(0)
+            })
+    }
+
+    fn observe(
+        &mut self,
+        provider: crate::api::ProviderKind,
+        usage: Option<&Value>,
+        request_tokens: i64,
+    ) {
+        // A response with missing/zero input usage cannot describe the request
+        // just sent, even if it reports output tokens. Clear rather than reuse
+        // the previous response's unrelated boundary.
+        self.anchor = usage
+            .and_then(|usage| subagent_reported_input_tokens(provider, usage))
+            .map(|tokens| (i64::try_from(tokens).unwrap_or(i64::MAX), request_tokens));
+    }
+
+    fn clear(&mut self) {
+        self.anchor = None;
+    }
+}
+
+fn subagent_reported_input_tokens(
+    provider: crate::api::ProviderKind,
+    usage: &Value,
+) -> Option<u64> {
+    let field = |name| usage.get(name).and_then(Value::as_u64).unwrap_or(0);
+    let input = if provider.is_anthropic_messages() {
+        // Anthropic's uncached input and both cache buckets are disjoint.
+        field("input_tokens")
+            .saturating_add(field("cache_creation_input_tokens"))
+            .saturating_add(field("cache_read_input_tokens"))
+    } else {
+        // Chat/Responses input already includes cached tokens. Their nested
+        // cache details (and gateway cached_tokens aliases) are subsets.
+        ["input_tokens", "prompt_tokens", "promptTokenCount"]
+            .iter()
+            .find_map(|key| usage.get(*key).and_then(Value::as_u64))
+            .unwrap_or(0)
     };
-    let tail_start = messages
-        .iter()
-        .rposition(|message| message.role == "assistant")
-        .map_or(0, |index| index.saturating_add(1));
-    let tail = crate::compact::estimate_rich_messages_tokens(&messages[tail_start..]);
-    i64::try_from(tokens)
-        .unwrap_or(i64::MAX)
-        .saturating_add(tail)
+    (input > 0).then_some(input)
+}
+
+/// Conservative estimate of the exact request copy, including system text and
+/// normalized lazy instruction attachments. This also sees initial context
+/// inserted by ConversationContext::request_history before this helper runs.
+fn estimate_subagent_request_tokens(
+    messages: &[RichMessage],
+    tools: &[ToolDefinition],
+) -> Result<i64> {
+    let mut countable = crate::instruction_context::request_history(messages)?;
+    for message in &mut countable {
+        if message.role == "system" {
+            // The shared history estimator deliberately omits system-role
+            // messages. Re-label only this temporary counting copy.
+            message.role = "user".into();
+        }
+    }
+    let history = crate::compact::estimate_rich_messages_tokens(&countable);
+    if tools.is_empty() {
+        return Ok(history);
+    }
+    let schemas = Value::Array(tools.iter().map(ToolDefinition::as_json).collect()).to_string();
+    Ok(history.saturating_add(crate::compact::pad_token_estimate(
+        crate::compact::rough_token_count(&schemas),
+    )))
 }
 
 /// Reactive compaction for one child run (`query.ts:1119-1160`).
@@ -5072,6 +5219,139 @@ mod tests {
             pin.join("cwd"),
             pin.join("managed"),
         )
+    }
+
+    #[test]
+    fn initial_child_context_pins_relative_settings_without_authorizing_edits() {
+        let _cwd = crate::test_support::CwdGuard::hold();
+        let original_cwd = std::env::current_dir().unwrap();
+        let _env = crate::test_support::EnvGuard::remove(&[
+            "NODE_ENV",
+            "CLAUDE_CODE_SIMPLE",
+            "CLAUDE_CODE_DISABLE_CLAUDE_MDS",
+            "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD",
+            "USERPROFILE",
+            "HOME",
+        ]);
+        let scratch = crate::test_support::tempdir();
+        let parent = scratch.path().join("parent");
+        let child = scratch.path().join("child");
+        let other_cwd = scratch.path().join("other");
+        for root in [&parent, &child, &other_cwd] {
+            std::fs::create_dir_all(root).unwrap();
+        }
+        unsafe {
+            std::env::set_var("USERPROFILE", scratch.path().join("empty-home"));
+            std::env::set_var("HOME", scratch.path().join("empty-home"));
+        }
+        std::fs::write(child.join("CLAUDE.md"), "CHILD_ROOT_GUIDANCE\n@./skip.md").unwrap();
+        std::fs::write(child.join("skip.md"), "EXCLUDED_CHILD_GUIDANCE").unwrap();
+        std::fs::write(
+            parent.join("flag.json"),
+            r#"{"claudeMdExcludes":["**/skip.md"]}"#,
+        )
+        .unwrap();
+        std::fs::write(other_cwd.join("flag.json"), "{}").unwrap();
+        let paths =
+            crate::config::SettingsPaths::from_parts("native", "legacy", &parent, "managed")
+                .with_flag(crate::config::FlagSettings::File(PathBuf::from(
+                    "flag.json",
+                )));
+        let tools = Arc::new(Mutex::new(
+            crate::tools::LocalTools::new_with_config_home(&child, &[], &parent.join("native"))
+                .unwrap(),
+        ));
+        let host = LocalToolsHost::new(tools.clone()).with_lazy_paths(paths, false);
+        let pinned = host.lazy_base.as_ref().unwrap().paths.as_ref().unwrap();
+        assert_eq!(pinned.codeness_home, parent.join("native"));
+        assert_eq!(pinned.legacy_home, parent.join("legacy"));
+        assert_eq!(pinned.managed_dir, parent.join("managed"));
+        assert_eq!(pinned.flag_settings_file(), Some(parent.join("flag.json")));
+        std::env::set_current_dir(&other_cwd).unwrap();
+        let context = host.initial_context(&|| false).unwrap();
+        std::env::set_current_dir(original_cwd).unwrap();
+        assert!(
+            context
+                .files
+                .iter()
+                .any(|file| file.content.contains("CHILD_ROOT_GUIDANCE"))
+        );
+        assert!(
+            !context
+                .files
+                .iter()
+                .any(|file| file.content.contains("EXCLUDED_CHILD_GUIDANCE"))
+        );
+        let history = vec![RichMessage::user("inspect")];
+        for _ in 0..2 {
+            let sent = serde_json::to_string(&context.request_history(&history)).unwrap();
+            assert_eq!(sent.matches("CHILD_ROOT_GUIDANCE").count(), 1);
+        }
+        assert_eq!(history.len(), 1, "initial context is request-only");
+        let tools = tools.lock().unwrap();
+        for file in &context.files {
+            assert!(tools.workspace().instruction_already_loaded(&file.path));
+            assert!(
+                !tools.workspace().has_snapshot(&file.path),
+                "guidance is not a model Read"
+            );
+        }
+    }
+
+    #[test]
+    fn initial_child_context_uses_its_own_external_include_approval() {
+        let _cwd = crate::test_support::CwdGuard::hold();
+        let _env = crate::test_support::EnvGuard::remove(&[
+            "NODE_ENV",
+            "CLAUDE_CODE_SIMPLE",
+            "CLAUDE_CODE_DISABLE_CLAUDE_MDS",
+            "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD",
+            "USERPROFILE",
+            "HOME",
+        ]);
+        let scratch = crate::test_support::tempdir();
+        let parent = scratch.path().join("parent");
+        let child = scratch.path().join("child");
+        for root in [&parent, &child] {
+            std::fs::create_dir_all(root).unwrap();
+        }
+        unsafe {
+            std::env::set_var("USERPROFILE", scratch.path().join("empty-home"));
+            std::env::set_var("HOME", scratch.path().join("empty-home"));
+        }
+        std::fs::write(child.join("CLAUDE.md"), "CHILD_GUIDANCE\n@../external.md").unwrap();
+        std::fs::write(scratch.path().join("external.md"), "EXTERNAL_GUIDANCE").unwrap();
+        let mut paths = pinned_paths(&scratch.path().join("pin"));
+        paths.cwd = parent.clone();
+        let approval_file = paths.legacy_global_config_file();
+        std::fs::create_dir_all(approval_file.parent().unwrap()).unwrap();
+        let key = |cwd: &Path| {
+            crate::config::project_path_for_config(
+                cwd,
+                Some(&crate::prompt_memory::canonical_git_root(cwd)),
+            )
+        };
+        let parent_key = key(&parent);
+        let child_key = key(&child);
+        assert_ne!(
+            parent_key, child_key,
+            "the fixture projects must be independent"
+        );
+        for (approval, expected) in [
+            ("{}".to_owned(), false),
+            (json!({"projects":{parent_key.clone():{"hasClaudeMdExternalIncludesApproved":true}}}).to_string(), false),
+            (json!({"projects":{child_key.clone():{"hasClaudeMdExternalIncludesApproved":true}}}).to_string(), true),
+            ("not-json".to_owned(), false),
+        ] {
+            std::fs::write(&approval_file, approval).unwrap();
+            let tools = Arc::new(Mutex::new(
+                crate::tools::LocalTools::new_with_config_home(&child, &[], &paths.codeness_home).unwrap(),
+            ));
+            let host = LocalToolsHost::new(tools).with_lazy_paths(paths.clone(), false);
+            let context = host.initial_context(&|| false).unwrap();
+            assert!(context.files.iter().any(|file| file.content.contains("CHILD_GUIDANCE")));
+            assert_eq!(context.files.iter().any(|file| file.content == "EXTERNAL_GUIDANCE"), expected);
+        }
     }
 
     fn child_read_turn(file: &str, id: &str) -> Value {
@@ -6518,34 +6798,242 @@ mod tests {
         );
     }
 
-    /// The child's threshold input is the provider's reported usage PLUS the
-    /// messages appended after it, matching the parent's
-    /// `context_tokens_in_use`; the tool results of the batch are not in the
-    /// previous response's count.
     #[test]
-    fn subagent_context_tokens_adds_the_unbilled_tail() {
-        let assistant = RichMessage {
-            role: "assistant".into(),
-            content: vec![ContentBlock::Text("answered".into())],
+    fn child_request_estimate_counts_system_tools_and_typed_instructions() {
+        let task = [RichMessage::user("task")];
+        let base = estimate_subagent_request_tokens(&task, &[]).unwrap();
+        let mut request = vec![RichMessage {
+            role: "system".into(),
+            content: vec![ContentBlock::Text("S".repeat(12_000))],
             is_meta: None,
-        };
-        let messages = vec![
-            RichMessage::user("the task"),
-            assistant,
-            RichMessage::user("t".repeat(8_000)),
-        ];
-        let tail = crate::compact::estimate_rich_messages_tokens(&messages[2..]);
-        assert!(tail > 0);
-        assert_eq!(
-            subagent_context_tokens(&messages, Some(1_000)),
-            1_000 + tail,
-            "the reported usage alone describes the PREVIOUS request"
+        }];
+        request.extend_from_slice(&task);
+        request.push(RichMessage::meta_blocks(vec![
+            ContentBlock::InstructionAttachment {
+                path: "/repo/CLAUDE.md".into(),
+                content: "I".repeat(12_000),
+            },
+        ]));
+        let tools = [ToolDefinition::new(
+            "Read",
+            &"D".repeat(12_000),
+            json!({"type":"object"}),
+        )];
+        let with_context = estimate_subagent_request_tokens(&request, &[]).unwrap();
+        assert!(
+            with_context > base + 7_000,
+            "system and instruction text must count"
         );
-        // With no reported usage the whole conversation is estimated, exactly
-        // like the parent's fallback.
+        assert!(estimate_subagent_request_tokens(&request, &tools).unwrap() > with_context + 3_500);
         assert_eq!(
-            subagent_context_tokens(&messages, None),
-            crate::compact::estimate_rich_messages_tokens(&messages)
+            request[0].role, "system",
+            "the actual request was not re-labelled"
+        );
+    }
+
+    #[test]
+    fn child_request_usage_counts_static_overhead_once_and_schema_changes_as_deltas() {
+        let provider = crate::api::ProviderKind::OpenAiChat;
+        let task = [RichMessage::user("task")];
+        let small_tools = [ToolDefinition::new(
+            "Read",
+            "read",
+            json!({"type":"object"}),
+        )];
+        let big_tools = [ToolDefinition::new(
+            "Read",
+            &"D".repeat(12_000),
+            json!({"type":"object"}),
+        )];
+        let small = estimate_subagent_request_tokens(&task, &small_tools).unwrap();
+        let big = estimate_subagent_request_tokens(&task, &big_tools).unwrap();
+        let mut usage = SubagentRequestUsage::default();
+        usage.observe(
+            provider,
+            Some(&json!({"prompt_tokens": 10_000, "completion_tokens": 500})),
+            small,
+        );
+        assert_eq!(
+            usage.estimate(small),
+            10_000,
+            "the same schema is already in input usage"
+        );
+        assert!(
+            usage.estimate(big) > 13_500,
+            "newly loaded schema must add its size"
+        );
+        usage.observe(provider, Some(&json!({"prompt_tokens": 20_000})), big);
+        assert!(
+            usage.estimate(small) < 16_500,
+            "removed schema must not remain charged"
+        );
+    }
+
+    #[test]
+    fn child_request_usage_tracks_cut_continuations_without_recounting_an_old_tool_tail() {
+        let provider = crate::api::ProviderKind::Anthropic;
+        let mut request = vec![
+            RichMessage::user("task"),
+            RichMessage {
+                role: "assistant".into(),
+                content: vec![ContentBlock::Text("working".into())],
+                is_meta: None,
+            },
+            RichMessage::user("R".repeat(12_000)),
+        ];
+        let mut usage = SubagentRequestUsage::default();
+        usage.observe(
+            provider,
+            Some(&json!({"input_tokens": 10_000, "output_tokens": 500})),
+            estimate_subagent_request_tokens(&request, &[]).unwrap(),
+        );
+        // The cut response lives only in OutputContinuation, not messages.
+        request.push(RichMessage {
+            role: "assistant".into(),
+            content: vec![ContentBlock::Text("C".repeat(1_200))],
+            is_meta: None,
+        });
+        request.push(RichMessage::meta_user("continue"));
+        let next = estimate_subagent_request_tokens(&request, &[]).unwrap();
+        let estimate = usage.estimate(next);
+        assert!(
+            (10_300..10_600).contains(&estimate),
+            "the old 12k tail is already billed: {estimate}"
+        );
+        usage.observe(
+            provider,
+            Some(&json!({"input_tokens": 10_400, "output_tokens": 500})),
+            next,
+        );
+        assert_eq!(
+            usage.estimate(next),
+            10_400,
+            "a second recovery cannot re-add the same cut"
+        );
+    }
+
+    #[test]
+    fn child_request_usage_falls_back_when_usage_disappears_or_only_output_is_reported() {
+        let provider = crate::api::ProviderKind::Anthropic;
+        let mut usage = SubagentRequestUsage::default();
+        for report in [
+            None,
+            Some(json!({})),
+            Some(json!({"input_tokens":0})),
+            Some(json!({"output_tokens":9000})),
+        ] {
+            usage.observe(provider, Some(&json!({"input_tokens": 90_000})), 500);
+            usage.observe(provider, report.as_ref(), 600);
+            assert_eq!(
+                usage.estimate(700),
+                700,
+                "the earlier usage anchor must be discarded"
+            );
+        }
+        usage.observe(provider, Some(&json!({"input_tokens": 90_000})), 500);
+        usage.clear();
+        assert_eq!(
+            usage.estimate(700),
+            700,
+            "compaction invalidates the input anchor"
+        );
+    }
+
+    #[test]
+    fn child_request_input_usage_includes_disjoint_cache_buckets_only_once() {
+        use crate::api::ProviderKind;
+        assert_eq!(
+            subagent_reported_input_tokens(
+                ProviderKind::Anthropic,
+                &json!({"input_tokens":5,"cache_read_input_tokens":200_000,"cache_creation_input_tokens":7,"output_tokens":9})
+            ),
+            Some(200_012)
+        );
+        assert_eq!(
+            subagent_reported_input_tokens(
+                ProviderKind::OpenAiChat,
+                &json!({"prompt_tokens":200_000,"cached_tokens":150_000,"prompt_tokens_details":{"cached_tokens":150_000}})
+            ),
+            Some(200_000)
+        );
+        assert_eq!(
+            subagent_reported_input_tokens(
+                ProviderKind::OpenAiResponses,
+                &json!({"input_tokens":200_000,"input_tokens_details":{"cached_tokens":150_000}})
+            ),
+            Some(200_000)
+        );
+    }
+
+    /// Regression through the real child runner and its HTTP request bodies.
+    /// The first reply deliberately has no usage: preflight must see the system
+    /// prompt and selected schema rather than only the persisted conversation.
+    #[test]
+    fn a_no_usage_child_preflights_system_and_schema_before_resending_its_history() {
+        struct SchemaHost;
+        impl SubagentToolHost for SchemaHost {
+            fn execute(&self, call: &ToolCall) -> ToolResult {
+                ToolResult::success(&call.id, "read complete")
+            }
+
+            fn definitions_for(&self, names: &[String]) -> Vec<ToolDefinition> {
+                assert_eq!(names, &["Read"]);
+                vec![ToolDefinition::new(
+                    "Read",
+                    "D".repeat(200_000),
+                    json!({"type":"object"}),
+                )]
+            }
+        }
+
+        let _serial = crate::test_support::process_env_guard();
+        let _env = EnvRestore::capture(&[
+            "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+            "DISABLE_COMPACT",
+            "DISABLE_AUTO_COMPACT",
+        ]);
+        // SAFETY: serialized by the process-wide fixture guard.
+        unsafe {
+            std::env::set_var("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "200000");
+            std::env::remove_var("DISABLE_COMPACT");
+            std::env::remove_var("DISABLE_AUTO_COMPACT");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let original_task = "P".repeat(120_000);
+        let (base_url, server) = scripted_server(vec![
+            json!({"content":[{"type":"tool_use","id":"read-1","name":"Read","input":{}}],"stop_reason":"tool_use"}),
+            json!({"content":[{"type":"text","text":"SUMMARY-FROM-FULL-REQUEST-PREFLIGHT"}],"stop_reason":"end_turn"}),
+            json!({"content":[{"type":"text","text":"done after preflight"}],"stop_reason":"end_turn"}),
+        ]);
+        let runner = SubagentRunnerImpl::new(
+            settings_for(base_url, dir.path().to_path_buf()),
+            Arc::new(SchemaHost),
+            dir.path().to_path_buf(),
+        );
+        let mut child = request(&original_task);
+        child.cwd = dir.path().to_path_buf();
+        child.system_prompt = "S".repeat(200_000);
+        let outcome = runner.run(&child).unwrap();
+        assert_eq!(outcome.content[0].text, "done after preflight");
+        let captured = server.join().unwrap();
+        assert_eq!(captured.len(), 3, "turn, summary, then compacted turn");
+        let body = |raw: &str| -> Value {
+            serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap()
+        };
+        let first = body(&captured[0]);
+        assert!(first["system"].to_string().contains(&"S".repeat(200_000)));
+        assert!(first["tools"][0]["description"].as_str().unwrap().len() >= 200_000);
+        assert!(captured[1].contains("Your task is to create a detailed summary"));
+        assert!(captured[2].contains("SUMMARY-FROM-FULL-REQUEST-PREFLIGHT"));
+        assert!(!captured[2].contains(&original_task));
+        assert!(
+            captured[2].contains("read-1"),
+            "preserve the full last tool round"
+        );
+        assert!(
+            body(&captured[2])["system"]
+                .to_string()
+                .contains(&"S".repeat(200_000))
         );
     }
 
@@ -7402,7 +7890,15 @@ mod tests {
         let mut settings = settings_for(url, dir.path().to_path_buf());
         settings.api_format = ApiFormat::Openai;
         let host = Arc::new(RecordingHost::new("unexpected tool"));
-        let runner = SubagentRunnerImpl::new(settings, host.clone(), dir.path().to_path_buf());
+        let runner = SubagentRunnerImpl::new(settings, host.clone(), dir.path().to_path_buf())
+            .with_agent_resource_limits(crate::agent_execution::ResourceLimits {
+                max_turns: Some(1),
+                // Each response is within its own bound; their totals exceed it.
+                max_input_tokens: Some(20),
+                max_output_tokens: Some(12),
+                max_memory_mb: None,
+                ..crate::agent_execution::ResourceLimits::default()
+            });
         let mut req = request("return your result");
         req.max_turns = Some(1);
         let outcome = runner.run(&req).unwrap();
@@ -7421,6 +7917,305 @@ mod tests {
         assert_eq!(requests.len(), 2);
         assert!(requests[1].contains("give the user your final answer"));
         assert!(!requests[1].contains("private calculation"));
+        let report = runner.agent_diagnostics_text(&req.agent_id).unwrap();
+        assert!(report.contains("Requests: 2"), "{report}");
+        assert!(report.contains("Turns: 1 (100.0% success)"), "{report}");
+        assert!(report.contains("Tokens: 39 (25in/14out)"), "{report}");
+    }
+
+    #[test]
+    fn child_recovery_request_followed_by_a_tool_spends_the_one_logical_turn() {
+        let dir = crate::test_support::tempdir();
+        let (url, server) = scripted_server(vec![
+            json!({"content":[{"type":"thinking","thinking":"private","signature":""}],
+                "stop_reason":"end_turn","usage":{"input_tokens":7,"output_tokens":12}}),
+            assistant_turn(),
+            json!({"content":[{"type":"text","text":"must never be requested"}],"stop_reason":"end_turn"}),
+        ]);
+        let host = Arc::new(RecordingHost::new("receipt"));
+        let runner = SubagentRunnerImpl::new(
+            settings_for(url, dir.path().into()),
+            host.clone(),
+            dir.path().into(),
+        )
+        .with_agent_resource_limits(crate::agent_execution::ResourceLimits {
+            max_turns: Some(1),
+            max_memory_mb: None,
+            ..crate::agent_execution::ResourceLimits::default()
+        });
+        let mut req = request("read the file then report");
+        req.max_turns = Some(10);
+        let outcome = runner.run(&req).expect("recovery may reach the tool batch");
+        assert!(outcome_is_truncated(&outcome));
+        assert_eq!(outcome.total_tool_use_count, 1);
+        assert_eq!(host.calls.lock().unwrap().len(), 1);
+        assert_eq!(host.calls.lock().unwrap()[0].id, "toolu_1");
+        assert_eq!(outcome.usage.input_tokens, 17);
+        assert_eq!(outcome.usage.output_tokens, 17);
+        let requests = server.join().unwrap();
+        assert_eq!(
+            requests.len(),
+            2,
+            "a recovered tool batch cannot obtain a second logical turn"
+        );
+        assert!(requests[1].contains("give the user your final answer"));
+        let report = runner.agent_diagnostics_text(&req.agent_id).unwrap();
+        assert!(report.contains("Requests: 2"), "{report}");
+        assert!(report.contains("Turns: 1 (100.0% success)"), "{report}");
+    }
+
+    #[test]
+    fn child_recovery_request_with_a_second_reasoning_only_reply_is_bounded_and_billed() {
+        let dir = crate::test_support::tempdir();
+        let hidden = |input, output| {
+            json!({
+                "content":[{"type":"thinking","thinking":"private","signature":""}],
+                "stop_reason":"end_turn","usage":{"input_tokens":input,"output_tokens":output}
+            })
+        };
+        let (url, server) = scripted_server(vec![hidden(7, 12), hidden(18, 2), hidden(99, 99)]);
+        let runner = SubagentRunnerImpl::new(
+            settings_for(url, dir.path().into()),
+            Arc::new(RecordingHost::new("unused")),
+            dir.path().into(),
+        )
+        .with_agent_resource_limits(crate::agent_execution::ResourceLimits {
+            max_turns: Some(1),
+            max_memory_mb: None,
+            ..crate::agent_execution::ResourceLimits::default()
+        });
+        let req = request("return the result");
+        let error = runner
+            .run(&req)
+            .expect_err("there is only one final-answer follow-up");
+        assert!(
+            error
+                .to_string()
+                .contains("returned no final answer after a follow-up request"),
+            "{error:#}"
+        );
+        assert_eq!(server.join().unwrap().len(), 2);
+        let report = runner.agent_diagnostics_text(&req.agent_id).unwrap();
+        assert!(report.contains("Requests: 2"), "{report}");
+        assert!(report.contains("Turns: 1 (0.0% success)"), "{report}");
+        assert!(report.contains("Tokens: 39 (25in/14out)"), "{report}");
+    }
+
+    #[test]
+    fn child_output_recovery_request_is_billed_with_the_same_one_turn_cap() {
+        let dir = crate::test_support::tempdir();
+        let (url, server) = scripted_server(vec![
+            json!({"content":[{"type":"text","text":"first "}],"stop_reason":"max_tokens",
+                "usage":{"input_tokens":7,"output_tokens":64}}),
+            json!({"content":[{"type":"text","text":"last"}],"stop_reason":"end_turn",
+                "usage":{"input_tokens":8,"output_tokens":2}}),
+        ]);
+        let runner = SubagentRunnerImpl::new(
+            settings_for(url, dir.path().into()),
+            Arc::new(RecordingHost::new("unused")),
+            dir.path().into(),
+        )
+        .with_agent_resource_limits(crate::agent_execution::ResourceLimits {
+            max_turns: Some(1),
+            max_input_tokens: Some(8),
+            max_output_tokens: Some(64),
+            max_memory_mb: None,
+            ..crate::agent_execution::ResourceLimits::default()
+        });
+        let req = request("complete the answer");
+        let outcome = runner.run(&req).unwrap();
+        assert_eq!(
+            outcome.last_assistant_message.as_deref(),
+            Some("first last")
+        );
+        assert_eq!(outcome.usage.input_tokens, 15);
+        assert_eq!(outcome.usage.output_tokens, 66);
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].contains("Output token limit hit. Resume directly"));
+        let report = runner.agent_diagnostics_text(&req.agent_id).unwrap();
+        assert!(report.contains("Requests: 2"), "{report}");
+        assert!(report.contains("Turns: 1 (100.0% success)"), "{report}");
+        assert!(report.contains("Tokens: 81 (15in/66out)"), "{report}");
+    }
+
+    #[test]
+    fn child_output_recovery_request_cannot_bypass_the_three_resume_bound() {
+        let dir = crate::test_support::tempdir();
+        let cut = json!({"content":[{"type":"text","text":"chunk"}],"stop_reason":"max_tokens",
+            "usage":{"input_tokens":1,"output_tokens":1}});
+        let (url, server) = scripted_server(vec![cut; 5]);
+        let runner = SubagentRunnerImpl::new(
+            settings_for(url, dir.path().into()),
+            Arc::new(RecordingHost::new("unused")),
+            dir.path().into(),
+        )
+        .with_agent_resource_limits(crate::agent_execution::ResourceLimits {
+            max_turns: Some(1),
+            max_memory_mb: None,
+            ..crate::agent_execution::ResourceLimits::default()
+        });
+        let req = request("never finishes");
+        let error = runner
+            .run(&req)
+            .expect_err("the fourth cut exhausts recovery");
+        assert!(
+            error
+                .to_string()
+                .contains("Claude's response exceeded the 64 output token maximum"),
+            "{error:#}"
+        );
+        assert_eq!(
+            server.join().unwrap().len(),
+            4,
+            "initial request plus three resumes"
+        );
+        let report = runner.agent_diagnostics_text(&req.agent_id).unwrap();
+        assert!(report.contains("Requests: 4"), "{report}");
+        assert!(report.contains("Turns: 1 (0.0% success)"), "{report}");
+        assert!(report.contains("Tokens: 8 (4in/4out)"), "{report}");
+    }
+
+    #[test]
+    fn child_recovery_request_enforces_both_token_bounds_on_both_recovery_paths() {
+        for stop in ["end_turn", "max_tokens"] {
+            for input_bound in [true, false] {
+                let dir = crate::test_support::tempdir();
+                let (url, server) = scripted_server(vec![
+                    json!({"content":[{"type":"thinking","thinking":"private","signature":""}],
+                        "stop_reason":stop,"usage":{"input_tokens":9,"output_tokens":7}}),
+                    json!({"content":[{"type":"text","text":"must never be requested"}],"stop_reason":"end_turn"}),
+                ]);
+                let runner = SubagentRunnerImpl::new(
+                    settings_for(url, dir.path().into()),
+                    Arc::new(RecordingHost::new("unused")),
+                    dir.path().into(),
+                )
+                .with_agent_resource_limits(
+                    crate::agent_execution::ResourceLimits {
+                        max_turns: Some(1),
+                        max_memory_mb: None,
+                        max_input_tokens: input_bound.then_some(8),
+                        max_output_tokens: (!input_bound).then_some(6),
+                        ..crate::agent_execution::ResourceLimits::default()
+                    },
+                );
+                let req = request("complete the answer");
+                let error = runner
+                    .run(&req)
+                    .expect_err("the first paid response exceeds a per-request cap");
+                let limit =
+                    crate::agent_execution::limit_exceeded(&error).expect("typed token limit");
+                assert!(
+                    matches!(
+                        (input_bound, limit.limit()),
+                        (
+                            true,
+                            crate::agent_execution::ResourceLimitExceeded::MaxInputTokens {
+                                limit: 8,
+                                used: 9
+                            }
+                        ) | (
+                            false,
+                            crate::agent_execution::ResourceLimitExceeded::MaxOutputTokens {
+                                limit: 6,
+                                used: 7
+                            }
+                        )
+                    ),
+                    "{error:#}"
+                );
+                assert_eq!(
+                    server.join().unwrap().len(),
+                    1,
+                    "no recovery request after a token breach"
+                );
+                let report = runner.agent_diagnostics_text(&req.agent_id).unwrap();
+                assert!(report.contains("Requests: 1"), "{report}");
+                assert!(report.contains("Tokens: 16 (9in/7out)"), "{report}");
+            }
+        }
+    }
+
+    #[test]
+    fn child_output_recovery_request_with_real_tools_is_a_logical_turn() {
+        let dir = crate::test_support::tempdir();
+        let mut cut = assistant_turn();
+        cut["stop_reason"] = json!("max_tokens");
+        let (url, server) = scripted_server(vec![
+            cut,
+            json!({"content":[{"type":"text","text":"must never be requested"}],"stop_reason":"end_turn"}),
+        ]);
+        let host = Arc::new(RecordingHost::new("receipt"));
+        let runner = SubagentRunnerImpl::new(
+            settings_for(url, dir.path().into()),
+            host.clone(),
+            dir.path().into(),
+        )
+        .with_agent_resource_limits(crate::agent_execution::ResourceLimits {
+            max_turns: Some(1),
+            max_memory_mb: None,
+            ..crate::agent_execution::ResourceLimits::default()
+        });
+        let req = request("read the file");
+        let outcome = runner.run(&req).unwrap();
+        assert!(outcome_is_truncated(&outcome));
+        assert_eq!(outcome.total_tool_use_count, 1);
+        assert_eq!(host.calls.lock().unwrap().len(), 1);
+        assert_eq!(
+            server.join().unwrap().len(),
+            1,
+            "a valid batch is not a free continuation"
+        );
+        let report = runner.agent_diagnostics_text(&req.agent_id).unwrap();
+        assert!(report.contains("Requests: 1"), "{report}");
+        assert!(report.contains("Turns: 1 (100.0% success)"), "{report}");
+    }
+
+    #[test]
+    fn child_recovery_request_mixing_reasoning_and_output_cuts_does_not_reset_either_bound() {
+        let dir = crate::test_support::tempdir();
+        let hidden = json!({"content":[{"type":"thinking","thinking":"private","signature":""}],
+            "stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}});
+        let cut = json!({"content":[{"type":"text","text":"chunk"}],
+            "stop_reason":"max_tokens","usage":{"input_tokens":1,"output_tokens":1}});
+        let (url, server) = scripted_server(vec![
+            hidden.clone(),
+            cut.clone(),
+            cut.clone(),
+            cut,
+            hidden.clone(),
+            hidden,
+        ]);
+        let runner = SubagentRunnerImpl::new(
+            settings_for(url, dir.path().into()),
+            Arc::new(RecordingHost::new("unused")),
+            dir.path().into(),
+        )
+        .with_agent_resource_limits(crate::agent_execution::ResourceLimits {
+            max_turns: Some(1),
+            max_memory_mb: None,
+            ..crate::agent_execution::ResourceLimits::default()
+        });
+        let req = request("return the result");
+        let error = runner
+            .run(&req)
+            .expect_err("cuts cannot replenish a used final-answer follow-up");
+        assert!(
+            error
+                .to_string()
+                .contains("returned no final answer after a follow-up request"),
+            "{error:#}"
+        );
+        assert_eq!(
+            server.join().unwrap().len(),
+            5,
+            "one final-answer recovery and three output resumes, no sixth request"
+        );
+        let report = runner.agent_diagnostics_text(&req.agent_id).unwrap();
+        assert!(report.contains("Requests: 5"), "{report}");
+        assert!(report.contains("Turns: 1 (0.0% success)"), "{report}");
+        assert!(report.contains("Tokens: 10 (5in/5out)"), "{report}");
     }
 
     #[test]

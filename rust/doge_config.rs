@@ -1448,6 +1448,14 @@ mod tests {
             .lines()
             .filter_map(|line| {
                 let (principal, permissions) = line.trim().split_once(":(")?;
+                // icacls also prints the mandatory-integrity SACL. Its NW/NR/NX
+                // policy is not a discretionary grant or inherited DACL ACE.
+                if permissions
+                    .split(['(', ')'])
+                    .any(|flag| matches!(flag, "NW" | "NR" | "NX"))
+                {
+                    return None;
+                }
                 Some((principal.to_owned(), permissions.to_owned()))
             })
             .collect();

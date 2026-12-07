@@ -7315,6 +7315,34 @@ pub fn default_project_config() -> serde_json::Value {
 /// directory always maps to one JSON key.
 pub fn normalize_path_for_config_key(path: &Path) -> String {
     let value = path.to_string_lossy().replace('\\', "/");
+    // Rust canonicalization returns verbatim Windows paths, while legacy
+    // stores ordinary drive/UNC keys. Remove only those two namespace forms;
+    // device, Volume and GLOBALROOT paths must retain their distinct keys.
+    let value = match value.strip_prefix("//?/") {
+        Some(rest)
+            if rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                && rest.as_bytes().get(1..3) == Some(b":/") =>
+        {
+            rest.to_owned()
+        }
+        Some(rest) if rest.starts_with("UNC/") => {
+            let unc = &rest[4..];
+            match unc.split_once('/') {
+                Some((server, tail))
+                    if !server.is_empty()
+                        && !matches!(server, "." | ".." | "?")
+                        && tail
+                            .split('/')
+                            .next()
+                            .is_some_and(|share| !matches!(share, "" | "." | "..")) =>
+                {
+                    format!("//{unc}")
+                }
+                _ => value,
+            }
+        }
+        _ => value,
+    };
     match value.trim_end_matches('/') {
         "" => value,
         trimmed => trimmed.to_owned(),
@@ -14365,6 +14393,66 @@ mod tests {
             project_path_for_config(Path::new(r"C:\work\sub"), None),
             "C:/work/sub"
         );
+    }
+
+    #[test]
+    fn config_paths_verbatim_drive_and_unc_share_their_ordinary_project_keys() {
+        for (plain, verbatim, expected) in [
+            (r"E:\work\child", r"\\?\E:\work\child", "E:/work/child"),
+            (r"e:\Work\Child\", r"\\?\e:\Work\Child\", "e:/Work/Child"),
+            (
+                r"\\Server\Share\child",
+                r"\\?\UNC\Server\Share\child",
+                "//Server/Share/child",
+            ),
+        ] {
+            assert_eq!(normalize_path_for_config_key(Path::new(plain)), expected);
+            assert_eq!(normalize_path_for_config_key(Path::new(verbatim)), expected);
+            assert_eq!(
+                project_path_for_config(Path::new(plain), Some(Path::new(verbatim))),
+                expected,
+                "canonical repository roots use the same stored project key"
+            );
+        }
+    }
+
+    #[test]
+    fn config_paths_verbatim_normalization_keeps_adjacent_project_scopes_distinct() {
+        for (child, sibling) in [
+            (r"\\?\E:\work\child", r"E:\work\sibling"),
+            (r"\\?\E:\work\child", r"E:\work\child-other"),
+            (r"\\?\UNC\Server\Share\child", r"\\Server\Share\sibling"),
+            (r"\\?\UNC\Server\Share\child", r"\\Server\Other\child"),
+            (r"\\?\E:\Work\child", r"e:\Work\child"),
+        ] {
+            assert_ne!(
+                normalize_path_for_config_key(Path::new(child)),
+                normalize_path_for_config_key(Path::new(sibling)),
+                "normalization must not broaden a stored project's scope"
+            );
+        }
+    }
+
+    #[test]
+    fn config_paths_verbatim_normalization_preserves_other_namespaces_and_incomplete_paths() {
+        for (path, expected) in [
+            (
+                r"\\?\GLOBALROOT\Device\HarddiskVolume1\child",
+                "//?/GLOBALROOT/Device/HarddiskVolume1/child",
+            ),
+            (r"\\?\Volume{1234}\child", "//?/Volume{1234}/child"),
+            (r"\\?\Device\child", "//?/Device/child"),
+            (r"\\.\C:\child", "//./C:/child"),
+            (r"\\?\C:relative", "//?/C:relative"),
+            (r"\\?\UNC\Server", "//?/UNC/Server"),
+            (r"\\?\UNC\Server\", "//?/UNC/Server"),
+            (r"\\?\UNC\\Share\child", "//?/UNC//Share/child"),
+            (r"\\?\UNC\Server\\child", "//?/UNC/Server//child"),
+            (r"\\?\UNC\.\Share\child", "//?/UNC/./Share/child"),
+            (r"\\?\UNC\Server\..\child", "//?/UNC/Server/../child"),
+        ] {
+            assert_eq!(normalize_path_for_config_key(Path::new(path)), expected);
+        }
     }
 
     #[test]

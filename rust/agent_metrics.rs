@@ -115,6 +115,9 @@ pub struct MetricsSnapshot {
     pub total_duration: Duration,
 
     // Execution progress
+    /// Response-bearing provider requests, including bounded continuations.
+    pub total_requests: u32,
+    /// Completed logical turns; continuations do not affect success/failure.
     pub total_turns: u32,
     pub successful_turns: u32,
     pub failed_turns: u32,
@@ -160,6 +163,7 @@ impl MetricsSnapshot {
             started_at_unix_ms: unix_millis(),
             ended_at_unix_ms: None,
             total_duration: Duration::ZERO,
+            total_requests: 0,
             total_turns: 0,
             successful_turns: 0,
             failed_turns: 0,
@@ -214,6 +218,20 @@ impl AgentMetrics {
             self.snapshot.has_errors = true;
         }
 
+        self.record_request(tokens_in, tokens_out);
+
+        // Update success rate
+        self.snapshot.turn_success_rate = if self.snapshot.total_turns > 0 {
+            (self.snapshot.successful_turns as f64 / self.snapshot.total_turns as f64) * 100.0
+        } else {
+            0.0
+        };
+    }
+
+    /// Record a response's cost without classifying a logical turn as failed
+    /// merely because the model needs a bounded continuation.
+    pub fn record_request(&mut self, tokens_in: u64, tokens_out: u64) {
+        self.snapshot.total_requests = self.snapshot.total_requests.saturating_add(1);
         // Token counts come from provider usage and are summed for the whole
         // run; saturate instead of panicking on overflow (u64::MAX is reachable
         // in a debug build only in theory, but a corrupt resume seed can supply
@@ -224,13 +242,6 @@ impl AgentMetrics {
             .snapshot
             .input_tokens
             .saturating_add(self.snapshot.output_tokens);
-
-        // Update success rate
-        self.snapshot.turn_success_rate = if self.snapshot.total_turns > 0 {
-            (self.snapshot.successful_turns as f64 / self.snapshot.total_turns as f64) * 100.0
-        } else {
-            0.0
-        };
     }
 
     /// Record a tool call

@@ -1,5 +1,10 @@
 //! Request-only conversation context from `src/context.ts` and `utils/api.ts`.
-use std::{fs, path::Path, process::Command, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
@@ -30,7 +35,6 @@ impl ConversationContext {
         custom_system: bool,
         cancelled: &impl Fn() -> bool,
     ) -> Result<Self> {
-        // The legacy transport suppresses meta context under NODE_ENV=test.
         if std::env::var("NODE_ENV").as_deref() == Ok("test") {
             return Ok(Self::default());
         }
@@ -38,9 +42,35 @@ impl ConversationContext {
             bail!("conversation context loading cancelled");
         }
         let paths = SettingsPaths::resolve_with_settings(options.settings.as_deref())?;
+        Self::load_at(
+            &paths,
+            &options.add_dir,
+            options.bare,
+            custom_system,
+            cancelled,
+        )
+    }
+
+    /// Load request-only context for a canonical workspace while retaining the
+    /// parent session's homes and explicit --settings source. Child runs must
+    /// change paths.cwd rather than changing the process working directory.
+    pub(crate) fn load_at(
+        paths: &SettingsPaths,
+        add_dir: &[PathBuf],
+        bare: bool,
+        custom_system: bool,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Self> {
+        // The legacy transport suppresses meta context under NODE_ENV=test.
+        if std::env::var("NODE_ENV").as_deref() == Ok("test") {
+            return Ok(Self::default());
+        }
+        if cancelled() {
+            bail!("conversation context loading cancelled");
+        }
         let enabled = config::enabled_setting_sources();
-        let policy = config::local_policy_sources(&paths);
-        let merged = config::load_settings_with_errors(&paths, &enabled, &policy, None).settings;
+        let policy = config::local_policy_sources(paths);
+        let merged = config::load_settings_with_errors(paths, &enabled, &policy, None).settings;
         let excludes: Vec<String> = merged["claudeMdExcludes"]
             .as_array()
             .into_iter()
@@ -48,23 +78,23 @@ impl ConversationContext {
             .filter_map(Value::as_str)
             .map(str::to_owned)
             .collect();
-        let bare = options.bare || config::env_truthy("CLAUDE_CODE_SIMPLE");
+        let bare = bare || config::env_truthy("CLAUDE_CODE_SIMPLE");
         let additional = if config::env_truthy("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD") {
-            options.add_dir.clone()
+            add_dir.to_vec()
         } else {
             Vec::new()
         };
         let files = if config::env_truthy("CLAUDE_CODE_DISABLE_CLAUDE_MDS")
-            || (bare && options.add_dir.is_empty())
+            || (bare && add_dir.is_empty())
         {
             Vec::new()
         } else {
             validate_exclusions(&excludes)?;
             agents::load_memory_files_with_options_cancellable(
-                &paths,
+                paths,
                 &enabled,
                 &MemoryLoadOptions {
-                    include_external: external_includes_approved(&paths),
+                    include_external: external_includes_approved(paths),
                     discover_standard: !bare,
                     walk_ancestors: true,
                     additional_directories: additional,

@@ -4380,6 +4380,9 @@ fn install_child_runner(
     template.clear_subagent_runner();
     let host = Arc::new(
         api::subagent_runner::LocalToolsHost::new(Arc::new(std::sync::Mutex::new(template)))
+            // Pin --settings (including claudeMdExcludes) and parent homes.
+            // Each child re-resolves only cwd against its own Workspace root.
+            .with_lazy_paths(paths.clone(), config::env_truthy("CLAUDE_CODE_SIMPLE"))
             // Legacy's `isLspConnected()` is process-global, so a child whose
             // tool list is re-computed sees the LSP tool. The pool itself is
             // already shared by the `LocalTools` clone above; this carries the
@@ -14864,7 +14867,10 @@ impl ToolRegistry {
         messages: &[RichMessage],
         tools: &[ToolDefinition],
     ) -> Vec<RichMessage> {
-        let mut request = messages.to_vec();
+        // Local command rows belong to the saved transcript. Filtering the
+        // request copy here also covers resumed sessions and context estimates,
+        // without dropping those rows from registry/session history on a save.
+        let mut request = session::provider_history_without_local_commands(messages);
         if let Some(text) = self.default_system_wire_text_for_tools(Some(tools)) {
             request.insert(
                 0,
@@ -25640,6 +25646,32 @@ mod command_queue_turn_tests {
         let session = state.session.as_ref().expect("session survives the save");
         assert!(session.messages.is_empty());
         assert_eq!(session.rich_history.len(), 3);
+        let saved_history = session.rich_history.clone();
+        let mut next_request_history = saved_history.clone();
+        next_request_history.push(RichMessage::meta_user("hook feedback for the model"));
+        let mut mixed =
+            RichMessage::tool_results([tools::ToolResult::success("call-kept", "real result")]);
+        mixed
+            .content
+            .insert(0, api::ContentBlock::Text(LOCAL_COMMAND_CAVEAT.into()));
+        next_request_history.push(mixed);
+        next_request_history.push(RichMessage::user("the next real user prompt"));
+        let request = registry.request_history_with_tools(&next_request_history, &[]);
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            serde_json::to_value(&next_request_history[3..]).unwrap(),
+            "provider filtering must remove command rows while preserving hook feedback and mixed tool results"
+        );
+        assert_eq!(
+            serde_json::to_value(&session.rich_history).unwrap(),
+            serde_json::to_value(&saved_history).unwrap(),
+            "request filtering changed the saved transcript"
+        );
+        assert_eq!(
+            serde_json::to_value(&registry.history).unwrap(),
+            serde_json::to_value(&saved_history).unwrap(),
+            "request filtering changed the active transcript"
+        );
         assert!(matches!(
             session.rich_history[1].content.first(),
             Some(api::ContentBlock::Text(text))
@@ -25657,6 +25689,35 @@ mod command_queue_turn_tests {
             "{body}"
         );
         assert!(!body.contains("queue-operation"), "{body}");
+
+        // Follow the next prompt's save boundary: the request copy is filtered,
+        // while alignment and persistence keep all local display rows intact.
+        messages.push(Message::user("the next real user prompt"));
+        messages.push(Message::assistant("next answer".to_owned()));
+        let mut completed_history = saved_history.clone();
+        completed_history.push(RichMessage::user("the next real user prompt"));
+        completed_history.push(RichMessage {
+            role: "assistant".into(),
+            content: vec![api::ContentBlock::Text("next answer".into())],
+            is_meta: None,
+        });
+        let completed_history = session::reconcile_rich_history(&messages, &completed_history);
+        state
+            .update_with_provider(
+                &messages,
+                &completed_history,
+                None,
+                None,
+                Default::default(),
+            )
+            .unwrap();
+        let saved = state.locator.as_ref().unwrap().load(&session_id).unwrap();
+        assert_eq!(saved.rich_history.len(), 5);
+        assert_eq!(
+            serde_json::to_value(&saved.rich_history[..3]).unwrap(),
+            serde_json::to_value(&saved_history).unwrap(),
+            "a later model turn discarded persisted local command rows"
+        );
     }
 
     /// `processBashCommand.tsx:126-138`: the turn appends the caveat, the

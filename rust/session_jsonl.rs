@@ -6000,8 +6000,21 @@ pub fn write_legacy_transcript_with_outcome(
         body.push_str(line);
         body.push('\n');
     }
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)
-        .with_context(|| format!("could not create a temporary file in {}", parent.display()))?;
+    let destination = crate::fs_atomic::persist_destination(&path).with_context(|| {
+        format!(
+            "could not resolve legacy transcript parent for {}",
+            path.display()
+        )
+    })?;
+    let temp_parent = destination
+        .parent()
+        .context("legacy transcript has no parent")?;
+    let mut temporary = tempfile::NamedTempFile::new_in(temp_parent).with_context(|| {
+        format!(
+            "could not create a temporary file in {}",
+            temp_parent.display()
+        )
+    })?;
     {
         use std::io::Write as _;
         temporary
@@ -6015,7 +6028,7 @@ pub fn write_legacy_transcript_with_outcome(
         )
     })?;
     temporary
-        .persist(&path)
+        .persist(&destination)
         .map_err(|error| error.error)
         .with_context(|| format!("could not commit legacy transcript {}", path.display()))?;
     Ok(LegacyMirrorWrite {
@@ -10107,5 +10120,58 @@ mod queue_audit_sink_tests {
         sink.record(ops(&[("dequeue", None)]));
         let metrics = sink.flush();
         assert!(metrics.failed >= 2, "{metrics:?}");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_long_path_tests {
+    use super::*;
+
+    #[test]
+    fn long_parent_jsonl_full_rewrite_preserves_public_path_and_valid_records() {
+        let (scratch, parent) = crate::fs_atomic::long_windows_test_parent();
+        let mut session = Session::new(None);
+        session.id = "long-path-jsonl".into();
+        session.metadata.cwd = Some(scratch.path().to_string_lossy().into_owned());
+        session.messages.push(Message::user("first"));
+        let first = write_legacy_transcript_with_outcome(&parent, &session).unwrap();
+        assert!(!first.appended);
+        assert_eq!(
+            first.path,
+            legacy_transcript_path(&parent, scratch.path(), &session.id)
+        );
+        session.messages.push(Message::assistant("second".into()));
+        let next = write_legacy_transcript_with_outcome(&parent, &session).unwrap();
+        assert!(
+            !next.appended,
+            "no append bookkeeping: exercise full atomic rewrite twice"
+        );
+        assert_eq!(next.path, first.path);
+        let transcript = read_transcript(&next.path).unwrap();
+        assert!(transcript.quarantine.is_empty());
+        let text = fs::read_to_string(&next.path).unwrap();
+        assert!(text.contains("first") && text.contains("second"));
+        assert_eq!(next.path.parent().unwrap().read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn long_parent_failed_jsonl_rewrite_retains_the_old_mirror() {
+        let (scratch, parent) = crate::fs_atomic::long_windows_test_parent();
+        let mut session = Session::new(None);
+        session.id = "long-path-jsonl-protected".into();
+        session.metadata.cwd = Some(scratch.path().to_string_lossy().into_owned());
+        session.messages.push(Message::user("only copy"));
+        let path = write_legacy_transcript(&parent, &session).unwrap();
+        let old = fs::read(&path).unwrap();
+        let permissions = fs::metadata(&path).unwrap().permissions();
+        let mut readonly = permissions.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&path, readonly).unwrap();
+        session.messages.push(Message::user("must not land"));
+        let outcome = write_legacy_transcript(&parent, &session);
+        fs::set_permissions(&path, permissions).unwrap();
+        assert!(outcome.is_err());
+        assert_eq!(fs::read(&path).unwrap(), old);
+        assert_eq!(path.parent().unwrap().read_dir().unwrap().count(), 1);
     }
 }
