@@ -235,6 +235,19 @@ impl TaskPatch {
     }
 }
 
+/// The result returned from the locked TaskUpdate decision. Mailbox I/O occurs
+/// after the sidecar is released and only for an actual committed owner change.
+struct CommittedToolUpdate {
+    before: TaskData,
+    patch: TaskPatch,
+    fields: Vec<&'static str>,
+}
+
+enum ToolUpdateDecision {
+    NeedsCompletionHook(TaskData),
+    Committed(CommittedToolUpdate),
+}
+
 /// A file-lock guard. Legacy uses `proper-lockfile`, which creates
 /// `<target>.lock/` as a directory; this creates a sibling lock *file* and
 /// spins with the same bounded budget.
@@ -316,6 +329,8 @@ impl FileLock {
                             thread::sleep(Duration::from_millis(1));
                         }
                         crate::session::LockContention::Held => {
+                            #[cfg(test)]
+                            tests::at_file_lock_held(&path);
                             let now = Instant::now();
                             if now >= deadline {
                                 bail!("could not lock task store: {}", path.display());
@@ -537,62 +552,69 @@ impl TaskStore {
         Some((id, data))
     }
 
-    /// `updateTask` — existence check, per-task lock, read-modify-write.
-    /// `false` when the task does not exist (legacy returns `null`).
+    /// `updateTask` — per-task read-modify-write; false when absent.
     pub fn update(&self, task_id: &str, patch: &TaskPatch) -> Result<bool> {
-        let path = self.task_path(task_id);
-        if self.get(task_id).is_none() {
-            return Ok(false);
-        }
-        // The per-task sidecar name must stay `<id>.json.lock`: `list()` and
-        // `highest_task_id_from_files()` skip anything whose extension is not
-        // exactly `json`, so the lock is invisible to them.
-        let _lock = FileLock::acquire(path.with_extension("json.lock"))?;
-        // Re-read under the lock so a concurrent writer's change is not lost.
-        let Some((_, existing)) = self.get(task_id) else {
-            return Ok(false);
-        };
-        let next = patch.apply(&existing);
-        self.write_task(task_id, &next)?;
-        Ok(true)
+        Ok(self
+            .mutate_task(task_id, |existing| Ok((Some(patch.apply(existing)), ())))?
+            .is_some())
     }
 
-    /// `deleteTask` — bump the high water mark, unlink, then strip references
-    /// from the surviving tasks. `false` when the file was not there.
+    /// Local state transformation under the sidecar. The closure must never
+    /// run hooks, acquire the list lock, or perform external notification I/O.
+    /// None as the replacement returns a decision without writing the record.
+    fn mutate_task<R>(
+        &self,
+        task_id: &str,
+        mutation: impl FnOnce(&TaskData) -> Result<(Option<TaskData>, R)>,
+    ) -> Result<Option<R>> {
+        if self.get(task_id).is_none() {
+            return Ok(None);
+        }
+        let _lock = FileLock::acquire(self.task_path(task_id).with_extension("json.lock"))?;
+        let Some((_, existing)) = self.get(task_id) else {
+            return Ok(None);
+        };
+        #[cfg(test)]
+        tests::at_task_mutation();
+        let (next, result) = mutation(&existing)?;
+        if let Some(next) = next {
+            self.write_task(task_id, &next)?;
+        }
+        Ok(Some(result))
+    }
+
+    /// Retire the id and remove the task under list -> task locks. Keep the
+    /// list lock through graph cleanup; acquire only one task lock at a time.
     pub fn delete(&self, task_id: &str) -> Result<bool> {
         self.ensure_dir()?;
-        if let Ok(numeric) = task_id.parse::<u64>() {
-            if numeric > self.read_high_water_mark() {
-                self.write_high_water_mark(numeric)?;
+        let _list_lock = FileLock::acquire(self.list_lock_path())?;
+        #[cfg(test)]
+        tests::before_delete_task_lock();
+        {
+            let _task_lock =
+                FileLock::acquire(self.task_path(task_id).with_extension("json.lock"))?;
+            if let Ok(numeric) = task_id.parse::<u64>() {
+                if numeric > self.read_high_water_mark() {
+                    self.write_high_water_mark(numeric)?;
+                }
+            }
+            match fs::remove_file(self.task_path(task_id)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(error) => return Err(error).context("could not delete the task file"),
             }
         }
-        let path = self.task_path(task_id);
-        match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error).context("could not delete the task file"),
-        }
-        for (id, data) in self.list() {
-            let blocks: Vec<String> = data
-                .blocks
-                .iter()
-                .filter(|candidate| candidate.as_str() != task_id)
-                .cloned()
-                .collect();
-            let blocked_by: Vec<String> = data
-                .blocked_by
-                .iter()
-                .filter(|candidate| candidate.as_str() != task_id)
-                .cloned()
-                .collect();
-            if blocks.len() != data.blocks.len() || blocked_by.len() != data.blocked_by.len() {
-                let patch = TaskPatch {
-                    blocks: Some(blocks),
-                    blocked_by: Some(blocked_by),
-                    ..Default::default()
-                };
-                self.update(&id, &patch)?;
-            }
+        for (id, _) in self.list() {
+            #[cfg(test)]
+            tests::before_delete_cleanup(&id);
+            self.mutate_task(&id, |current| {
+                let mut next = current.clone();
+                next.blocks.retain(|candidate| candidate != task_id);
+                next.blocked_by.retain(|candidate| candidate != task_id);
+                let changed =
+                    next.blocks != current.blocks || next.blocked_by != current.blocked_by;
+                Ok((changed.then_some(next), ()))
+            })?;
         }
         Ok(true)
     }
@@ -605,6 +627,13 @@ impl TaskStore {
         }
         #[cfg(test)]
         tests::before_block_lock();
+        self.ensure_dir()?;
+        // Graph mutations serialize with deletion/reset. The order is always
+        // list -> at most one task; no path holding a task lock takes the list.
+        let _list_lock = FileLock::acquire(self.list_lock_path())?;
+        if self.get(from).is_none() || self.get(to).is_none() {
+            return Ok(false);
+        }
         // Merge each addition under the same sidecar lock update() uses; a
         // replacement vector built before locking can discard another edge.
         // Hold only one task lock at a time, preserving the existing lock
@@ -667,6 +696,9 @@ impl TaskStore {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.ends_with(".json") && !name.starts_with('.') {
+                // A writer already holding this sidecar must finish before
+                // reset removes its file, or its atomic commit resurrects it.
+                let _task_lock = FileLock::acquire(entry.path().with_extension("json.lock"))?;
                 let _ = fs::remove_file(entry.path());
             }
         }
@@ -1433,9 +1465,9 @@ pub fn update(store: &TaskStore, input: &Value, context: &TaskToolsContext) -> R
         ],
     )?;
     let task_id = required_str(map, "taskId")?;
-    let Some((_, existing)) = store.get(&task_id) else {
+    if store.get(&task_id).is_none() {
         return Ok("Task not found".to_owned());
-    };
+    }
 
     // `status: "deleted"` is a legacy pseudo-status meaning "remove the task".
     if let Some(status) = map.get("status").and_then(Value::as_str) {
@@ -1460,100 +1492,68 @@ pub fn update(store: &TaskStore, input: &Value, context: &TaskToolsContext) -> R
         }
     };
 
-    let mut patch = TaskPatch::default();
-    let mut updated_fields: Vec<&str> = Vec::new();
-
-    if let Some(subject) = optional_str(map, "subject")? {
-        if subject != existing.subject {
-            patch.subject = Some(subject);
-            updated_fields.push("subject");
-        }
-    }
-    if let Some(description) = optional_str(map, "description")? {
-        if description != existing.description {
-            patch.description = Some(description);
-            updated_fields.push("description");
-        }
-    }
-    if let Some(active_form) = optional_str(map, "activeForm")? {
-        if Some(&active_form) != existing.active_form.as_ref() {
-            patch.active_form = Some(active_form);
-            updated_fields.push("activeForm");
-        }
-    }
-    // `owner` here is the *input* value; the auto-claim test below needs to know
-    // whether the caller supplied one at all, not whether it changed.
-    let input_owner = optional_str(map, "owner")?;
-    if let Some(owner) = &input_owner {
-        if Some(owner) != existing.owner.as_ref() {
-            patch.owner = Some(owner.clone());
-            updated_fields.push("owner");
-        }
-    }
-    // Auto-claim: a teammate moving an unowned task to in_progress becomes its
-    // owner, so the team's list can show who is doing what. Legacy runs this
-    // before the metadata and status pushes, so the field order follows.
-    if requested_status == Some(TaskStatus::InProgress)
-        && input_owner.is_none()
-        && existing.owner.is_none()
-        && context.agent_name.is_some()
-    {
-        patch.owner = context.agent_name.clone();
-        updated_fields.push("owner");
-    }
-    if let Some(metadata) = map.get("metadata") {
-        let merge = metadata
-            .as_object()
-            .cloned()
-            .context("metadata must be an object")?;
-        let mut next = existing.metadata.clone().unwrap_or_default();
-        for (key, value) in merge {
-            if value.is_null() {
-                next.remove(&key);
-            } else {
-                next.insert(key, value);
+    #[cfg(test)]
+    tests::before_tool_update_mutation();
+    let mut approved_completion: Option<TaskData> = None;
+    let mut hook_rechecks = 0u8;
+    let committed = loop {
+        let decision = store.mutate_task(&task_id, |current| {
+            let (patch, fields) = prepare_tool_update(map, current, requested_status, context)?;
+            if requested_status == Some(TaskStatus::Completed)
+                && current.status != TaskStatus::Completed
+                && context.hooks.is_some()
+                && approved_completion.as_ref() != Some(current)
+            {
+                return Ok((
+                    None,
+                    ToolUpdateDecision::NeedsCompletionHook(current.clone()),
+                ));
             }
-        }
-        patch.metadata = Some(next);
-        updated_fields.push("metadata");
-    }
-    // Only a *different* status is recorded as changed (legacy compares inside
-    // the status branch).
-    if let Some(status) = requested_status {
-        if status != existing.status {
-            // `TaskCompleted` hooks run before the transition is applied and
-            // can refuse it (`TaskUpdateTool.ts:221-262`). The refusal returns
-            // from inside the status branch, so the rest of the patch — the
-            // subject, owner and metadata changes prepared above — is dropped
-            // with it, and the feedback itself becomes the result
-            // (`TaskUpdateTool.ts:371-378` maps `success: false` to a plain
-            // `tool_result`, so it never cancels sibling calls).
-            if status == TaskStatus::Completed && context.hooks.is_some() {
+            let next = (!patch.is_empty()).then(|| patch.apply(current));
+            Ok((
+                next,
+                ToolUpdateDecision::Committed(CommittedToolUpdate {
+                    before: current.clone(),
+                    patch,
+                    fields,
+                }),
+            ))
+        })?;
+        match decision {
+            None => return Ok("Task not found".to_owned()),
+            Some(ToolUpdateDecision::Committed(committed)) => break committed,
+            Some(ToolUpdateDecision::NeedsCompletionHook(snapshot)) => {
+                // Hooks may execute arbitrary tools or update this same task.
+                // Never hold a store lock across that I/O. Approve one exact
+                // pre-update snapshot, then revalidate under the sidecar.
+                if hook_rechecks >= 8 {
+                    bail!(
+                        "task kept changing while TaskCompleted hooks were running; retry TaskUpdate"
+                    );
+                }
                 let payload = task_hook_input(
                     HookEvent::TaskCompleted,
                     store,
                     context,
                     &task_id,
-                    &existing,
+                    &snapshot,
                 );
                 if let Some(feedback) =
                     task_hook_feedback(context, HookEvent::TaskCompleted, &payload)?
                 {
                     return Ok(feedback);
                 }
+                approved_completion = Some(snapshot);
+                hook_rechecks += 1;
             }
-            patch.status = Some(status);
-            updated_fields.push("status");
         }
-    }
+    };
+    let CommittedToolUpdate {
+        before: existing,
+        patch,
+        fields: mut updated_fields,
+    } = committed;
 
-    if !patch.is_empty() {
-        store.update(&task_id, &patch)?;
-    }
-
-    // `task_assignment` on an ownership change (`TaskUpdateTool.ts:280-300`):
-    // the new owner's inbox gets the task, so a spawned teammate learns about
-    // the work without polling the list.
     if patch.owner.is_some() && task_swarms_enabled(context) {
         write_task_assignment(store, &existing, &task_id, &patch, context)?;
     }
@@ -1613,6 +1613,71 @@ pub fn update(store: &TaskStore, input: &Value, context: &TaskToolsContext) -> R
         }
     }
     Ok(result)
+}
+
+/// Build a patch from the sidecar-protected current record. This function is
+/// pure: metadata merge and unowned -> teammate are decisions at commit time.
+fn prepare_tool_update(
+    map: &Map<String, Value>,
+    existing: &TaskData,
+    requested_status: Option<TaskStatus>,
+    context: &TaskToolsContext,
+) -> Result<(TaskPatch, Vec<&'static str>)> {
+    let mut patch = TaskPatch::default();
+    let mut fields = Vec::new();
+    if let Some(subject) = optional_str(map, "subject")? {
+        if subject != existing.subject {
+            patch.subject = Some(subject);
+            fields.push("subject");
+        }
+    }
+    if let Some(description) = optional_str(map, "description")? {
+        if description != existing.description {
+            patch.description = Some(description);
+            fields.push("description");
+        }
+    }
+    if let Some(active_form) = optional_str(map, "activeForm")? {
+        if Some(&active_form) != existing.active_form.as_ref() {
+            patch.active_form = Some(active_form);
+            fields.push("activeForm");
+        }
+    }
+    let input_owner = optional_str(map, "owner")?;
+    if let Some(owner) = &input_owner {
+        if Some(owner) != existing.owner.as_ref() {
+            patch.owner = Some(owner.clone());
+            fields.push("owner");
+        }
+    }
+    if requested_status == Some(TaskStatus::InProgress)
+        && input_owner.is_none()
+        && existing.owner.is_none()
+        && context.agent_name.is_some()
+    {
+        patch.owner = context.agent_name.clone();
+        fields.push("owner");
+    }
+    if let Some(metadata) = map.get("metadata") {
+        let merge = metadata.as_object().context("metadata must be an object")?;
+        let mut next = existing.metadata.clone().unwrap_or_default();
+        for (key, value) in merge {
+            if value.is_null() {
+                next.remove(key);
+            } else {
+                next.insert(key.clone(), value.clone());
+            }
+        }
+        patch.metadata = Some(next);
+        fields.push("metadata");
+    }
+    if let Some(status) = requested_status {
+        if status != existing.status {
+            patch.status = Some(status);
+            fields.push("status");
+        }
+    }
+    Ok((patch, fields))
 }
 
 /// The four task-list tool definitions, byte-copied from what legacy sends:
@@ -3912,5 +3977,550 @@ mod tests {
             .join("inboxes")
             .join("worker.json");
         assert!(!inbox.exists(), "closed swarms write no mailbox");
+    }
+    thread_local! {
+        static AT_TASK_MUTATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+        static AT_FILE_LOCK_HELD: std::cell::RefCell<Option<(PathBuf, Box<dyn FnOnce()>)>> = std::cell::RefCell::new(None);
+        static BEFORE_DELETE_TASK_LOCK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+        static BEFORE_DELETE_CLEANUP: std::cell::RefCell<Option<(String, Box<dyn FnOnce()>)>> = std::cell::RefCell::new(None);
+        static BEFORE_TOOL_UPDATE_MUTATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+    }
+
+    pub(super) fn at_task_mutation() {
+        if let Some(hook) = AT_TASK_MUTATION.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
+    }
+    pub(super) fn before_delete_task_lock() {
+        if let Some(hook) = BEFORE_DELETE_TASK_LOCK.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
+    }
+    pub(super) fn at_file_lock_held(path: &Path) {
+        let hook = AT_FILE_LOCK_HELD.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot
+                .as_ref()
+                .is_some_and(|(target, _)| target.as_path() == path)
+            {
+                slot.take().map(|(_, hook)| hook)
+            } else {
+                None
+            }
+        });
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+    pub(super) fn before_delete_cleanup(id: &str) {
+        let hook = BEFORE_DELETE_CLEANUP.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.as_ref().is_some_and(|(target, _)| target == id) {
+                slot.take().map(|(_, hook)| hook)
+            } else {
+                None
+            }
+        });
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+    pub(super) fn before_tool_update_mutation() {
+        if let Some(hook) = BEFORE_TOOL_UPDATE_MUTATION.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
+    }
+
+    #[test]
+    fn mutation_delete_waits_for_the_locked_writer_then_cannot_resurrect() {
+        let _serial = io_guard();
+        let (_dir, store) = fixture();
+        store.create(&TaskData::default()).unwrap();
+        let (locked, locked_rx) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let writer_store = store.clone();
+        let writer = thread::spawn(move || {
+            AT_TASK_MUTATION.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    locked.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                }))
+            });
+            writer_store.update(
+                "1",
+                &TaskPatch {
+                    subject: Some("writer".into()),
+                    ..Default::default()
+                },
+            )
+        });
+        locked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (contended, contended_rx) = std::sync::mpsc::channel();
+        let victim_sidecar = store.task_path("1").with_extension("json.lock");
+        let delete_store = store.clone();
+        let deleter = thread::spawn(move || {
+            AT_FILE_LOCK_HELD.with(|slot| {
+                *slot.borrow_mut() = Some((
+                    victim_sidecar,
+                    Box::new(move || {
+                        contended.send(()).unwrap();
+                    }),
+                ))
+            });
+            delete_store.delete("1")
+        });
+        let contention = contended_rx.recv_timeout(Duration::from_secs(5));
+        release.send(()).unwrap();
+        let wrote = writer.join().unwrap().unwrap();
+        let deleted = deleter.join().unwrap().unwrap();
+        assert!(
+            contention.is_ok(),
+            "delete must contend on the writer's sidecar"
+        );
+        assert!(wrote && deleted);
+        assert!(
+            store.get("1").is_none(),
+            "the writer must not resurrect a successful delete"
+        );
+        assert_eq!(store.create(&TaskData::default()).unwrap(), "2");
+    }
+
+    #[test]
+    fn mutation_delete_cleanup_merges_an_unrelated_edge_from_the_current_record() {
+        let _serial = io_guard();
+        let (_dir, store) = fixture();
+        for _ in 0..3 {
+            store.create(&TaskData::default()).unwrap();
+        }
+        store.block("2", "1").unwrap();
+        let (listed, listed_rx) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let copy = store.clone();
+        let deleter = thread::spawn(move || {
+            BEFORE_DELETE_CLEANUP.with(|slot| {
+                *slot.borrow_mut() = Some((
+                    "2".into(),
+                    Box::new(move || {
+                        listed.send(()).unwrap();
+                        release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    }),
+                ))
+            });
+            copy.delete("1")
+        });
+        listed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Exercise a sidecar writer after deletion's directory snapshot. The
+        // unrelated edge must survive cleanup of the retired task id.
+        assert!(
+            store
+                .update(
+                    "2",
+                    &TaskPatch {
+                        blocks: Some(vec!["1".into(), "3".into()]),
+                        ..Default::default()
+                    }
+                )
+                .unwrap()
+        );
+        release.send(()).unwrap();
+        assert!(deleter.join().unwrap().unwrap());
+        assert_eq!(store.get("2").unwrap().1.blocks, ["3"]);
+    }
+
+    #[test]
+    fn mutation_graph_addition_rechecks_after_a_concurrent_delete() {
+        let _serial = io_guard();
+        let (_dir, store) = fixture();
+        for _ in 0..2 {
+            store.create(&TaskData::default()).unwrap();
+        }
+        let (checked, checked_rx) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let copy = store.clone();
+        let blocker = thread::spawn(move || {
+            BEFORE_BLOCK_LOCK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    checked.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                }))
+            });
+            copy.block("2", "1")
+        });
+        checked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(store.delete("1").unwrap());
+        release.send(()).unwrap();
+        assert!(!blocker.join().unwrap().unwrap());
+        assert!(store.get("2").unwrap().1.blocks.is_empty());
+    }
+
+    #[test]
+    fn mutation_deletions_retire_the_maximum_id_under_the_list_lock() {
+        let _serial = io_guard();
+        let (_dir, store) = fixture();
+        for _ in 0..3 {
+            store.create(&TaskData::default()).unwrap();
+        }
+        let (locked, locked_rx) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let copy = store.clone();
+        let first = thread::spawn(move || {
+            BEFORE_DELETE_TASK_LOCK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    locked.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                }))
+            });
+            copy.delete("3")
+        });
+        locked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let list_lock_present = store.list_lock_path().is_file();
+        let (contended, contended_rx) = std::sync::mpsc::channel();
+        let list_sidecar = store.list_lock_path();
+        let copy = store.clone();
+        let second = thread::spawn(move || {
+            AT_FILE_LOCK_HELD.with(|slot| {
+                *slot.borrow_mut() = Some((
+                    list_sidecar,
+                    Box::new(move || {
+                        contended.send(()).unwrap();
+                    }),
+                ))
+            });
+            copy.delete("2")
+        });
+        let contention = contended_rx.recv_timeout(Duration::from_secs(5));
+        release.send(()).unwrap();
+        assert!(first.join().unwrap().unwrap());
+        assert!(second.join().unwrap().unwrap());
+        assert!(
+            list_lock_present,
+            "the first deletion must own the list lock"
+        );
+        assert!(
+            contention.is_ok(),
+            "the second deletion must contend on the list lock"
+        );
+        assert_eq!(store.read_high_water_mark(), 3);
+        assert_eq!(store.create(&TaskData::default()).unwrap(), "4");
+    }
+
+    #[test]
+    fn mutation_reset_waits_for_task_writers_before_unlinking() {
+        let _serial = io_guard();
+        let (_dir, store) = fixture();
+        store.create(&TaskData::default()).unwrap();
+        let (locked, locked_rx) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let copy = store.clone();
+        let writer = thread::spawn(move || {
+            AT_TASK_MUTATION.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    locked.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                }))
+            });
+            copy.update(
+                "1",
+                &TaskPatch {
+                    description: Some("finish before reset".into()),
+                    ..Default::default()
+                },
+            )
+        });
+        locked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let copy = store.clone();
+        let (contended, contended_rx) = std::sync::mpsc::channel();
+        let task_sidecar = store.task_path("1").with_extension("json.lock");
+        let resetter = thread::spawn(move || {
+            AT_FILE_LOCK_HELD.with(|slot| {
+                *slot.borrow_mut() = Some((
+                    task_sidecar,
+                    Box::new(move || {
+                        contended.send(()).unwrap();
+                    }),
+                ))
+            });
+            copy.reset()
+        });
+        let contention = contended_rx.recv_timeout(Duration::from_secs(5));
+        release.send(()).unwrap();
+        assert!(writer.join().unwrap().unwrap());
+        resetter.join().unwrap().unwrap();
+        assert!(
+            contention.is_ok(),
+            "reset must contend on the writer's sidecar"
+        );
+        assert!(store.list().is_empty());
+        assert_eq!(store.create(&TaskData::default()).unwrap(), "2");
+    }
+
+    fn mutation_race_tool_updates(
+        store: &TaskStore,
+        inputs: Vec<(Value, TaskToolsContext)>,
+    ) -> Vec<String> {
+        let gate = Arc::new(std::sync::Barrier::new(inputs.len()));
+        let handles: Vec<_> = inputs
+            .into_iter()
+            .map(|(input, context)| {
+                let gate = gate.clone();
+                let copy = store.clone();
+                thread::spawn(move || {
+                    BEFORE_TOOL_UPDATE_MUTATION.with(|slot| {
+                        *slot.borrow_mut() = Some(Box::new(move || {
+                            gate.wait();
+                        }))
+                    });
+                    update(&copy, &input, &context)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn mutation_concurrent_tool_metadata_merges_keep_both_keys_and_null_removal() {
+        let _serial = io_guard();
+        let (_dir, store) = fixture();
+        create(
+            &store,
+            &json!({"subject":"task", "description":"detail", "metadata":{"keep":1,"remove":2}}),
+        )
+        .unwrap();
+        let results = mutation_race_tool_updates(
+            &store,
+            vec![
+                (
+                    json!({"taskId":"1", "metadata":{"a":1,"remove":null}}),
+                    TaskToolsContext::default(),
+                ),
+                (
+                    json!({"taskId":"1", "metadata":{"b":2}}),
+                    TaskToolsContext::default(),
+                ),
+            ],
+        );
+        assert!(
+            results
+                .iter()
+                .all(|text| text == "Updated task #1 metadata")
+        );
+        assert_eq!(
+            store.get("1").unwrap().1.metadata,
+            Some(json!({"keep":1,"a":1,"b":2}).as_object().unwrap().clone())
+        );
+    }
+
+    fn mutation_assignment_count(home: &Path, owner: &str) -> usize {
+        let inbox = home
+            .join("teams/session-1/inboxes")
+            .join(format!("{owner}.json"));
+        fs::read_to_string(inbox)
+            .ok()
+            .map(|text| {
+                serde_json::from_str::<Value>(&text)
+                    .unwrap()
+                    .as_array()
+                    .unwrap()
+                    .len()
+            })
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn mutation_concurrent_auto_claims_have_one_owner_and_one_assignment() {
+        let _serial = io_guard();
+        let (dir, store) = fixture();
+        store.create(&TaskData::default()).unwrap();
+        let inputs = ["alpha", "beta"]
+            .into_iter()
+            .map(|name| {
+                (
+                    json!({"taskId":"1", "status":"in_progress"}),
+                    TaskToolsContext {
+                        agent_name: Some(name.into()),
+                        swarms_enabled: Some(true),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        let results = mutation_race_tool_updates(&store, inputs);
+        let owner = store.get("1").unwrap().1.owner.unwrap();
+        assert!(["alpha", "beta"].contains(&owner.as_str()));
+        assert_eq!(
+            results.iter().filter(|text| text.contains("owner")).count(),
+            1
+        );
+        assert_eq!(
+            mutation_assignment_count(dir.path(), "alpha")
+                + mutation_assignment_count(dir.path(), "beta"),
+            1
+        );
+        assert_eq!(mutation_assignment_count(dir.path(), &owner), 1);
+        // Explicit reassignment remains an intentional overwrite.
+        let other = if owner == "alpha" { "beta" } else { "alpha" };
+        update(
+            &store,
+            &json!({"taskId":"1", "owner":other}),
+            &TaskToolsContext {
+                swarms_enabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(store.get("1").unwrap().1.owner.as_deref(), Some(other));
+        assert_eq!(mutation_assignment_count(dir.path(), other), 1);
+    }
+
+    #[derive(Debug)]
+    struct MutationTaskHook {
+        store: TaskStore,
+        action: &'static str,
+        seen: std::sync::Mutex<Vec<Value>>,
+    }
+
+    impl TaskHookRunner for MutationTaskHook {
+        fn run_task_hook(&self, _event: HookEvent, payload: &Value) -> Result<HookRunResult> {
+            let count = {
+                let mut seen = self.seen.lock().unwrap();
+                seen.push(payload.clone());
+                seen.len()
+            };
+            match self.action {
+                "rewrite" if count == 1 => {
+                    self.store.update(
+                        "1",
+                        &TaskPatch {
+                            subject: Some("changed during hook".into()),
+                            ..Default::default()
+                        },
+                    )?;
+                }
+                "delete" => {
+                    self.store.delete("1")?;
+                }
+                "always-change" => {
+                    self.store.update(
+                        "1",
+                        &TaskPatch {
+                            description: Some(format!("revision {count}")),
+                            ..Default::default()
+                        },
+                    )?;
+                }
+                _ => {}
+            }
+            Ok(HookRunResult::default())
+        }
+    }
+
+    #[test]
+    fn mutation_completed_hooks_run_unlocked_and_revalidate_the_approved_snapshot() {
+        let (_dir, store) = fixture();
+        create(&store, &create_input("original")).unwrap();
+        let hooks = Arc::new(MutationTaskHook {
+            store: store.clone(),
+            action: "rewrite",
+            seen: Default::default(),
+        });
+        let context = TaskToolsContext {
+            hooks: Some(hooks.clone()),
+            ..Default::default()
+        };
+        assert_eq!(
+            update(
+                &store,
+                &json!({"taskId":"1", "status":"completed", "metadata":{"done":true}}),
+                &context
+            )
+            .unwrap(),
+            "Updated task #1 metadata, status"
+        );
+        let seen = hooks.seen.lock().unwrap();
+        assert_eq!(
+            seen.len(),
+            2,
+            "the changed pre-state needs its own approval"
+        );
+        assert_eq!(seen[0]["task_subject"], "original");
+        assert_eq!(seen[1]["task_subject"], "changed during hook");
+        assert_eq!(store.get("1").unwrap().1.status, TaskStatus::Completed);
+    }
+
+    #[test]
+    fn mutation_a_task_deleted_during_its_hook_gets_no_update_or_assignment() {
+        let (dir, store) = fixture();
+        store.create(&TaskData::default()).unwrap();
+        let hooks = Arc::new(MutationTaskHook {
+            store: store.clone(),
+            action: "delete",
+            seen: Default::default(),
+        });
+        let context = TaskToolsContext {
+            hooks: Some(hooks),
+            swarms_enabled: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(
+            update(
+                &store,
+                &json!({"taskId":"1", "status":"completed", "owner":"worker"}),
+                &context
+            )
+            .unwrap(),
+            "Task not found"
+        );
+        assert!(store.get("1").is_none());
+        assert_eq!(mutation_assignment_count(dir.path(), "worker"), 0);
+    }
+
+    #[test]
+    fn mutation_hook_revalidation_has_a_bounded_retry_without_partial_patch_writes() {
+        let (_dir, store) = fixture();
+        store.create(&TaskData::default()).unwrap();
+        let hooks = Arc::new(MutationTaskHook {
+            store: store.clone(),
+            action: "always-change",
+            seen: Default::default(),
+        });
+        let context = TaskToolsContext {
+            hooks: Some(hooks.clone()),
+            ..Default::default()
+        };
+        let error = update(
+            &store,
+            &json!({"taskId":"1", "status":"completed", "metadata":{"unapproved":true}}),
+            &context,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("task kept changing"));
+        assert_eq!(hooks.seen.lock().unwrap().len(), 8);
+        let task = store.get("1").unwrap().1;
+        assert_eq!(task.status, TaskStatus::Pending);
+        assert!(task.metadata.is_none());
+    }
+
+    #[test]
+    fn mutation_invalid_metadata_never_runs_external_completion_hooks() {
+        let (_dir, store) = fixture();
+        store.create(&TaskData::default()).unwrap();
+        let hooks = RecordingTaskHooks::new(None);
+        let context = TaskToolsContext {
+            hooks: Some(hooks.clone()),
+            ..Default::default()
+        };
+        assert!(
+            update(
+                &store,
+                &json!({"taskId":"1", "status":"completed", "metadata":"invalid"}),
+                &context
+            )
+            .is_err()
+        );
+        assert!(hooks.seen().is_empty());
+        assert_eq!(store.get("1").unwrap().1.status, TaskStatus::Pending);
     }
 }
