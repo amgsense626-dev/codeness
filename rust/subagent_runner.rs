@@ -4274,16 +4274,6 @@ fn apply_resumed_budget(
     report.newly_replaced
 }
 
-/// The summary-request transcript cap, matching `main.rs`'s compaction path:
-/// `MAX_COMPACT_TRANSCRIPT_TOKENS` (60 000) at the estimator's 4-char rule.
-const MAX_SUBAGENT_COMPACT_TRANSCRIPT_CHARS: usize = 240_000;
-
-/// Largest slice of one tool result the child summarizer sees, matching
-/// `main.rs::rich_conversation_transcript`. Without it, one large `Read` in the
-/// child could consume the whole summarizer budget and hide every other result
-/// and instruction.
-const SUBAGENT_COMPACT_TOOL_RESULT_CHARS: usize = 4_000;
-
 /// The child loop's proactive auto-compaction check.
 ///
 /// The parent asks `compact::auto_compact_decision` every turn and compacts
@@ -4443,7 +4433,7 @@ fn compact_subagent_messages(
     let Some(prefix_end) = crate::compact::rich_compact_prefix_end(conversation) else {
         return Ok(false);
     };
-    let transcript = subagent_conversation_transcript(&conversation[..prefix_end]);
+    let transcript = subagent_conversation_transcript(&conversation[..prefix_end])?;
     let summary = request_subagent_compact_summary(client, &transcript, cancel)?;
     let summary_message = RichMessage::user(crate::session::compact_user_summary_message(
         &summary, true, None, false,
@@ -4492,77 +4482,9 @@ fn request_subagent_compact_summary(
     Ok(summary)
 }
 
-/// Flatten messages into the transcript shape the compact prompt expects.
-///
-/// Matches `main.rs::rich_conversation_transcript` on the two rules that decide
-/// what the summarizer can preserve:
-///
-/// * one tool result is capped at [`SUBAGENT_COMPACT_TOOL_RESULT_CHARS`], so a
-///   single large output cannot crowd out the rest of the conversation;
-/// * the transcript cap keeps the START and the END, dropping the middle. The
-///   previous shape kept only the last 120 000 characters, which threw away the
-///   original task, the user's constraints and the first file paths — precisely
-///   the facts a handoff summary exists to preserve — while keeping the most
-///   recent tool chatter.
-fn subagent_conversation_transcript(messages: &[RichMessage]) -> String {
-    let mut transcript = String::new();
-    for message in messages {
-        transcript.push_str(match message.role.as_str() {
-            "user" => "User",
-            "assistant" => "Assistant",
-            other => other,
-        });
-        transcript.push_str(":\n");
-        for block in &message.content {
-            match block {
-                ContentBlock::Text(text) => {
-                    transcript.push_str(text.trim());
-                    transcript.push('\n');
-                }
-                ContentBlock::ToolUse(call) => {
-                    transcript.push_str(&format!(
-                        "[tool_use {} {}]\n",
-                        call.name,
-                        crate::compact::compact_json_stringify(&call.input)
-                    ));
-                }
-                ContentBlock::ToolResult(result) => {
-                    let content = result.content.trim();
-                    if content.chars().count() > SUBAGENT_COMPACT_TOOL_RESULT_CHARS {
-                        let head: String = content
-                            .chars()
-                            .take(SUBAGENT_COMPACT_TOOL_RESULT_CHARS)
-                            .collect();
-                        transcript.push_str(&format!(
-                            "[tool_result ({chars} chars, truncated) {head}]\n",
-                            chars = content.chars().count()
-                        ));
-                    } else {
-                        transcript.push_str(&format!("[tool_result {content}]\n"));
-                    }
-                }
-                _ => {}
-            }
-        }
-        transcript.push('\n');
-    }
-    cap_subagent_compact_transcript(transcript)
-}
-
-/// Hold the child's summarizer transcript to
-/// [`MAX_SUBAGENT_COMPACT_TRANSCRIPT_CHARS`], keeping its head and tail.
-fn cap_subagent_compact_transcript(transcript: String) -> String {
-    if transcript.chars().count() <= MAX_SUBAGENT_COMPACT_TRANSCRIPT_CHARS {
-        return transcript;
-    }
-    let chars: Vec<char> = transcript.chars().collect();
-    let head_chars = MAX_SUBAGENT_COMPACT_TRANSCRIPT_CHARS / 4;
-    let tail_chars = MAX_SUBAGENT_COMPACT_TRANSCRIPT_CHARS - head_chars;
-    let head: String = chars[..head_chars].iter().collect();
-    let tail: String = chars[chars.len() - tail_chars..].iter().collect();
-    format!(
-        "{head}\n\n[middle of the conversation truncated to fit the summarizer's input budget]\n\n{tail}"
-    )
+/// Use the same bounded JSONL and safe identity groups as the parent.
+fn subagent_conversation_transcript(messages: &[RichMessage]) -> Result<String> {
+    Ok(crate::compact::project_rich_compact_transcript(messages)?.text)
 }
 
 /// The run-loop seed for one resumed child: prior turns (never re-appended to
@@ -7122,27 +7044,21 @@ mod tests {
         );
     }
 
-    /// The child summarizer sees the START of the conversation (the task, the
-    /// constraints, the first file paths) as well as the end, and one large
-    /// tool result cannot consume its whole budget.
     #[test]
     fn child_compact_transcript_keeps_the_task_and_caps_each_tool_result() {
         let mut messages = vec![RichMessage::user("ORIGINAL TASK: fix the parser")];
-        messages.push(RichMessage {
-            role: "assistant".into(),
-            content: vec![ContentBlock::Text("working".into())],
-            is_meta: None,
-        });
-        // One huge result: capped, so it cannot crowd out everything else.
-        messages.push(RichMessage::tool_results([ToolResult::success(
-            "toolu_big",
-            "z".repeat(500_000),
-        )]));
-        // Enough moderate results to push the transcript past the cap.
-        for index in 0..80 {
+        for index in 0..100 {
+            let id = format!("toolu_{index:03}");
+            messages.push(RichMessage {
+                role: "assistant".into(),
+                content: vec![ContentBlock::ToolUse(crate::tools::ToolCall {
+                    id: id.clone(), name: "Read".into(), input: Value::Null,
+                })],
+                is_meta: None,
+            });
+            let size = if index == 0 { 500_000 } else { 5_000 };
             messages.push(RichMessage::tool_results([ToolResult::success(
-                format!("toolu_{index}"),
-                format!("RESULT-{index} {}", "r".repeat(4_000)),
+                id, format!("HEAD-{index:03}{}TAIL-{index:03}", "z".repeat(size)),
             )]));
         }
         messages.push(RichMessage {
@@ -7150,34 +7066,34 @@ mod tests {
             content: vec![ContentBlock::Text("FINAL NOTE: parser fixed".into())],
             is_meta: None,
         });
+        let transcript = subagent_conversation_transcript(&messages).unwrap();
+        assert!(transcript.contains("ORIGINAL TASK: fix the parser"));
+        assert!(transcript.contains("FINAL NOTE: parser fixed"));
+        assert!(transcript.contains("TAIL-000"));
+        assert!(transcript.contains("\"omitted_utf16\":"));
+        assert!(transcript.contains("\"kind\":\"omitted_history\""));
+        assert!(transcript.encode_utf16().count() <= crate::compact::COMPACT_TRANSCRIPT_UTF16);
+        for line in transcript.split_inclusive('\n') {
+            assert!(line.encode_utf16().count() <= crate::compact::COMPACT_RECORD_UTF16);
+        }
+        for index in 0..100 {
+            let count = transcript.matches(&format!("\"id\":\"toolu_{index:03}\"")).count();
+            assert!(count == 0 || count == 2, "partial group {index}");
+        }
+    }
 
-        let transcript = subagent_conversation_transcript(&messages);
-        assert!(
-            transcript.contains("ORIGINAL TASK: fix the parser"),
-            "the head of the conversation must reach the summarizer"
-        );
-        assert!(
-            transcript.contains("FINAL NOTE: parser fixed"),
-            "the tail must reach the summarizer"
-        );
-        assert!(
-            !transcript.contains(&"z".repeat(SUBAGENT_COMPACT_TOOL_RESULT_CHARS + 1)),
-            "a single tool result must be capped at \
-             {SUBAGENT_COMPACT_TOOL_RESULT_CHARS} chars"
-        );
-        assert!(
-            transcript.contains("(500000 chars, truncated)"),
-            "the capped result still reports its real size"
-        );
-        assert!(
-            transcript.chars().count() <= MAX_SUBAGENT_COMPACT_TRANSCRIPT_CHARS + 200,
-            "the transcript must stay inside its budget; got {} chars",
-            transcript.chars().count()
-        );
-        assert!(
-            transcript.contains("[middle of the conversation truncated"),
-            "a capped transcript names the dropped middle"
-        );
+    #[test]
+    fn child_compact_projection_refusal_prevents_summary_capture_and_preserves_history() {
+        let history = [RichMessage::tool_results([ToolResult::success("orphan", "body")])];
+        let before = serde_json::to_value(&history).unwrap();
+        let captures = std::cell::Cell::new(0usize);
+        let outcome = subagent_conversation_transcript(&history).map(|transcript| {
+            captures.set(captures.get() + 1);
+            transcript
+        });
+        assert!(outcome.unwrap_err().downcast_ref::<crate::compact::CompactProjectionError>().is_some());
+        assert_eq!(captures.get(), 0);
+        assert_eq!(serde_json::to_value(&history).unwrap(), before);
     }
 
     #[test]

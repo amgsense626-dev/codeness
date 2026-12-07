@@ -7568,7 +7568,7 @@ fn handle_action(
                 .iter()
                 .take_while(|message| message.role == "system")
                 .count();
-            let transcript = compact_transcript(&original, prefix_count);
+            let transcript = compact_transcript(&original, prefix_count)?;
             let cancel = api::CancellationToken::from_shutdown(&shutdown.cancellation_token());
             // `PreCompact` runs before the summarization request so a hook can
             // refuse a compaction it does not want (legacy blocks the same way).
@@ -8539,7 +8539,7 @@ fn end_queue_audit_session(queue: &TurnQueue) {
     queue.replace_audit_sink(None);
 }
 
-fn compact_transcript(session: &Session, prefix_count: usize) -> String {
+fn compact_transcript(session: &Session, prefix_count: usize) -> Result<String> {
     let system_count = session
         .messages
         .iter()
@@ -8560,7 +8560,7 @@ fn compact_transcript(session: &Session, prefix_count: usize) -> String {
 /// shown. Falling back to the text projection is still correct for a legacy
 /// session that never had a rich track, and for a mid-turn interruption whose
 /// two tracks disagree (the alignment check refuses those).
-fn compact_transcript_range(session: &Session, start: usize, end: usize) -> String {
+fn compact_transcript_range(session: &Session, start: usize, end: usize) -> Result<String> {
     let start = start.min(session.messages.len());
     let end = end.min(session.messages.len()).max(start);
     if let Some(rich) =
@@ -8579,32 +8579,14 @@ fn compact_transcript_range(session: &Session, start: usize, end: usize) -> Stri
         transcript.push_str(message.content.trim());
         transcript.push_str("\n\n");
     }
-    cap_compact_transcript(transcript)
+    Ok(cap_compact_transcript(transcript))
 }
 
-/// Hold a compaction transcript to [`MAX_COMPACT_TRANSCRIPT_TOKENS`], keeping the
-/// START and the END of the conversation.
-///
-/// Keeping only the tail (what this used to do) threw away the goals, the
-/// constraints and the first file paths — precisely the facts a handoff summary
-/// is supposed to preserve — while keeping the most recent tool chatter. The
-/// head/tail split keeps the opening instructions and the current work item and
-/// drops the middle, which is where repeated file dumps live.
+/// Plain legacy-history fallback: 240,000 final UTF-16 units, including the
+/// middle omission marker. Rich histories use the shared record-aware cap.
 fn cap_compact_transcript(transcript: String) -> String {
-    if crate::compact::rough_token_count(&transcript) <= MAX_COMPACT_TRANSCRIPT_TOKENS as i64 {
-        return transcript;
-    }
-    let chars: Vec<char> = transcript.chars().collect();
-    // Roughly 4 chars per token for prose and code; use the same rule the
-    // estimator uses so the two agree about when the cap is hit.
-    let keep_chars = (MAX_COMPACT_TRANSCRIPT_TOKENS * 4).min(chars.len());
-    let head_chars = keep_chars / 4;
-    let tail_chars = keep_chars - head_chars;
-    let head: String = chars[..head_chars].iter().collect();
-    let tail: String = chars[chars.len() - tail_chars..].iter().collect();
-    format!(
-        "{head}\n\n[middle of the conversation truncated to fit the summarizer's input budget]\n\n{tail}"
-    )
+    debug_assert_eq!(compact::COMPACT_TRANSCRIPT_UTF16, MAX_COMPACT_TRANSCRIPT_TOKENS * 4);
+    compact::cap_plain_compact_transcript(transcript)
 }
 
 fn request_compact_summary(
@@ -8831,7 +8813,7 @@ fn apply_rewind_request(
         }
         HookOutcome::Allow | HookOutcome::Modified { .. } => {}
     }
-    let transcript = compact_transcript_range(&session, request.index, session.messages.len());
+    let transcript = compact_transcript_range(&session, request.index, session.messages.len())?;
     // `customInstructions = 'User context: ' + feedback` when no hook
     // supplied its own (`compact.ts:829-852`).
     let instructions = request
@@ -8918,7 +8900,7 @@ fn compact_command(
         .iter()
         .take_while(|message| message.role == "system")
         .count();
-    let transcript = compact_transcript(&session, prefix_count);
+    let transcript = compact_transcript(&session, prefix_count)?;
     let cancel = api::CancellationToken::from_shutdown(&shutdown.cancellation_token());
     let summary = request_compact_summary(&client, &transcript, &instructions, &cancel)?;
     let transcript_path = locator
@@ -10291,9 +10273,41 @@ mod fast_path_tests {
             ..Session::new(None)
         };
         assert!(too_short.compact_prefix_count().is_err());
-        let transcript = compact_transcript(&session, 3);
+        let transcript = compact_transcript(&session, 3).unwrap();
         assert!(transcript.contains("old"));
         assert!(!transcript.contains("latest"));
+    }
+
+    #[test]
+    fn compact_projection_refusal_prevents_summary_capture_and_preserves_history() {
+        let messages = vec![RichMessage::tool_results([tools::ToolResult::success("orphan", "body")])];
+        let before = serde_json::to_value(&messages).unwrap();
+        let captures = std::cell::Cell::new(0usize);
+        let outcome = rich_conversation_transcript(&messages).map(|transcript| {
+            captures.set(captures.get() + 1);
+            transcript
+        });
+        assert!(outcome.unwrap_err().downcast_ref::<compact::CompactProjectionError>().is_some());
+        assert_eq!(captures.get(), 0);
+        assert_eq!(serde_json::to_value(&messages).unwrap(), before);
+    }
+
+    #[test]
+    fn compact_projection_wrapper_preserves_rules_and_shared_budget() {
+        let messages = [RichMessage {
+            role: "user".into(),
+            content: vec![api::ContentBlock::InstructionAttachment {
+                path: "fixture/CLAUDE.md".into(),
+                content: format!("HEAD_RULE{}TAIL_RULE", "😀".repeat(8_000)),
+            }],
+            is_meta: None,
+        }];
+        let transcript = rich_conversation_transcript(&messages).unwrap();
+        assert!(transcript.contains("HEAD_RULE") && transcript.contains("TAIL_RULE"));
+        for line in transcript.split_inclusive('\n') {
+            assert!(line.encode_utf16().count() <= compact::COMPACT_RECORD_UTF16);
+            let _: serde_json::Value = serde_json::from_str(line).unwrap();
+        }
     }
 
     #[test]
@@ -21036,72 +21050,9 @@ mod max_budget_usd_tests {
     }
 }
 
-/// Serialize a rich conversation for the compaction prompt.
-///
-/// Every block kind that carries information the next turn may need is
-/// represented, and long tool results are individually capped rather than
-/// dropped: one `Read` of a 2 MB log must not consume the whole summarizer
-/// budget and hide the forty file paths that came before it.
-fn rich_conversation_transcript(messages: &[RichMessage]) -> String {
-    /// Largest slice of one tool result the summarizer sees.
-    const TOOL_RESULT_CHARS: usize = 4_000;
-    let mut transcript = String::new();
-    for message in messages {
-        transcript.push_str(match message.role.as_str() {
-            "user" => "User",
-            "assistant" => "Assistant",
-            other => other,
-        });
-        transcript.push_str(":\n");
-        for block in &message.content {
-            match block {
-                api::ContentBlock::Text(text) => {
-                    transcript.push_str(text.trim());
-                    transcript.push('\n');
-                }
-                api::ContentBlock::ToolUse(call) => {
-                    transcript.push_str(&format!(
-                        "[tool_use {} {}]\n",
-                        call.name,
-                        compact::compact_json_stringify(&call.input)
-                    ));
-                }
-                api::ContentBlock::ToolResult(result) => {
-                    let content = result.content.trim();
-                    if content.chars().count() > TOOL_RESULT_CHARS {
-                        let head: String = content.chars().take(TOOL_RESULT_CHARS).collect();
-                        transcript.push_str(&format!(
-                            "[tool_result ({chars} chars, truncated) {head}]\n",
-                            chars = content.chars().count()
-                        ));
-                    } else {
-                        transcript.push_str(&format!("[tool_result {content}]\n"));
-                    }
-                }
-                api::ContentBlock::InstructionAttachment { path, .. } => {
-                    transcript.push_str(&format!("[context file {path}]\n"));
-                }
-                api::ContentBlock::Thinking { thinking, .. }
-                | api::ContentBlock::Reasoning(thinking) => {
-                    // The reasoning is part of how the work was decided; keep a
-                    // bounded excerpt so the summary can preserve the decision
-                    // rather than only its visible result.
-                    let excerpt: String = thinking.chars().take(2_000).collect();
-                    transcript.push_str(&format!("[reasoning {excerpt}]\n"));
-                }
-                api::ContentBlock::Image(_) => transcript.push_str("[image]\n"),
-                api::ContentBlock::Document { media_type, .. } => {
-                    transcript.push_str(&format!("[document {media_type}]\n"));
-                }
-                api::ContentBlock::ToolReferences { names, .. } => {
-                    transcript.push_str(&format!("[tool_search results {}]\n", names.join(", ")));
-                }
-                _ => {}
-            }
-        }
-        transcript.push('\n');
-    }
-    cap_compact_transcript(transcript)
+/// Shared bounded JSONL projection; callers keep their existing prefix/range.
+fn rich_conversation_transcript(messages: &[RichMessage]) -> Result<String> {
+    Ok(compact::project_rich_compact_transcript(messages)?.text)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -21142,7 +21093,7 @@ fn try_auto_compact_in_turn(
                 }
                 HookOutcome::Allow | HookOutcome::Modified { .. } => {}
             }
-            let transcript = compact_transcript(&original, prefix_count);
+            let transcript = compact_transcript(&original, prefix_count)?;
             let summary = request_compact_summary(client, &transcript, "", cancel)?;
             let transcript_path = session_transcript_path(state, &original.id);
             let mut compacted = original.clone();
@@ -21191,7 +21142,7 @@ fn try_auto_compact_in_turn(
     }
     if let Some(prefix_end) = compact::rich_compact_prefix_end(conversation) {
         if prefix_end > 0 && prefix_end < conversation.len() {
-            let transcript = rich_conversation_transcript(&conversation[..prefix_end]);
+            let transcript = rich_conversation_transcript(&conversation[..prefix_end])?;
             let summary = request_compact_summary(client, &transcript, "", cancel)?;
             let summary_msg = RichMessage::user(session::compact_user_summary_message(
                 &summary, true, None, false,
