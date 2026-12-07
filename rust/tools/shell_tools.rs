@@ -2911,6 +2911,11 @@ fn run_prepared_shell(
         powershell_tool_result(command, &stdout, &stderr, output.status.code())
     };
     let is_error = result.is_error;
+    let error_status_line = is_error
+        .then(|| result.content.lines().next())
+        .flatten()
+        .filter(|line| line.starts_with("Exit code "))
+        .map(str::to_owned);
     let mut content = result.content;
     if !is_error {
         if let Some(notice) = shell_reset_notice {
@@ -2926,9 +2931,7 @@ fn run_prepared_shell(
     }
     let mut persisted_output_path = None;
     let mut persisted_output_size = None;
-    if let (false, Some((task_id, source)), Some(directory)) =
-        (is_error, output_file.as_ref(), tool_results_dir)
-    {
+    if let (Some((task_id, source)), Some(directory)) = (output_file.as_ref(), tool_results_dir) {
         // `BashTool.tsx:735-751` / `PowerShellTool.tsx:599-614`: the source
         // file's size, not the in-memory prefix, decides. The in-memory
         // `stdout` may be capped at 64 KiB, so the preview is re-read from the
@@ -2960,6 +2963,21 @@ fn run_prepared_shell(
                     has_more,
                 };
                 content = crate::mcp::build_large_tool_result_message(&persisted);
+                if is_error {
+                    // Preserve the semantic failure while keeping the wrapper
+                    // at byte zero: the aggregate result budget recognizes
+                    // this prefix and avoids re-offloading the already saved
+                    // shell output. The status belongs inside the wrapper so
+                    // both the path/preview and the non-zero exit remain
+                    // visible to the model.
+                    if let Some(exit_line) = error_status_line {
+                        content = content.replacen(
+                            "<persisted-output>",
+                            &format!("<persisted-output>\n{exit_line}"),
+                            1,
+                        );
+                    }
+                }
                 persisted_output_path = Some(dest);
                 persisted_output_size = Some(file_size);
             }
@@ -6986,6 +7004,67 @@ child.wait()"#;
             0,
             "an under-threshold output leaves no sink and no copy"
         );
+    }
+
+    /// A completed failing foreground command must retain the full bounded
+    /// output file and report its path while preserving both the persisted
+    /// wrapper and the semantic exit status in the returned error content.
+    #[cfg(windows)]
+    #[test]
+    fn failed_foreground_large_output_is_persisted_with_exit_status() {
+        let (_dir, mut workspace) = workspace();
+        let tasks = crate::test_support::tempdir();
+        let results = crate::test_support::tempdir();
+        let head = "R17_HEAD_LARGE_STDOUT_FAILURE";
+        let first = format!("{head}{}", "_".repeat(159 - head.len()));
+        let line = "x".repeat(159);
+        let tail = "R17_TAIL_LARGE_STDOUT_FAILURE";
+        let payload = format!("{first}\n{}{tail}\n", format!("{line}\n").repeat(511));
+        assert_eq!(payload.find(tail), Some(80 * 1024));
+        let command = format!(
+            "$r17_stream = [Console]::OpenStandardOutput(); $r17_bytes = [Text.Encoding]::ASCII.GetBytes(('{first}' + [char]10 + ('{line}' + [char]10) * 511 + '{tail}' + [char]10)); $r17_stream.Write($r17_bytes, 0, $r17_bytes.Length); $r17_stream.Flush(); exit 7"
+        );
+        let prepared = prepare_shell(
+            &mut workspace,
+            "PowerShell",
+            &command,
+            &json!({}),
+            None,
+            false,
+            &|| false,
+        )
+        .expect("prepare PowerShell command");
+        let run = run_prepared_shell(
+            &mut workspace,
+            "PowerShell",
+            &command,
+            prepared,
+            &|| false,
+            Some(tasks.path()),
+            Some(results.path()),
+            None,
+        )
+        .expect("completed shell run");
+
+        assert!(run.is_error, "failed exit must remain an error");
+        assert_eq!(run.exit_code, Some(7));
+        assert!(
+            run.content.starts_with("<persisted-output>"),
+            "{}",
+            run.content
+        );
+        assert!(run.content.contains("Exit code 7"), "{}", run.content);
+        assert!(
+            run.content.contains("Full output saved to:"),
+            "{}",
+            run.content
+        );
+        assert_eq!(run.persisted_output_size, Some(payload.len() as u64));
+        let saved = run.persisted_output_path.expect("persisted path");
+        assert_eq!(saved.parent(), Some(results.path()));
+        assert_eq!(fs::read(&saved).unwrap(), payload.as_bytes());
+        assert_eq!(fs::read_dir(tasks.path()).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(results.path()).unwrap().count(), 1);
     }
 
     #[test]

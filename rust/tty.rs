@@ -23728,9 +23728,8 @@ fn page_stream_preview(direction: live_review::Direction) {
 /// but a test may) the open fails and this falls back to `io::stdout()`.
 #[cfg(windows)]
 fn band_console() -> &'static std::sync::Mutex<Option<encoding::ConsoleHandleWriter>> {
-    static CONSOLE: std::sync::OnceLock<
-        std::sync::Mutex<Option<encoding::ConsoleHandleWriter>>,
-    > = std::sync::OnceLock::new();
+    static CONSOLE: std::sync::OnceLock<std::sync::Mutex<Option<encoding::ConsoleHandleWriter>>> =
+        std::sync::OnceLock::new();
     CONSOLE.get_or_init(|| std::sync::Mutex::new(encoding::ConsoleHandleWriter::open()))
 }
 
@@ -31538,6 +31537,44 @@ mod interactive_tests {
     }
 
     #[test]
+    fn inline_renderer_reflows_the_erase_cursor_when_a_wrapped_terminal_widens() {
+        use ratatui::{buffer::Buffer, layout::Rect, style::Style};
+
+        let mut narrow = Buffer::empty(Rect::new(0, 0, 10, 2));
+        narrow.set_string(0, 0, "abcdefghij", Style::default());
+        narrow.set_string(0, 1, "kl", Style::default());
+        let narrow = ui::Rendered::new(narrow, Some((2, 1)));
+
+        let mut wider = Buffer::empty(Rect::new(0, 0, 20, 1));
+        wider.set_string(0, 0, "abcdefghijkl", Style::default());
+        let wider = ui::Rendered::new(wider, Some((12, 0)));
+
+        let mut renderer = InlineRenderer::new(Vec::new());
+        renderer
+            .draw_in_viewport(&narrow, 0, &[], (10, 12))
+            .unwrap();
+        renderer.out.clear();
+        renderer.draw_in_viewport(&wider, 0, &[], (20, 12)).unwrap();
+        let widened = String::from_utf8(renderer.out.clone()).unwrap();
+        assert!(
+            !widened.contains("\x1b[1A"),
+            "the old soft-wrapped row must collapse before erasing: {widened:?}"
+        );
+        assert!(widened.contains("\x1b[J"), "{widened:?}");
+
+        renderer.out.clear();
+        renderer
+            .draw_in_viewport(&narrow, 0, &[], (10, 12))
+            .unwrap();
+        let narrowed = String::from_utf8(renderer.out.clone()).unwrap();
+        assert!(
+            narrowed.contains("\x1b[1A"),
+            "the row must be restored when the terminal narrows again: {narrowed:?}"
+        );
+        assert!(narrowed.contains("\x1b[J"), "{narrowed:?}");
+    }
+
+    #[test]
     fn an_overlay_height_change_erases_only_its_own_block() {
         use ratatui::layout::Rect as TestRect;
         let rendered = |height: u16| {
@@ -37310,6 +37347,80 @@ mod interactive_tests {
     }
 
     #[test]
+    fn a_fallback_model_and_capacity_reach_the_idle_prompt_footer() {
+        let _guard = TRANSCRIPT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *finished_usage_slot()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        let mut state = InteractiveState::with_history(
+            HistoryStore::in_memory("fallback-idle", None),
+            (100, 24),
+        );
+        state
+            .identity
+            .apply_client(ClientIdentity::fixture("primary[200k]"));
+        crate::deployment_limits::register(
+            "https://fallback-idle.example/v1\0anthropic",
+            "fallback[1m]",
+            crate::deployment_limits::DeploymentLimits {
+                context_window: Some(1_000_000),
+                max_output: None,
+            },
+        );
+        let now = Instant::now();
+        {
+            let _armed = StreamBandGuard::arm(100, STREAM_BAND_ROWS);
+            let mut chrome = turn_chrome::TurnChrome::new(&state, now);
+            chrome.next_request(now);
+            chrome
+                .footer
+                .set_model("fallback[1m]", chrome.footer.wire());
+            let busy = chrome
+                .footer
+                .rows(
+                    &chrome.effort,
+                    now,
+                    100,
+                    2,
+                    &theme::Theme::from_name("dark"),
+                )
+                .into_iter()
+                .map(|row| row.to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(busy.contains("1M"), "{busy}");
+            assert!(busy.contains("fallback[1m]"), "{busy}");
+            band_slot()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_mut()
+                .unwrap()
+                .turn_chrome = Some(chrome);
+            report_turn_event(TurnEvent::TurnFinished);
+        }
+        apply_pending_turn_usage(&mut state);
+        let rows = state
+            .identity
+            .request_footer()
+            .rows(
+                &state.identity.effort,
+                now,
+                100,
+                2,
+                &theme::Theme::from_name("dark"),
+            )
+            .into_iter()
+            .map(|row| row.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rows.contains("fallback[1m]"), "{rows}");
+        assert!(rows.contains("1M"), "{rows}");
+        assert_eq!(state.identity.concrete_model(), "fallback[1m]");
+    }
+
+    #[test]
     fn the_band_frame_gate_closes_at_turn_finished() {
         let _guard = TRANSCRIPT_TEST_LOCK
             .lock()
@@ -41722,12 +41833,14 @@ mod mouse_capture_wiring_tests {
             .expect("the handoff must still launch the transcript editor");
         assert!(
             adapter < launch
-                && transcript[adapter..launch].contains("mouse_capture: _mouse_capture_guard.enabled")
+                && transcript[adapter..launch]
+                    .contains("mouse_capture: _mouse_capture_guard.enabled")
                 && transcript[adapter..launch].contains("terminal_editor,"),
             "the `v` handoff must pass the loop's capture decision and editor kind to RAII before launching"
         );
         assert!(
-            !transcript.contains("DisableMouseCapture") && !transcript.contains("EnableMouseCapture"),
+            !transcript.contains("DisableMouseCapture")
+                && !transcript.contains("EnableMouseCapture"),
             "transcript mouse transitions must use the gated adapter, not bypass it"
         );
         const EDITOR: &str = include_str!("tty/prompt_editor.rs");

@@ -718,6 +718,10 @@ impl RequestFooter {
         self.wire
     }
 
+    pub(super) fn model(&self) -> &str {
+        &self.model
+    }
+
     pub(super) fn rows(
         &self,
         effort: &EffortReport,

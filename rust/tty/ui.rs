@@ -985,12 +985,37 @@ pub(super) fn join_footer_status(
     if text.is_empty() {
         return None;
     }
-    let gap = usize::from(width).checked_sub(left.width() + Span::raw(text).width())?;
-    if gap < 2 {
+    // RequestFooter keeps the capacity and identity together as
+    // `"<used> <window>  <model> <effort>"`.  The status rail has a
+    // different job: controls and the capacity belong on the left, while the
+    // model/effort identity stays pinned to the right edge.  Appending the
+    // whole pre-aligned footer (the old implementation) made the capacity
+    // jump to the right and left a large blank gap after the bypass control.
+    let Some((context, identity)) = text.split_once("  ") else {
+        return None;
+    };
+    let context = context.trim_end();
+    let identity = identity.trim();
+    if context.is_empty() || identity.is_empty() {
         return None;
     }
-    left.spans.push(Span::raw(" ".repeat(gap)));
-    left.spans.push(Span::styled(text.to_owned(), right.style));
+    let context_width = Span::raw(context).width();
+    let identity_width = Span::raw(identity).width();
+    let width = usize::from(width);
+    // Keep two cells between controls/capacity and capacity/identity.  The
+    // second gap is elastic so the identity remains flush with the right edge
+    // at every terminal width.
+    let minimum = left.width() + 2 + context_width + 2 + identity_width;
+    if minimum > width {
+        return None;
+    }
+    let elastic = width - minimum;
+    left.spans.push(Span::raw("  "));
+    left.spans
+        .push(Span::styled(context.to_owned(), right.style));
+    left.spans.push(Span::raw(" ".repeat(2 + elastic)));
+    left.spans
+        .push(Span::styled(identity.to_owned(), right.style));
     Some(left)
 }
 
@@ -4056,7 +4081,10 @@ mod composer_frame_tests {
             let (frame, rows) = draw(&state);
             let caret = frame.caret.unwrap();
             assert!(rows[usize::from(caret.1)].contains("可编辑😀"));
-            let at = rows.iter().position(|row| row.ends_with(group)).unwrap();
+            let at = rows
+                .iter()
+                .position(|row| row.contains("—% 1M") && row.ends_with("部署[1m] max"))
+                .unwrap_or_else(|| panic!("request metadata row missing at {width}: {rows:?}"));
             let permission = rows
                 .iter()
                 .position(|row| row.contains("bypass permissions"))
@@ -4072,7 +4100,7 @@ mod composer_frame_tests {
             assert_eq!(Span::raw(&rows[at]).width(), usize::from(width));
             if width >= 90 {
                 assert_eq!(permission, at, "{width}: {rows:?}");
-                assert!(rows[at].contains("  —% 1M  部署[1m] max"));
+                assert!(rows[at].contains("  —% 1M") && rows[at].ends_with("部署[1m] max"));
             } else {
                 assert_eq!(permission + 1, at, "{width}: {rows:?}");
             }
@@ -4260,7 +4288,9 @@ mod composer_frame_tests {
         assert!(draw(&state).1.join("\n").contains("F9 to send"));
         state.status = Some("host notice".into());
         let rows = draw(&state).1.join("\n");
-        assert!(rows.contains("host notice") && !rows.contains("Draft") && !rows.contains("to send"));
+        assert!(
+            rows.contains("host notice") && !rows.contains("Draft") && !rows.contains("to send")
+        );
         state.status = None;
         state.show_shortcut_hint = false;
         let rows = draw(&state).1.join("\n");
