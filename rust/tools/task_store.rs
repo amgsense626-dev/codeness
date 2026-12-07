@@ -256,6 +256,9 @@ enum ToolUpdateDecision {
 /// the file is already there: a lock whose holder is provably gone is reclaimed
 /// instead of failing every later call until a human deletes the file, and a
 /// lock a live process still owns is honoured for the whole budget.
+/// The retained Windows handle denies writes and pathname replacement, even
+/// before the holder payload is written. Closing that object deletes only its
+/// own lock; no guard cleanup resolves the pathname again.
 ///
 /// # Cross-implementation hazard (documented, not fixed)
 ///
@@ -278,7 +281,31 @@ enum ToolUpdateDecision {
 /// `LEGACY_CONFIG_DIR_ENV` in `session.rs`). Pointing `CLAUDE_CONFIG_DIR` at a
 /// directory the other implementation has used is the only way to reach it.
 struct FileLock {
-    path: PathBuf,
+    // File's own Drop is the cleanup. DELETE_ON_CLOSE also applies when writing
+    // the payload fails, without a close-then-unlink successor deletion window.
+    _file: fs::File,
+}
+
+fn create_task_lock_file(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const DELETE: u32 = 0x0001_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+        .open(path)
+}
+
+fn task_lock_contention_error(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|cause| matches!(cause.raw_os_error(), Some(32 | 303)))
 }
 
 impl FileLock {
@@ -302,23 +329,25 @@ impl FileLock {
         // only bounds a pathological create race. See `SessionFileLock::acquire`.
         let mut reclaims = 0;
         loop {
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
+            let held_error = match create_task_lock_file(&path) {
                 Ok(file) => {
-                    if let Err(error) = writeln_sync(&file, &bytes) {
-                        // A lock whose holder cannot be identified must not be
-                        // left behind for a later caller to mis-classify: unlink
-                        // it, so the next attempt sees an absent lock rather
-                        // than a permanent, owner-less one.
-                        let _ = fs::remove_file(&path);
+                    let recorded = (|| {
+                        #[cfg(test)]
+                        tests::before_file_lock_payload(&path, &file)?;
+                        writeln_sync(&file, &bytes)
+                    })();
+                    if let Err(error) = recorded {
+                        // `file` remains open through this error path. Its close
+                        // deletes its own object, never a successor at `path`.
                         return Err(error).with_context(|| {
                             format!("could not record the lock holder in {}", path.display())
                         });
                     }
-                    return Ok(Self { path });
+                    return Ok(Self { _file: file });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    match crate::session::handle_existing_lock(&path)? {
-                        crate::session::LockContention::Reclaimed => {
+                    match crate::session::handle_existing_lock(&path) {
+                        Ok(crate::session::LockContention::Reclaimed) => {
                             reclaims += 1;
                             if reclaims > crate::session::MAX_LOCK_RECLAIM_ATTEMPTS {
                                 bail!(
@@ -327,35 +356,45 @@ impl FileLock {
                                 );
                             }
                             thread::sleep(Duration::from_millis(1));
+                            continue;
                         }
-                        crate::session::LockContention::Held => {
-                            #[cfg(test)]
-                            tests::at_file_lock_held(&path);
-                            let now = Instant::now();
-                            if now >= deadline {
-                                bail!("could not lock task store: {}", path.display());
-                            }
-                            // `proper-lockfile` retries at 5-100 ms with factor 2.
-                            let remaining = deadline.saturating_duration_since(now);
-                            thread::sleep(remaining.min(Duration::from_millis(50)));
-                        }
+                        Ok(crate::session::LockContention::Held) => None,
+                        // A stale-looking empty payload can still have a live
+                        // creator's retained handle. The OS refused its removal.
+                        Err(error) if task_lock_contention_error(&error) => Some(error),
+                        Err(error) => return Err(error),
                     }
                 }
                 Err(error) => {
                     if let Some(legacy) = crate::session::legacy_directory_lock_error(&path) {
                         return Err(legacy);
                     }
-                    return Err(error)
-                        .with_context(|| format!("could not lock {}", path.display()));
+                    let error = anyhow::Error::from(error);
+                    if task_lock_contention_error(&error) {
+                        Some(error)
+                    } else {
+                        // In particular, raw 5 is ambiguous (permissions or a
+                        // reader retaining a pending deletion). Preserve it and
+                        // fail closed instead of treating every denial as Held.
+                        return Err(error)
+                            .with_context(|| format!("could not lock {}", path.display()));
+                    }
                 }
+            };
+            #[cfg(test)]
+            tests::at_file_lock_held(&path);
+            let now = Instant::now();
+            if now >= deadline {
+                if let Some(error) = held_error {
+                    return Err(error)
+                        .with_context(|| format!("could not lock task store: {}", path.display()));
+                }
+                bail!("could not lock task store: {}", path.display());
             }
+            // `proper-lockfile` retries at 5-100 ms with factor 2.
+            let remaining = deadline.saturating_duration_since(now);
+            thread::sleep(remaining.min(Duration::from_millis(50)));
         }
-    }
-}
-
-impl Drop for FileLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
     }
 }
 
@@ -364,15 +403,10 @@ fn writeln_sync(file: &fs::File, text: &str) -> std::io::Result<()> {
     let mut file = file;
     file.write_all(text.as_bytes())?;
     // The lock is visible the instant `create_new` succeeds, but its payload is
-    // only readable after this write reaches the OS. A rival that lands between
-    // the two parses an empty file as `pid: 0` and reclaims it — the exact
-    // mutual-exclusion hole `session::file_lock_is_stale`'s rule 1 documents.
-    // That rule gives an unidentified lock a 1 s grace, and this task-store
-    // barrier test proved 1 s is not enough: six threads descheduled inside this
-    // window produced `round 16 lost an id: ["100","101","97","98","99"]`.
-    // Flushing here cannot close the window on its own (the gap is between the
-    // open and this call), so the grace was widened too; both are needed, and
-    // neither substitutes for the other.
+    // only readable after this write reaches the OS. The shared stale policy
+    // gives an unidentified payload a 10 s grace; even beyond that grace the
+    // retained handle prevents a contender from removing this live object.
+    // Flush exposes the payload promptly; it is not the ownership barrier.
     file.flush()
 }
 
@@ -2730,11 +2764,10 @@ mod tests {
     /// The home is per round and per attempt (`barrier-<round>`) rather than one
     /// `"session-1"` store reused twenty times, so no round can be shaped by
     /// what an earlier one left behind: ids restart at 1 instead of ranging over
-    /// a directory that grows to 120 files, and a lock file `FileLock::drop`
-    /// could not unlink is never inherited. That unlink is the other reason this
-    /// helper exists — `drop` ignores its own error (`let _ = fs::remove_file`),
-    /// so the test removes a residual lock explicitly once the threads are joined
-    /// and no guard can still own it.
+    /// a directory that grows to 120 files, and a residual lock from a failed
+    /// attempt is never inherited. File close cannot report a delayed deletion
+    /// failure, so the test removes any residual explicitly after all threads
+    /// have joined and no guard can still own it.
     ///
     /// The threads return their `Result` instead of unwrapping it so the caller
     /// can tell the two failure shapes apart: a lock acquire that ran out its
@@ -2979,6 +3012,232 @@ mod tests {
         assert!(written.taken_at > 0, "the lock must carry its own age");
         drop(held);
         assert!(!lock.exists());
+    }
+
+    #[test]
+    fn file_lock_normal_drop_removes_its_object_and_reacquires() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("normal.lock");
+        let unrelated = dir.path().join("unrelated.lock");
+        fs::write(&unrelated, "unrelated fake bytes").unwrap();
+        let owner = FileLock::acquire(path.clone()).unwrap();
+        let payload = FileLockPayload::parse(Some(&fs::read_to_string(&path).unwrap()));
+        assert_eq!(payload.pid, std::process::id());
+        drop(owner);
+        assert!(!path.try_exists().unwrap());
+        assert_eq!(
+            fs::read_to_string(unrelated).unwrap(),
+            "unrelated fake bytes"
+        );
+        let next = FileLock::acquire(path.clone()).unwrap();
+        assert!(path.try_exists().unwrap());
+        drop(next);
+        assert!(!path.try_exists().unwrap());
+    }
+
+    #[test]
+    fn file_lock_returned_guard_denies_replacement_and_second_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("returned.lock");
+        let renamed = dir.path().join("renamed.lock");
+        let owner = FileLock::acquire(path.clone()).unwrap();
+        let original = fs::read(&path).unwrap();
+        assert_eq!(
+            fs::rename(&path, &renamed).unwrap_err().raw_os_error(),
+            Some(32)
+        );
+        assert_eq!(fs::remove_file(&path).unwrap_err().raw_os_error(), Some(32));
+        let budget = Duration::from_millis(20);
+        let started = Instant::now();
+        let error = FileLock::acquire_within(path.clone(), budget)
+            .err()
+            .expect("B must not acquire while A remains alive");
+        assert!(error.to_string().contains("could not lock task store"));
+        assert!(started.elapsed() >= budget);
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert!(!renamed.try_exists().unwrap());
+        drop(owner);
+        let next = FileLock::acquire(path.clone()).unwrap();
+        assert!(path.try_exists().unwrap());
+        drop(next);
+    }
+
+    #[test]
+    fn file_lock_error_causes_and_retry_codes_are_preserved() {
+        for code in [32, 303, 5, 2, 80] {
+            let error = anyhow::Error::from(std::io::Error::from_raw_os_error(code))
+                .context("stale helper context");
+            assert_eq!(task_lock_contention_error(&error), matches!(code, 32 | 303));
+            assert_eq!(
+                error
+                    .downcast_ref::<std::io::Error>()
+                    .unwrap()
+                    .raw_os_error(),
+                Some(code)
+            );
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing-parent").join("error.lock");
+        let error = FileLock::acquire_within(missing, Duration::ZERO)
+            .err()
+            .expect("a missing parent must preserve the open error");
+        assert!(error.to_string().contains("could not lock"));
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn file_lock_retained_reader_denial_preserves_raw_error() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reader.lock");
+        let owner = FileLock::acquire(path.clone()).unwrap();
+        let original = fs::read(&path).unwrap();
+        let mut reader = fs::File::open(&path).unwrap();
+        drop(owner);
+        let error = FileLock::acquire_within(path.clone(), Duration::ZERO)
+            .err()
+            .expect("the retained reader can defer deletion on Windows");
+        // This controlled phase observed raw 5; that code alone does not
+        // distinguish pending deletion from a permissions error in general.
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .unwrap()
+                .raw_os_error(),
+            Some(5)
+        );
+        assert!(!task_lock_contention_error(&error));
+        let mut remaining = Vec::new();
+        reader.read_to_end(&mut remaining).unwrap();
+        assert_eq!(remaining, original);
+        drop(reader);
+        let next = FileLock::acquire(path.clone()).unwrap();
+        assert!(path.try_exists().unwrap());
+        drop(next);
+    }
+
+    #[test]
+    fn file_lock_anonymous_creator_past_grace_cannot_be_reclaimed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("anonymous.lock");
+        let target = path.clone();
+        let _hook = FileLockPayloadHook::new(
+            path.clone(),
+            Box::new(move |file| {
+                assert!(fs::read(&target)?.is_empty());
+                // Drive the real shared policy past its grace without waiting for
+                // wall-clock aging or changing payload/PID/liveness decisions.
+                file.set_modified(
+                    SystemTime::now()
+                        - Duration::from_secs(crate::session::UNIDENTIFIED_LOCK_GRACE_SECS + 5),
+                )?;
+                let reclaim = crate::session::handle_existing_lock(&target)
+                    .err()
+                    .expect("the real stale helper must reach a denied remove");
+                assert_eq!(
+                    reclaim
+                        .downcast_ref::<std::io::Error>()
+                        .unwrap()
+                        .raw_os_error(),
+                    Some(32)
+                );
+                let budget = Duration::from_millis(20);
+                let started = Instant::now();
+                let blocked = FileLock::acquire_within(target.clone(), budget)
+                    .err()
+                    .expect("B must wait on the creator's handle before its payload exists");
+                assert!(started.elapsed() >= budget);
+                assert!(blocked.to_string().contains("could not lock task store"));
+                assert_eq!(
+                    blocked
+                        .downcast_ref::<std::io::Error>()
+                        .unwrap()
+                        .raw_os_error(),
+                    Some(32)
+                );
+                assert!(fs::read(&target)?.is_empty());
+                Ok(())
+            }),
+        );
+        let owner = FileLock::acquire(path.clone()).unwrap();
+        assert_eq!(
+            FileLockPayload::parse(Some(&fs::read_to_string(&path).unwrap())).pid,
+            std::process::id()
+        );
+        drop(owner);
+        let next = FileLock::acquire(path).unwrap();
+        drop(next);
+    }
+
+    #[test]
+    fn file_lock_partial_payload_failure_closes_own_object() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("partial.lock");
+        let target = path.clone();
+        let _hook = FileLockPayloadHook::new(
+            path.clone(),
+            Box::new(move |file| {
+                writeln_sync(file, "fixed fake partial payload")?;
+                assert_eq!(fs::read_to_string(&target)?, "fixed fake partial payload");
+                assert_eq!(
+                    fs::remove_file(&target).unwrap_err().raw_os_error(),
+                    Some(32)
+                );
+                // Explicit injected write failure after real partial bytes, not a
+                // claim that this fixture exhausted the disk or changed its ACL.
+                Err(std::io::Error::from_raw_os_error(112))
+            }),
+        );
+        let error = FileLock::acquire(path.clone())
+            .err()
+            .expect("injected write failure");
+        assert!(
+            error
+                .to_string()
+                .contains("could not record the lock holder")
+        );
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .unwrap()
+                .raw_os_error(),
+            Some(112)
+        );
+        assert!(!path.try_exists().unwrap());
+        let next = FileLock::acquire(path.clone()).unwrap();
+        assert_eq!(
+            FileLockPayload::parse(Some(&fs::read_to_string(&path).unwrap())).pid,
+            std::process::id()
+        );
+        drop(next);
+    }
+
+    #[test]
+    fn file_lock_payload_hook_is_path_scoped_and_resets_on_unwind() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.lock");
+        let other = dir.path().join("other.lock");
+        let unrelated_acquired = std::cell::Cell::new(false);
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _hook = FileLockPayloadHook::new(
+                target.clone(),
+                Box::new(|_| panic!("an unrelated path consumed the payload hook")),
+            );
+            let owner = FileLock::acquire(other).unwrap();
+            drop(owner);
+            unrelated_acquired.set(true);
+            panic!("exercise hook RAII cleanup");
+        }));
+        assert!(caught.is_err());
+        assert!(
+            unrelated_acquired.get(),
+            "the unrelated path must leave the hook untouched"
+        );
+        let owner = FileLock::acquire(target).unwrap();
+        drop(owner);
     }
 
     /// The safety half: a lock a live process owns is refused for the whole
@@ -3979,11 +4238,58 @@ mod tests {
         assert!(!inbox.exists(), "closed swarms write no mailbox");
     }
     thread_local! {
+        static BEFORE_FILE_LOCK_PAYLOAD: std::cell::RefCell<Option<(PathBuf, FileLockPayloadHookFn)>> = std::cell::RefCell::new(None);
         static AT_TASK_MUTATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
         static AT_FILE_LOCK_HELD: std::cell::RefCell<Option<(PathBuf, Box<dyn FnOnce()>)>> = std::cell::RefCell::new(None);
         static BEFORE_DELETE_TASK_LOCK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
         static BEFORE_DELETE_CLEANUP: std::cell::RefCell<Option<(String, Box<dyn FnOnce()>)>> = std::cell::RefCell::new(None);
         static BEFORE_TOOL_UPDATE_MUTATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+    }
+
+    type FileLockPayloadHookFn = Box<dyn FnOnce(&fs::File) -> std::io::Result<()>>;
+
+    struct FileLockPayloadHook(PathBuf);
+
+    impl FileLockPayloadHook {
+        fn new(path: PathBuf, hook: FileLockPayloadHookFn) -> Self {
+            BEFORE_FILE_LOCK_PAYLOAD.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                assert!(slot.is_none(), "only one payload hook per test thread");
+                *slot = Some((path.clone(), hook));
+            });
+            Self(path)
+        }
+    }
+
+    impl Drop for FileLockPayloadHook {
+        fn drop(&mut self) {
+            BEFORE_FILE_LOCK_PAYLOAD.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                if slot.as_ref().is_some_and(|(target, _)| target == &self.0) {
+                    slot.take();
+                }
+            });
+        }
+    }
+
+    pub(super) fn before_file_lock_payload(path: &Path, file: &fs::File) -> std::io::Result<()> {
+        let hook = BEFORE_FILE_LOCK_PAYLOAD.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot
+                .as_ref()
+                .is_some_and(|(target, _)| target.as_path() == path)
+            {
+                slot.take().map(|(_, hook)| hook)
+            } else {
+                None
+            }
+        });
+        // Release the RefCell borrow before the callback can acquire another
+        // lock. The target path and thread-local slot isolate parallel tests.
+        match hook {
+            Some(hook) => hook(file),
+            None => Ok(()),
+        }
     }
 
     pub(super) fn at_task_mutation() {

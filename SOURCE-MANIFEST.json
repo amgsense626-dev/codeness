@@ -256,7 +256,7 @@
     "rust/tools/skill.rs": "b0efbea823146100d0e6a5d90ed91625b27e80cf8df2261acaffacef3e2b3319",
     "rust/tools/sleep_tool.rs": "56b0e10dc8d9f9e0530b79ee18d694d25e6be5868eaae3a20e213916e5ab370f",
     "rust/tools/synthetic_output.rs": "72d706351dc4d159446a7b21db1a0d8634ec6b6f87bf02e844b701a98541d1bd",
-    "rust/tools/task_store.rs": "b6acf435b9c6cc949cbb7d7599fdb02f932c4de3a4b0aa0a7c32923c157bbf11",
+    "rust/tools/task_store.rs": "ef50ee38237442dad7125251fbc78f809489cb99e7ee6fb6fe21d725a098bfd6",
     "rust/tools/team.rs": "773971a34275df10f50f2a9e50b74d3849592e01c20a44de70a519a0857b9242",
     "rust/tools/todo.rs": "38ef5e4c9ee8124ab56cffb2ba26478b2ec6764dc96a75ce87b2be3555b83356",
     "rust/tools/tool_result_budget.rs": "8557b45ae03a07423d888f12ab620f9b21496687b56bc5ba6bbeb7a247a759a6",
