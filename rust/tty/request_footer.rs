@@ -411,7 +411,7 @@ mod tests {
         footer.usage.begin_request(now);
         let observed = now + std::time::Duration::from_secs(2);
         footer.observe(&json!({"input_tokens":7,"output_tokens":6}), observed);
-        for (width, budget) in [(125, 1), (48, 2), (24, 2)] {
+        for (width, budget) in [(125, 1), (48, 2), (24, 2), (23, 2)] {
             let rows = footer.rows(&effort, observed, width, budget, &theme);
             let text = rows
                 .iter()
@@ -432,10 +432,41 @@ mod tests {
                 "Effort ",
                 "requested",
                 "13/",
+                "上下文",
+                " · ",
             ] {
                 assert!(!text.contains(obsolete), "{obsolete}: {text}");
             }
-            assert_eq!(rows.len(), if width >= 48 { 1 } else { 2 });
+            let inset = super::super::ui::design::content_inset(width);
+            let fits = inset + band_width("1% 128k") + 2 + band_width("部署[128k] max")
+                <= usize::from(width);
+            assert_eq!(rows.len(), if fits { 1 } else { 2 });
+            assert!(rows[0].to_string().trim_start().starts_with("1% 128k"));
+            let identity = rows.last().unwrap();
+            assert!(identity.to_string().ends_with("部署[128k] max"), "{text}");
+            assert_eq!(identity.width(), usize::from(width), "{text}");
+        }
+    }
+
+    #[test]
+    fn compact_footer_keeps_identity_at_the_right_edge_across_resizes() {
+        let now = Instant::now();
+        let theme = Theme::from_name("dark");
+        let footer = RequestFooter::new("scnet/SCNet-Max[1m]", ProviderKind::OpenAiChat);
+        let effort = EffortReport::Requested("max".into());
+        for width in [125, 48, 32, 18, 12, 32, 48, 125] {
+            for budget in [1, 2] {
+                let rows = footer.rows(&effort, now, width, budget, &theme);
+                assert!(rows.len() <= budget);
+                assert!(rows.iter().all(|row| row.width() <= usize::from(width)));
+                assert!(rows[0].to_string().trim_start().starts_with("—% 1M"));
+                let last = rows.last().unwrap();
+                assert!(last.to_string().ends_with(" max"), "{width}: {rows:?}");
+                assert_eq!(last.width(), usize::from(width), "{width}: {rows:?}");
+                if width >= 32 {
+                    assert!(last.to_string().ends_with("scnet/SCNet-Max[1m] max"));
+                }
+            }
         }
     }
 
@@ -519,10 +550,13 @@ mod tests {
         ] {
             footer.usage.0.lock().unwrap().used = used;
             let rows = footer.rows(&EffortReport::Auto, now, 100, 1, &theme);
-            assert_eq!(
-                rows[0].to_string().trim(),
-                format!("deployment auto · {expected} 1M")
+            let text = rows[0].to_string();
+            assert!(
+                text.trim_start().starts_with(&format!("{expected} 1M  ")),
+                "{text}"
             );
+            assert!(text.ends_with("deployment auto"), "{text}");
+            assert_eq!(rows[0].width(), 100);
         }
         for capacity in ["0", "—", "not-a-number"] {
             footer.capacity = capacity.into();
@@ -554,10 +588,13 @@ mod tests {
             (EffortReport::Unavailable, "unavailable"),
         ] {
             let rows = footer.rows(&effort, now, 100, 2, &theme);
-            assert_eq!(
-                rows[0].to_string().trim(),
-                format!("模型部署[1m] {expected} · —% 1M")
+            let text = rows[0].to_string();
+            assert!(text.trim_start().starts_with("—% 1M  "), "{text}");
+            assert!(
+                text.ends_with(&format!("模型部署[1m] {expected}")),
+                "{text}"
             );
+            assert_eq!(rows[0].width(), 100);
             for width in 0..=80 {
                 for budget in 0..=2 {
                     let rows = footer.rows(&effort, now, width, budget, &theme);
@@ -709,15 +746,28 @@ impl RequestFooter {
                 format!("{} {effort}", truncate_to_width(&model, model_room))
             }
         };
-        let full = format!("{model} {effort} · {context}");
-        let rows = if band_width(&full) <= room {
-            vec![full]
+        let right_aligned = |text: String| {
+            format!(
+                "{}{text}",
+                " ".repeat(room.saturating_sub(band_width(&text)))
+            )
+        };
+        let rail = |right: String| {
+            let gap = room.saturating_sub(band_width(&context) + band_width(&right));
+            format!("{context}{}{right}", " ".repeat(gap))
+        };
+        let full_identity = format!("{model} {effort}");
+        let rows = if band_width(&context) + 2 + band_width(&full_identity) <= room {
+            vec![rail(full_identity)]
         } else if budget >= 2 {
-            vec![identity(room), truncate_to_width(&context, room)]
+            vec![
+                truncate_to_width(&context, room),
+                right_aligned(identity(room)),
+            ]
         } else {
-            let available = room.saturating_sub(band_width(&context) + 3);
-            if available >= band_width(&effort) {
-                vec![format!("{} · {context}", identity(available))]
+            let available = room.saturating_sub(band_width(&context) + 2);
+            if available > 0 && available >= band_width(&effort) {
+                vec![rail(identity(available))]
             } else {
                 vec![truncate_to_width(&context, room)]
             }

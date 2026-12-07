@@ -30067,9 +30067,13 @@ mod interactive_tests {
             );
             assert!(
                 rows.iter()
-                    .any(|row| { row.trim() == "—% ~200k" || row.ends_with(" · —% ~200k") }),
+                    .any(|row| row.trim_start().starts_with("—% ~200k")),
                 "the compact context indicator must survive every usable width: {rows:?}"
             );
+            let identity_row = &rows[effort.unwrap()];
+            assert!(identity_row.ends_with("Balance high"), "{rows:?}");
+            assert_eq!(band_width(identity_row), usize::from(width), "{rows:?}");
+            assert!(!rows.iter().any(|row| row.contains("上下文")), "{rows:?}");
             if width == 22 {
                 assert!(
                     rows.iter().any(|row| row.contains("Balance high")),
@@ -36002,7 +36006,9 @@ mod interactive_tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(rows.contains("model auto"), "{rows}");
-        assert_eq!(rows.trim(), "model auto · 1% ~200k", "{rows}");
+        assert!(rows.trim_start().starts_with("1% ~200k  "), "{rows}");
+        assert!(rows.ends_with("model auto"), "{rows}");
+        assert_eq!(band_width(&rows), 80, "{rows}");
         for removed in ["Model ", "Output avg", "Effort ", "Context 13/"] {
             assert!(!rows.contains(removed), "{rows}");
         }

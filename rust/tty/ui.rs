@@ -4664,7 +4664,13 @@ mod first_run_tests {
         let rows = plain_rows(&render(&state, 100, now).buffer);
         let text = rows.join("\n");
         assert!(text.contains("Getting started"), "{text}");
-        assert!(text.contains("Balance auto · —%"), "{text}");
+        let footer = rows
+            .iter()
+            .find(|row| row.ends_with("Balance auto"))
+            .unwrap();
+        assert!(footer.trim_start().starts_with("—%"), "{text}");
+        assert_eq!(Span::raw(footer.as_str()).width(), 100);
+        assert!(!footer.contains("上下文"), "{text}");
         assert!(!text.contains("No credential configured"), "{text}");
         assert!(
             rows.iter()
