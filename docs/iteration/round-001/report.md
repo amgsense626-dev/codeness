@@ -22,6 +22,14 @@ No model requests or acceptance commands from input records were executed by the
 - R001-T03: conservative background registration timeout implemented in lifecycle.rs (213 insertions, 10 deletions), including late-publication terminal-state preservation. Independent code review PASS. Developer's focused test hit the same iteration.rs compile blocker; main sequential post-repair run pending. No executable acceptance claimed yet.
 - R001-T04: durable bounded iteration bookkeeping library, minimal library export and filesystem tests. Latest library iteration gate: 12 passed, zero failed (b3itwhh5a); independent read-only review found no concrete introduced bug. TaskStore/lifecycle stages of the sequential command remain pending. This is NOT a wired autonomous worker or CLI.
 
+## PR handoff — latest executable results
+
+On explicit request to create a ready-for-review PR, session-owned changes were committed as `6a2f98e` and pushed to `codex/codenness-round7`. Pre-existing dirty source/tests and untracked quality-comparison scripts were excluded; the local-only file_tools.rs formatting fix is also excluded. Earlier no-commit/no-push statements describe the prior checkpoints, not this handoff.
+
+Sequential post-repair validation completed: iteration library **12 passed / 0 failed**; TaskStore **53 passed / 0 failed**; lifecycle **64 passed / 2 failed**. Lifecycle failures are `graceful_restore_writer_respects_armed_and_title_gates` (terminal-output mismatch) and `worktree_symlinks_configured_directories` (Windows symlink privilege error 1314, then missing path). This is not a green full-suite result. These latest results supersede pending/compile-blocked entries below; broader failure attribution and integration tests remain incomplete.
+
+The working-tree global formatting PASS included an excluded file_tools.rs line-wrap; it is not proof that the PR-only snapshot passes global formatting. Python repair results concern excluded pre-existing scripts, not PR-delivered files.
+
 ## Validation baseline
 
 | Gate | Observed result |
