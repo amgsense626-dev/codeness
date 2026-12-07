@@ -83,5 +83,8 @@ pub mod qr;
 /// Lightweight runtime state and task tracking.
 pub mod runtime;
 
+/// Durable bookkeeping for explicitly managed iteration runs.
+pub mod iteration;
+
 /// Word list utilities (random word generation, dictionaries).
 pub mod words;

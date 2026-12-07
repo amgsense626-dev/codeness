@@ -600,33 +600,30 @@ impl TaskStore {
     /// `blockTask` — record `from blocks to` on both sides. `false` when either
     /// task is missing.
     pub fn block(&self, from: &str, to: &str) -> Result<bool> {
-        let Some((_, from_task)) = self.get(from) else {
+        if self.get(from).is_none() || self.get(to).is_none() {
             return Ok(false);
-        };
-        let Some((_, to_task)) = self.get(to) else {
-            return Ok(false);
-        };
-        if !from_task.blocks.iter().any(|id| id == to) {
-            let mut blocks = from_task.blocks.clone();
-            blocks.push(to.to_owned());
-            self.update(
-                from,
-                &TaskPatch {
-                    blocks: Some(blocks),
-                    ..Default::default()
-                },
-            )?;
         }
-        if !to_task.blocked_by.iter().any(|id| id == from) {
-            let mut blocked_by = to_task.blocked_by.clone();
-            blocked_by.push(from.to_owned());
-            self.update(
-                to,
-                &TaskPatch {
-                    blocked_by: Some(blocked_by),
-                    ..Default::default()
-                },
-            )?;
+        #[cfg(test)]
+        tests::before_block_lock();
+        // Merge each addition under the same sidecar lock update() uses; a
+        // replacement vector built before locking can discard another edge.
+        // Hold only one task lock at a time, preserving the existing lock
+        // ordering and allowing reciprocal edges and self-edges without a
+        // nested acquisition. As before, the two writes are not a transaction.
+        for (task_id, other_id, outgoing) in [(from, to, true), (to, from, false)] {
+            let _lock = FileLock::acquire(self.task_path(task_id).with_extension("json.lock"))?;
+            let Some((_, mut task)) = self.get(task_id) else {
+                return Ok(false);
+            };
+            let edges = if outgoing {
+                &mut task.blocks
+            } else {
+                &mut task.blocked_by
+            };
+            if !edges.iter().any(|id| id == other_id) {
+                edges.push(other_id.to_owned());
+                self.write_task(task_id, &task)?;
+            }
         }
         Ok(true)
     }
@@ -2261,6 +2258,128 @@ mod tests {
         // but the tool reports the field as updated).
         assert!(store.block("2", "ghost").unwrap() == false);
         assert!(store.block("2", "3").unwrap());
+    }
+
+    thread_local! {
+        // One-shot and thread-local so unrelated tests never share a gate. Run
+        // after block's existence checks, but before it takes any task lock.
+        static BEFORE_BLOCK_LOCK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            std::cell::RefCell::new(None);
+    }
+
+    pub(super) fn before_block_lock() {
+        let hook = BEFORE_BLOCK_LOCK.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    fn race_blocks(store: &TaskStore, edges: &[(&str, &str)]) {
+        let gate = Arc::new(std::sync::Barrier::new(edges.len()));
+        thread::scope(|scope| {
+            let handles: Vec<_> = edges
+                .iter()
+                .map(|&(from, to)| {
+                    let gate = gate.clone();
+                    scope.spawn(move || {
+                        BEFORE_BLOCK_LOCK.with(|slot| {
+                            *slot.borrow_mut() = Some(Box::new(move || {
+                                gate.wait();
+                            }));
+                        });
+                        store.block(from, to)
+                    })
+                })
+                .collect();
+            for handle in handles {
+                assert!(handle.join().unwrap().unwrap());
+            }
+        });
+    }
+
+    #[test]
+    fn concurrent_block_additions_preserve_all_outgoing_edges() {
+        let _guard = io_guard();
+        let (_dir, store) = fixture();
+        for _ in 0..3 {
+            store.create(&TaskData::default()).unwrap();
+        }
+        // Both calls finish their pre-lock reads before either can write. The
+        // old implementation then overwrote one snapshot of task 1 with the
+        // other, deterministically losing an edge despite both returning true.
+        race_blocks(&store, &[("1", "2"), ("1", "3")]);
+        let mut blocks = store.get("1").unwrap().1.blocks;
+        blocks.sort();
+        assert_eq!(blocks, ["2", "3"]);
+        assert_eq!(store.get("2").unwrap().1.blocked_by, ["1"]);
+        assert_eq!(store.get("3").unwrap().1.blocked_by, ["1"]);
+    }
+
+    #[test]
+    fn concurrent_block_additions_preserve_all_incoming_edges() {
+        let _guard = io_guard();
+        let (_dir, store) = fixture();
+        for _ in 0..3 {
+            store.create(&TaskData::default()).unwrap();
+        }
+        race_blocks(&store, &[("1", "3"), ("2", "3")]);
+        let mut blocked_by = store.get("3").unwrap().1.blocked_by;
+        blocked_by.sort();
+        assert_eq!(blocked_by, ["1", "2"]);
+        assert_eq!(store.get("1").unwrap().1.blocks, ["3"]);
+        assert_eq!(store.get("2").unwrap().1.blocks, ["3"]);
+    }
+
+    #[test]
+    fn concurrent_duplicate_blocks_are_idempotent() {
+        let _guard = io_guard();
+        let (_dir, store) = fixture();
+        for _ in 0..2 {
+            store.create(&TaskData::default()).unwrap();
+        }
+        race_blocks(&store, &[("1", "2"), ("1", "2")]);
+        assert_eq!(store.get("1").unwrap().1.blocks, ["2"]);
+        assert_eq!(store.get("2").unwrap().1.blocked_by, ["1"]);
+    }
+
+    #[test]
+    fn concurrent_reciprocal_blocks_keep_cycles_compatible() {
+        let _guard = io_guard();
+        let (_dir, store) = fixture();
+        for _ in 0..2 {
+            store.create(&TaskData::default()).unwrap();
+        }
+        race_blocks(&store, &[("1", "2"), ("2", "1")]);
+        for (id, other) in [("1", "2"), ("2", "1")] {
+            let task = store.get(id).unwrap().1;
+            assert_eq!(task.blocks, [other]);
+            assert_eq!(task.blocked_by, [other]);
+        }
+    }
+
+    #[test]
+    fn concurrent_self_blocks_keep_both_fields_without_duplicates() {
+        let _guard = io_guard();
+        let (_dir, store) = fixture();
+        let expected = TaskData {
+            subject: "Keep this subject".into(),
+            owner: Some("worker".into()),
+            status: TaskStatus::InProgress,
+            metadata: Some(json!({"keep": true}).as_object().unwrap().clone()),
+            blocks: vec!["1".into()],
+            blocked_by: vec!["1".into()],
+            ..Default::default()
+        };
+        store
+            .create(&TaskData {
+                blocks: Vec::new(),
+                blocked_by: Vec::new(),
+                ..expected.clone()
+            })
+            .unwrap();
+        race_blocks(&store, &[("1", "1"), ("1", "1")]);
+        assert!(store.block("1", "1").unwrap());
+        assert_eq!(store.get("1").unwrap().1, expected);
     }
 
     #[test]
