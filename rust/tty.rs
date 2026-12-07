@@ -821,10 +821,31 @@ fn read_composer_event() -> io::Result<crossterm::event::Event> {
     crossterm::event::read()
 }
 
+fn take_composer_notice() -> Option<&'static str> {
+    #[cfg(windows)]
+    {
+        native_clipboard_paste::take_notice()
+    }
+    #[cfg(not(windows))]
+    None
+}
+
+fn apply_composer_notice(status: &mut Option<String>, notice: Option<&str>) {
+    if let Some(notice) = notice {
+        *status = Some(notice.to_owned());
+    }
+}
+
+fn prepare_composer_handoff() {
+    #[cfg(windows)]
+    native_clipboard_paste::prepare_handoff();
+}
+
 #[cfg(windows)]
 mod native_clipboard_paste {
     use super::*;
     use crossterm::event::{Event, KeyEventKind};
+    use image_paste::ClipboardTextRead;
     use std::ffi::c_void;
 
     #[repr(C)]
@@ -920,7 +941,9 @@ mod native_clipboard_paste {
     #[derive(Default)]
     struct ComposerInput {
         ready: Option<Event>,
+        notice: Option<&'static str>,
         paste: Option<PendingPaste>,
+        clipboard_retry: ClipboardRetry,
         alt_code: PendingPaste,
     }
 
@@ -935,6 +958,21 @@ mod native_clipboard_paste {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .ready
             .take()
+    }
+
+    pub(super) fn take_notice() -> Option<&'static str> {
+        composer_input()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .notice
+            .take()
+    }
+
+    pub(super) fn prepare_handoff() {
+        let mut input = composer_input()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        mark_handoff(&mut input);
     }
 
     /// Some local console hosts encode pasted text as scan-zero records. Check
@@ -962,13 +1000,40 @@ mod native_clipboard_paste {
                 input.ready = Some(event);
                 return Ok(true);
             }
-            if let Some(event) = queued_paste(
-                &mut input.paste,
-                || image_paste::Win32Clipboard::new().read_text(),
+            let ComposerInput {
+                paste,
+                clipboard_retry,
+                ..
+            } = &mut *input;
+            match queued_paste_with_retry(
+                paste,
+                clipboard_retry,
+                || image_paste::Win32Clipboard::new().try_read_text(),
                 &mut queue,
+                Instant::now(),
             )? {
-                input.ready = Some(event);
-                return Ok(true);
+                NativePasteRead::Ready(event, notice) => {
+                    input.ready = Some(event);
+                    input.notice = notice;
+                    return Ok(true);
+                }
+                NativePasteRead::RetryAfter(delay) => {
+                    // The retained head keeps the console handle signaled.
+                    // Waiting on that handle here would spin, and crossterm
+                    // must not consume the head while classification is pending.
+                    let remaining = deadline
+                        .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+                        .unwrap_or(timeout);
+                    if remaining.is_zero() {
+                        return Ok(false);
+                    }
+                    std::thread::sleep(delay.min(remaining));
+                    if remaining <= delay {
+                        return Ok(false);
+                    }
+                    continue;
+                }
+                NativePasteRead::Fallthrough => {}
             }
             // This pair owns crossterm's prefetched event. Never associate a
             // guessed raw record with it: modifiers, mouse records and UTF-16
@@ -982,6 +1047,7 @@ mod native_clipboard_paste {
                     // a real boundary. In particular, never swallow Enter from
                     // another surface's already-prefetched crossterm event.
                     input.paste = None;
+                    input.clipboard_retry = ClipboardRetry::default();
                 }
                 input.ready = Some(event);
                 return Ok(true);
@@ -1201,6 +1267,140 @@ mod native_clipboard_paste {
             && record.key.modifiers & 0x1f == 0
             && record.key.repeat <= 1
             && (record.key.character != 0 || matches!(record.key.virtual_key, 9 | 13))
+    }
+
+    const CLIPBOARD_RETRY_INTERVAL: Duration = Duration::from_millis(15);
+    const CLIPBOARD_RETRY_BUDGET: Duration = Duration::from_millis(75);
+    const CLIPBOARD_MAX_READS: u8 = 4;
+    const CLIPBOARD_RECOVERY_NOTICE: &str = "Clipboard read failed; input kept in draft, not sent.";
+
+    struct ClipboardWait {
+        first: InputRecord,
+        reads: u8,
+        started: Instant,
+        next_try: Instant,
+    }
+
+    #[derive(Default)]
+    struct ClipboardRetry {
+        waiting: Option<ClipboardWait>,
+        recovering: bool,
+    }
+
+    fn mark_handoff(input: &mut ComposerInput) {
+        if input.clipboard_retry.waiting.take().is_some() {
+            // A modal reads crossterm directly and may consume a prefix before
+            // returning the keyboard. Its new queue head is not evidence that
+            // the synthetic run ended. Preserve its tail as diagnosed draft
+            // text, even if the queue is empty until a later CR arrives. This
+            // does not identify or undo any input consumed by the modal itself.
+            input.paste.get_or_insert_with(PendingPaste::default);
+            input.clipboard_retry.recovering = true;
+        }
+    }
+
+    #[derive(Debug)]
+    enum NativePasteRead {
+        Ready(Event, Option<&'static str>),
+        RetryAfter(Duration),
+        Fallthrough,
+    }
+
+    fn read_pending_paste(
+        pending: &mut Option<PendingPaste>,
+        retry: &mut ClipboardRetry,
+        queue: &mut impl NativeInputQueue,
+    ) -> io::Result<NativePasteRead> {
+        let notice = retry.recovering.then_some(CLIPBOARD_RECOVERY_NOTICE);
+        let event = queued_paste(pending, || None, queue)?;
+        if pending.is_none() {
+            retry.recovering = false;
+        }
+        Ok(event.map_or(NativePasteRead::Fallthrough, |event| {
+            NativePasteRead::Ready(event, notice)
+        }))
+    }
+
+    fn recover_unclassified_input(
+        pending: &mut Option<PendingPaste>,
+        retry: &mut ClipboardRetry,
+        queue: &mut impl NativeInputQueue,
+    ) -> io::Result<NativePasteRead> {
+        retry.waiting = None;
+        retry.recovering = true;
+        *pending = Some(PendingPaste::default());
+        // This is explicitly failed classification, not proof of a paste.
+        // Reuse the text decoder to preserve an editable draft with a visible
+        // diagnostic. Only a later physical key may reach the Submit mapping.
+        read_pending_paste(pending, retry, queue)
+    }
+
+    fn queued_paste_with_retry(
+        pending: &mut Option<PendingPaste>,
+        retry: &mut ClipboardRetry,
+        clipboard_text: impl FnOnce() -> ClipboardTextRead,
+        queue: &mut impl NativeInputQueue,
+        now: Instant,
+    ) -> io::Result<NativePasteRead> {
+        if pending.is_some() {
+            return read_pending_paste(pending, retry, queue);
+        }
+        let Some(first) = queue.peek(1).and_then(|records| records.first().copied()) else {
+            return Ok(NativePasteRead::Fallthrough);
+        };
+        if !synthetic(&first) || first.key.down == 0 {
+            retry.waiting = None;
+            return Ok(NativePasteRead::Fallthrough);
+        }
+        if let Some(waiting) = retry.waiting.as_ref() {
+            // Another console owner may have consumed the retained head during
+            // a modal handoff. Do not attach its provenance to a different key.
+            if waiting.first != first {
+                retry.waiting = None;
+            } else if now.saturating_duration_since(waiting.started) >= CLIPBOARD_RETRY_BUDGET
+                || waiting.reads >= CLIPBOARD_MAX_READS
+            {
+                return recover_unclassified_input(pending, retry, queue);
+            } else if now < waiting.next_try {
+                return Ok(NativePasteRead::RetryAfter(waiting.next_try - now));
+            }
+        }
+        match clipboard_text() {
+            ClipboardTextRead::Text(text)
+                if PendingPaste::begins_with(&text, record_character(&first)) =>
+            {
+                retry.waiting = None;
+                let event = queued_paste(pending, || Some(text), queue)?;
+                Ok(event.map_or(NativePasteRead::Fallthrough, |event| {
+                    NativePasteRead::Ready(event, None)
+                }))
+            }
+            ClipboardTextRead::Unavailable => {
+                let waiting = retry.waiting.get_or_insert(ClipboardWait {
+                    first,
+                    reads: 0,
+                    started: now,
+                    next_try: now,
+                });
+                waiting.reads += 1;
+                if waiting.reads >= CLIPBOARD_MAX_READS {
+                    return recover_unclassified_input(pending, retry, queue);
+                }
+                waiting.next_try = now + CLIPBOARD_RETRY_INTERVAL;
+                Ok(NativePasteRead::RetryAfter(CLIPBOARD_RETRY_INTERVAL))
+            }
+            ClipboardTextRead::NoText | ClipboardTextRead::Text(_) => {
+                if retry.waiting.is_some() {
+                    // After a failed read, a changed/empty snapshot cannot
+                    // safely restore the lost classification of the queued run.
+                    recover_unclassified_input(pending, retry, queue)
+                } else {
+                    // Readable empty/image-only or nonmatching clipboards are
+                    // normal input: no delay, warning, or scan-zero Enter rule.
+                    Ok(NativePasteRead::Fallthrough)
+                }
+            }
+        }
     }
 
     #[cfg(test)]
@@ -1442,6 +1642,449 @@ mod native_clipboard_paste {
                     ..Default::default()
                 },
             }
+        }
+
+        #[test]
+        fn first_clipboard_unavailable_retains_the_head_until_retry_recovers() {
+            let now = Instant::now();
+            let mut pending = None;
+            let mut retry = ClipboardRetry::default();
+            let records = native_records("abc\r\n");
+            let mut queue = FixtureQueue {
+                records: records.clone(),
+            };
+            assert!(matches!(
+                queued_paste_with_retry(
+                    &mut pending,
+                    &mut retry,
+                    || ClipboardTextRead::Unavailable,
+                    &mut queue,
+                    now
+                )
+                .unwrap(),
+                NativePasteRead::RetryAfter(CLIPBOARD_RETRY_INTERVAL)
+            ));
+            assert_eq!(
+                queue.records, records,
+                "first synthetic character was consumed"
+            );
+            assert!(matches!(
+                queued_paste_with_retry(
+                    &mut pending,
+                    &mut retry,
+                    || panic!("clipboard reread before backoff"),
+                    &mut queue,
+                    now + Duration::from_millis(1),
+                )
+                .unwrap(),
+                NativePasteRead::RetryAfter(_)
+            ));
+            assert_eq!(queue.records, records);
+            assert!(matches!(
+                queued_paste_with_retry(
+                    &mut pending, &mut retry, || ClipboardTextRead::Text("abc\r\n".to_owned()),
+                    &mut queue, now + CLIPBOARD_RETRY_INTERVAL,
+                ).unwrap(),
+                NativePasteRead::Ready(Event::Paste(ref text), None) if text == "abc\n"
+            ));
+            assert!(queue.records.is_empty());
+            assert!(retry.waiting.is_none());
+        }
+
+        #[test]
+        fn clipboard_retry_budget_keeps_idle_draft_editable_and_reports_the_failure() {
+            let now = Instant::now();
+            let mut pending = None;
+            let mut retry = ClipboardRetry::default();
+            let mut queue = FixtureQueue {
+                records: native_records("abc\r\n"),
+            };
+            let mut reads = 0;
+            let mut result = NativePasteRead::Fallthrough;
+            for attempt in 0..CLIPBOARD_MAX_READS {
+                result = queued_paste_with_retry(
+                    &mut pending,
+                    &mut retry,
+                    || {
+                        reads += 1;
+                        ClipboardTextRead::Unavailable
+                    },
+                    &mut queue,
+                    now + CLIPBOARD_RETRY_INTERVAL * u32::from(attempt),
+                )
+                .unwrap();
+            }
+            assert_eq!(reads, CLIPBOARD_MAX_READS);
+            let NativePasteRead::Ready(Event::Paste(text), notice) = result else {
+                panic!("retry budget did not preserve text: {result:?}");
+            };
+            let mut state = InteractiveState::with_history(
+                HistoryStore::in_memory("clipboard-retry-idle", None),
+                (80, 30),
+            );
+            assert_eq!(
+                state.apply(InputEvent::Paste(text), now),
+                InteractiveOutcome::Redraw
+            );
+            apply_composer_notice(&mut state.status, notice);
+            assert_eq!(state.input.text(), "abc\n");
+            assert_eq!(state.status.as_deref(), Some(CLIPBOARD_RECOVERY_NOTICE));
+            assert_eq!(
+                state.apply(InputEvent::Char('!'), now),
+                InteractiveOutcome::Redraw
+            );
+            queue.records.push(physical_enter());
+            assert!(matches!(
+                queued_paste_with_retry(
+                    &mut pending,
+                    &mut retry,
+                    || panic!("physical Enter read clipboard"),
+                    &mut queue,
+                    now,
+                )
+                .unwrap(),
+                NativePasteRead::Fallthrough
+            ));
+            assert_eq!(queue.records, [physical_enter()]);
+            assert!(!retry.recovering);
+            let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(
+                state.apply(state.map_key(&enter), now),
+                InteractiveOutcome::Submit("abc\n!".to_owned())
+            );
+        }
+
+        #[test]
+        fn clipboard_retry_deadline_recovers_without_another_read() {
+            let now = Instant::now();
+            let mut pending = None;
+            let mut retry = ClipboardRetry::default();
+            let mut queue = FixtureQueue {
+                records: native_records("abc\r\n"),
+            };
+            queued_paste_with_retry(
+                &mut pending,
+                &mut retry,
+                || ClipboardTextRead::Unavailable,
+                &mut queue,
+                now,
+            )
+            .unwrap();
+            assert!(matches!(
+                queued_paste_with_retry(
+                    &mut pending, &mut retry, || panic!("read after retry deadline"),
+                    &mut queue, now + CLIPBOARD_RETRY_BUDGET,
+                ).unwrap(),
+                NativePasteRead::Ready(Event::Paste(ref text), Some(CLIPBOARD_RECOVERY_NOTICE)) if text == "abc\n"
+            ));
+        }
+
+        #[test]
+        fn readable_no_text_or_nonmatching_clipboard_never_delays_scan_zero_enter() {
+            for snapshot in [
+                ClipboardTextRead::NoText,
+                ClipboardTextRead::Text(String::new()),
+                ClipboardTextRead::Text("ordinary clipboard".to_owned()),
+                ClipboardTextRead::Text("another\nclipboard".to_owned()),
+            ] {
+                let mut pending = None;
+                let mut retry = ClipboardRetry::default();
+                let records = native_records("\r");
+                let mut queue = FixtureQueue {
+                    records: records.clone(),
+                };
+                assert!(matches!(
+                    queued_paste_with_retry(
+                        &mut pending,
+                        &mut retry,
+                        || snapshot,
+                        &mut queue,
+                        Instant::now()
+                    )
+                    .unwrap(),
+                    NativePasteRead::Fallthrough
+                ));
+                assert_eq!(queue.records, records);
+                assert!(retry.waiting.is_none());
+                assert!(!retry.recovering);
+            }
+            let mut queue = FixtureQueue {
+                records: vec![physical_enter()],
+            };
+            assert!(matches!(
+                queued_paste_with_retry(
+                    &mut None,
+                    &mut ClipboardRetry::default(),
+                    || panic!("physical Enter consulted clipboard"),
+                    &mut queue,
+                    Instant::now(),
+                )
+                .unwrap(),
+                NativePasteRead::Fallthrough
+            ));
+            assert_eq!(queue.records, [physical_enter()]);
+        }
+
+        #[test]
+        fn changed_clipboard_after_unavailability_never_releases_synthetic_newline() {
+            for snapshot in [
+                ClipboardTextRead::NoText,
+                ClipboardTextRead::Text("changed\n".to_owned()),
+            ] {
+                let now = Instant::now();
+                let mut pending = None;
+                let mut retry = ClipboardRetry::default();
+                let mut queue = FixtureQueue {
+                    records: native_records("abc\r\n"),
+                };
+                queued_paste_with_retry(
+                    &mut pending,
+                    &mut retry,
+                    || ClipboardTextRead::Unavailable,
+                    &mut queue,
+                    now,
+                )
+                .unwrap();
+                assert!(matches!(
+                    queued_paste_with_retry(
+                        &mut pending, &mut retry, || snapshot, &mut queue, now + CLIPBOARD_RETRY_INTERVAL,
+                    ).unwrap(),
+                    NativePasteRead::Ready(Event::Paste(ref text), Some(CLIPBOARD_RECOVERY_NOTICE)) if text == "abc\n"
+                ));
+                assert!(queue.records.is_empty());
+            }
+        }
+
+        #[test]
+        fn unclassified_recovery_preserves_single_record_crlf_and_surrogates_across_resize() {
+            let now = Instant::now();
+            let records = native_records("甲👩‍💻\r\n尾\r\n");
+            let mut pending = None;
+            let mut retry = ClipboardRetry::default();
+            let mut queue = FixtureQueue {
+                records: vec![records[0]],
+            };
+            queued_paste_with_retry(
+                &mut pending,
+                &mut retry,
+                || ClipboardTextRead::Unavailable,
+                &mut queue,
+                now,
+            )
+            .unwrap();
+            let NativePasteRead::Ready(Event::Paste(mut output), _) = queued_paste_with_retry(
+                &mut pending,
+                &mut retry,
+                || panic!("deadline performed a read"),
+                &mut queue,
+                now + CLIPBOARD_RETRY_BUDGET,
+            )
+            .unwrap() else {
+                panic!("first recovery record missing")
+            };
+            for record in &records[1..] {
+                let resize = InputRecord {
+                    kind: 4,
+                    ..Default::default()
+                };
+                queue.records.push(resize);
+                assert!(matches!(
+                    queued_paste_with_retry(
+                        &mut pending,
+                        &mut retry,
+                        || panic!("recovery reread clipboard"),
+                        &mut queue,
+                        now,
+                    )
+                    .unwrap(),
+                    NativePasteRead::Fallthrough
+                ));
+                assert_eq!(queue.records, [resize]);
+                queue.consume(1).unwrap(); // crossterm delivers the non-key event.
+                queue.records.push(*record);
+                let NativePasteRead::Ready(Event::Paste(chunk), Some(CLIPBOARD_RECOVERY_NOTICE)) =
+                    queued_paste_with_retry(
+                        &mut pending,
+                        &mut retry,
+                        || panic!("recovery reread clipboard"),
+                        &mut queue,
+                        now,
+                    )
+                    .unwrap()
+                else {
+                    panic!("single record escaped recovery")
+                };
+                output.push_str(&chunk);
+            }
+            assert_eq!(output, "甲👩‍💻\n尾\n");
+            queue.records.push(physical_enter());
+            assert!(matches!(
+                queued_paste_with_retry(
+                    &mut pending,
+                    &mut retry,
+                    || panic!("physical Enter read clipboard"),
+                    &mut queue,
+                    now
+                )
+                .unwrap(),
+                NativePasteRead::Fallthrough
+            ));
+            assert_eq!(queue.records, [physical_enter()]);
+        }
+
+        #[test]
+        fn unclassified_recovery_drains_large_payload_in_bounded_batches() {
+            let now = Instant::now();
+            let text = format!("{}\r\n", "x".repeat(5000));
+            let mut pending = None;
+            let mut retry = ClipboardRetry::default();
+            let mut queue = FixtureQueue {
+                records: native_records(&text),
+            };
+            queued_paste_with_retry(
+                &mut pending,
+                &mut retry,
+                || ClipboardTextRead::Unavailable,
+                &mut queue,
+                now,
+            )
+            .unwrap();
+            let mut output = String::new();
+            while !queue.records.is_empty() {
+                let before = queue.records.len();
+                let NativePasteRead::Ready(Event::Paste(chunk), Some(CLIPBOARD_RECOVERY_NOTICE)) =
+                    queued_paste_with_retry(
+                        &mut pending,
+                        &mut retry,
+                        || panic!("exhausted budget reread clipboard"),
+                        &mut queue,
+                        now + CLIPBOARD_RETRY_BUDGET,
+                    )
+                    .unwrap()
+                else {
+                    panic!("recovery failed to make bounded progress")
+                };
+                assert!((1..=4096).contains(&(before - queue.records.len())));
+                output.push_str(&chunk);
+            }
+            assert_eq!(output, format!("{}\n", "x".repeat(5000)));
+        }
+
+        #[test]
+        fn modal_handoff_preserves_unresolved_run_after_a_consumed_prefix_or_keyup_head() {
+            for consumed_by_modal in 0..=2 {
+                let now = Instant::now();
+                let mut input = ComposerInput::default();
+                let mut queue = FixtureQueue {
+                    records: native_records("1\r\n"),
+                };
+                assert!(matches!(
+                    queued_paste_with_retry(
+                        &mut input.paste,
+                        &mut input.clipboard_retry,
+                        || ClipboardTextRead::Unavailable,
+                        &mut queue,
+                        now,
+                    )
+                    .unwrap(),
+                    NativePasteRead::RetryAfter(_)
+                ));
+                mark_handoff(&mut input); // after the reader joined, before modal read.
+                mark_handoff(&mut input); // nested/idempotent handoff keeps decoder.
+                queue.consume(consumed_by_modal).unwrap();
+                assert!(matches!(
+                    queued_paste_with_retry(
+                        &mut input.paste, &mut input.clipboard_retry,
+                        || panic!("resumed tail consulted changed clipboard"), &mut queue, now,
+                    ).unwrap(),
+                    NativePasteRead::Ready(Event::Paste(ref text), Some(CLIPBOARD_RECOVERY_NOTICE))
+                        if text == if consumed_by_modal == 0 { "1\n" } else { "\n" }
+                ));
+                assert!(queue.records.is_empty());
+                queue.records.push(physical_enter());
+                assert!(matches!(
+                    queued_paste_with_retry(
+                        &mut input.paste,
+                        &mut input.clipboard_retry,
+                        || panic!("physical Enter read clipboard"),
+                        &mut queue,
+                        now,
+                    )
+                    .unwrap(),
+                    NativePasteRead::Fallthrough
+                ));
+                assert_eq!(queue.records, [physical_enter()]);
+                assert!(input.paste.is_none());
+                assert!(!input.clipboard_retry.recovering);
+                assert_eq!(
+                    map_key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+                    InputEvent::Submit
+                );
+            }
+        }
+
+        #[test]
+        fn modal_handoff_keeps_recovery_across_an_empty_queue_and_late_crlf() {
+            let now = Instant::now();
+            let mut input = ComposerInput::default();
+            let mut queue = FixtureQueue {
+                records: native_records("1"),
+            };
+            queued_paste_with_retry(
+                &mut input.paste,
+                &mut input.clipboard_retry,
+                || ClipboardTextRead::Unavailable,
+                &mut queue,
+                now,
+            )
+            .unwrap();
+            mark_handoff(&mut input);
+            queue.consume(queue.records.len()).unwrap(); // modal took its quick numeric answer.
+            assert!(matches!(
+                queued_paste_with_retry(
+                    &mut input.paste,
+                    &mut input.clipboard_retry,
+                    || panic!("empty queue read clipboard"),
+                    &mut queue,
+                    now,
+                )
+                .unwrap(),
+                NativePasteRead::Fallthrough
+            ));
+            assert!(input.clipboard_retry.recovering);
+            mark_handoff(&mut input);
+            queue.records.extend(native_records("\r\n"));
+            assert!(matches!(
+                queued_paste_with_retry(
+                    &mut input.paste, &mut input.clipboard_retry,
+                    || panic!("late CRLF read clipboard"), &mut queue, now,
+                ).unwrap(),
+                NativePasteRead::Ready(Event::Paste(ref text), Some(CLIPBOARD_RECOVERY_NOTICE)) if text == "\n"
+            ));
+            assert!(queue.records.is_empty());
+        }
+
+        #[test]
+        fn modal_handoff_without_waiting_preserves_ready_notice_and_existing_decoder() {
+            let mut input = ComposerInput::default();
+            mark_handoff(&mut input);
+            assert!(input.paste.is_none());
+            assert!(!input.clipboard_retry.recovering);
+            input.ready = Some(Event::Paste("held draft".to_owned()));
+            input.notice = Some(CLIPBOARD_RECOVERY_NOTICE);
+            input.paste = Some(PendingPaste {
+                carriage_return: true,
+                high_surrogate: Some(0xd83d),
+            });
+            input.clipboard_retry.recovering = true;
+            mark_handoff(&mut input);
+            mark_handoff(&mut input);
+            assert_eq!(input.ready, Some(Event::Paste("held draft".to_owned())));
+            assert_eq!(input.notice, Some(CLIPBOARD_RECOVERY_NOTICE));
+            let decoder = input.paste.as_ref().unwrap();
+            assert!(decoder.carriage_return);
+            assert_eq!(decoder.high_surrogate, Some(0xd83d));
+            assert!(input.clipboard_retry.recovering);
         }
 
         fn drain_native_pastes(
@@ -25507,6 +26150,7 @@ fn run_tui(
                             )));
                         }
                     }
+                    apply_composer_notice(&mut state.status, take_composer_notice());
                 }
                 Event::Mouse(mouse) => {
                     if let Some(keystroke) = keybindings::keystroke_from_mouse(&mouse) {

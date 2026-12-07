@@ -333,6 +333,23 @@ impl BusyKeyboard {
         }
     }
 
+    fn pump_event_with_notice(
+        &mut self,
+        event: Event,
+        task_live: bool,
+        notice: Option<&str>,
+    ) -> Option<BusyKeyAction> {
+        let action = self.pump_event(event, task_live);
+        if notice.is_some() {
+            // Paste insertion clears status. Apply the broker's failed-read
+            // notice afterwards so the draft paint and busy-to-idle fold keep it.
+            super::apply_composer_notice(&mut self.status, notice);
+            Some(self.bump())
+        } else {
+            action
+        }
+    }
+
     fn pump_event(&mut self, event: Event, task_live: bool) -> Option<BusyKeyAction> {
         let input = match event {
             Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
@@ -1006,6 +1023,10 @@ impl DialogPause {
             stop_and_join()?;
             *resume_pending = true;
         }
+        // The next owner may read crossterm directly. Preserve any unresolved
+        // synthetic run before that owner can consume its prefix; a later tail
+        // must return to the composer as editable text, never an Enter submit.
+        super::prepare_composer_handoff();
         Ok(Self {
             _session_paint: session_paint,
             resume_pending: &RESUME_PENDING,
@@ -1068,6 +1089,7 @@ fn pump_loop() {
         let Ok(ev) = super::read_composer_event() else {
             return;
         };
+        let notice = super::take_composer_notice();
         let live = turn_is_live();
         let handled = with_keyboard(|kb| {
             // Keep the same binding/multiline mapping as pump_event. Only
@@ -1091,7 +1113,7 @@ fn pump_loop() {
                 }
                 _ => None,
             };
-            (kb.pump_event(ev, live), input)
+            (kb.pump_event_with_notice(ev, live, notice), input)
         });
         if let Some((Some(action), input)) = handled {
             // The follow paint can acquire the band lock; release the busy
@@ -1322,6 +1344,59 @@ mod tests {
     fn keyboard() -> (BusyKeyboard, TurnQueue) {
         let queue = TurnQueue::new();
         (BusyKeyboard::new(queue.clone()), queue)
+    }
+
+    #[test]
+    fn clipboard_failure_notice_preserves_busy_draft_and_survives_the_idle_fold() {
+        const NOTICE: &str = "Clipboard read failed; input kept in draft, not sent.";
+        let (mut kb, queue) = keyboard();
+        assert_eq!(
+            kb.pump_event_with_notice(Event::Paste("abc\n".into()), true, Some(NOTICE)),
+            Some(BusyKeyAction::Redraw)
+        );
+        assert_eq!(kb.input.text(), "abc\n");
+        assert!(queued_texts(&queue).is_empty());
+        assert_eq!(kb.status.as_deref(), Some(NOTICE));
+        assert!(
+            kb.draft_snapshot()
+                .rows(80)
+                .iter()
+                .any(|row| row.contains(NOTICE))
+        );
+        let mut state = InteractiveState::with_history(
+            super::super::HistoryStore::in_memory("clipboard-retry-busy", None),
+            (80, 30),
+        );
+        apply_fold(&mut state, kb.into_fold());
+        assert_eq!(state.input.text(), "abc\n");
+        assert_eq!(state.status.as_deref(), Some(NOTICE));
+        let now = Instant::now();
+        assert_eq!(
+            state.apply(InputEvent::Char('!'), now),
+            super::super::InteractiveOutcome::Redraw
+        );
+        assert_eq!(
+            state.apply(InputEvent::Submit, now),
+            super::super::InteractiveOutcome::Submit("abc\n!".into())
+        );
+        assert!(queued_texts(&queue).is_empty());
+    }
+
+    #[test]
+    fn clipboard_failure_notice_still_allows_a_distinct_busy_enter_to_queue_once() {
+        let (mut kb, queue) = keyboard();
+        kb.pump_event_with_notice(
+            Event::Paste("abc\n".into()),
+            true,
+            Some("Clipboard read failed; input kept in draft, not sent."),
+        );
+        kb.pump_event(press(KeyCode::Char('!')), true);
+        assert!(queued_texts(&queue).is_empty());
+        assert_eq!(
+            kb.pump_event(press(KeyCode::Enter), true),
+            Some(BusyKeyAction::Queued("abc\n!".into()))
+        );
+        assert_eq!(queued_texts(&queue), ["abc\n!"]);
     }
 
     /// A drive over recorded events - the same seam
