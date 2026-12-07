@@ -1189,7 +1189,7 @@ mod tests {
         // unsupported models, and the report that describes each request.
         for (model, supported) in [("gpt-5.4", true), ("gpt-4o", false)] {
             let client = client(ProviderKind::OpenAiChat, model, "https://api.openai.com/v1");
-            for level in ["low", "medium", "high", "max"] {
+            for level in ["low", "medium", "high", "xhigh", "max"] {
                 let config = options(Some(level));
                 let wire = wire_for(&client, &messages, &config);
                 let applied = if level == "max" { "xhigh" } else { level };
@@ -1245,7 +1245,7 @@ mod tests {
         // capability gate as every other level.
         for (model, supported) in [("gateway-model", true), ("gpt-4o", false)] {
             let client = client(ProviderKind::OpenAiChat, model, "http://127.0.0.1:9");
-            for level in ["low", "medium", "high", "max"] {
+            for level in ["low", "medium", "high", "xhigh", "max"] {
                 let config = options(Some(level));
                 let wire = wire_for(&client, &messages, &config);
                 assert_eq!(wire_enabled(ProviderKind::OpenAiChat, &wire), Some(true));
@@ -1324,7 +1324,7 @@ mod tests {
                 model,
                 "https://api.openai.com/v1",
             );
-            for level in ["low", "medium", "high", "max"] {
+            for level in ["low", "medium", "high", "xhigh", "max"] {
                 let config = options(Some(level));
                 let wire = wire_for(&client, &messages, &config);
                 let applied = if level == "max" { "xhigh" } else { level };

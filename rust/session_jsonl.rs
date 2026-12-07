@@ -2621,10 +2621,15 @@ fn resolve_removed_parent(
     deleted_parent: &mut HashMap<String, Option<String>>,
 ) -> Option<String> {
     let mut path: Vec<String> = Vec::new();
+    let mut visited = HashSet::new();
     let mut cursor = Some(start.to_owned());
     loop {
         let Some(uuid) = cursor.clone() else { break };
         if !removed.contains(&uuid) {
+            break;
+        }
+        if !visited.insert(uuid.clone()) {
+            cursor = None;
             break;
         }
         path.push(uuid.clone());
@@ -2640,6 +2645,30 @@ fn resolve_removed_parent(
         deleted_parent.insert(uuid, cursor.clone());
     }
     cursor
+}
+
+#[cfg(test)]
+mod snip_parent_cycle_tests {
+    use super::*;
+
+    #[test]
+    fn removed_parent_cycles_resolve_to_no_parent_and_compress_the_path() {
+        let removed = HashSet::from(["A".to_owned(), "B".to_owned()]);
+        let mut parents = HashMap::from([
+            ("A".to_owned(), Some("B".to_owned())),
+            ("B".to_owned(), Some("A".to_owned())),
+        ]);
+        assert_eq!(resolve_removed_parent("A", &removed, &mut parents), None);
+        assert_eq!(parents["A"], None);
+        assert_eq!(parents["B"], None);
+        parents.insert("A".to_owned(), Some("A".to_owned()));
+        assert_eq!(resolve_removed_parent("A", &removed, &mut parents), None);
+        parents.insert("A".to_owned(), Some("live".to_owned()));
+        assert_eq!(
+            resolve_removed_parent("A", &removed, &mut parents).as_deref(),
+            Some("live")
+        );
+    }
 }
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -5979,7 +6008,12 @@ pub fn write_legacy_transcript_with_outcome(
             .write_all(body.as_bytes())
             .with_context(|| format!("could not write {}", temporary.path().display()))?;
     }
-    temporary.as_file().sync_all().ok();
+    temporary.as_file().sync_all().with_context(|| {
+        format!(
+            "could not flush legacy transcript replacement for {}",
+            path.display()
+        )
+    })?;
     temporary
         .persist(&path)
         .map_err(|error| error.error)

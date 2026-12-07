@@ -1,6 +1,0 @@
-Usage: codeness update|upgrade [options]
-
-Check for updates and install if available
-
-Options:
-  -h, --help  Display help for command

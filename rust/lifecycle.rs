@@ -341,9 +341,10 @@ pub fn write_graceful_terminal_restore(out: &mut impl Write, armed: bool, is_ter
         // stop, so a terminal the user asked to keep its title keeps it.
         // The sequence is the fixed layout documented on
         // `graceful_terminal_restore_sequence`; the title leg occupies
-        // the trailing `ESC]0; BEL` (6 bytes).
+        // the trailing `ESC]0; BEL` (5 bytes). Preserve the preceding
+        // progress-clear BEL so the OSC command remains terminated.
         let sequence = graceful_terminal_restore_sequence();
-        let split = sequence.len().saturating_sub(6);
+        let split = sequence.len() - b"\x1b]0;\x07".len();
         let _ = out.write_all(&sequence[..split]);
         let _ = out.flush();
         return;
@@ -948,6 +949,10 @@ fn current_process_status() -> Option<ExitStatus> {
     None
 }
 
+// Longer than the worker's 10-second registration wait. Expiry only means the
+// launch handoff timed out, not that an unregistered process is proven dead.
+const BACKGROUND_REGISTRATION_GRACE_SECS: u64 = 30;
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum BackgroundState {
@@ -1545,8 +1550,11 @@ pub fn start_background(
         record.pid = Some(pid);
         record.state = BackgroundState::Running;
         record.touch();
-        // Publish PID before detaching. A failed registry write must reap the child.
-        let _ = registry.update_if_active(&record)?;
+        // Publish PID before detaching. A failed write or a registration that
+        // lost to timeout/completion must reap the child, not detach it.
+        if !registry.update_if_active(&record)? {
+            bail!("background worker registration was superseded for {id}");
+        }
         child.detach();
         Ok(pid)
     })();
@@ -1556,7 +1564,9 @@ pub fn start_background(
             record.state = BackgroundState::Failed;
             record.error = Some(format!("{error:#}"));
             record.touch();
-            registry.update(&record)?;
+            // Do not replace a timeout or worker completion committed while
+            // the launching process was delayed.
+            let _ = registry.update_if_active(&record)?;
             Err(error)
         }
     }
@@ -1695,21 +1705,49 @@ impl BackgroundSessionRegistry {
         Ok(true)
     }
 
+    /// Expire an unregistered launch under the same lock used to publish its
+    /// PID. The candidate observed by refresh may already be out of date, so
+    /// only the latest state and timestamp can authorize this transition.
+    fn expire_registration_at(&self, id: &str, now: u64) -> Result<BackgroundSessionRecord> {
+        validate_lifecycle_id(id)?;
+        let _lock = RegistryLock::acquire(self.lock_path(id))?;
+        let mut record = self.read_unlocked(id)?;
+        if record.state == BackgroundState::Starting
+            && record.pid.is_none()
+            && record.process_identity.is_none()
+            && now
+                .checked_sub(record.updated_at)
+                .is_some_and(|age| age >= BACKGROUND_REGISTRATION_GRACE_SECS)
+        {
+            record.state = BackgroundState::Failed;
+            record.error = Some("background worker registration timed out before PID and process identity were recorded".into());
+            record.updated_at = now;
+            self.write_unlocked(&record)?;
+        }
+        Ok(record)
+    }
+
     /// Report unexpected exits even if a worker is killed externally. Terminal
     /// records stay available for `ps` and `logs`, rather than disappearing.
+    /// Unregistered launches instead fail after a conservative registration
+    /// grace period; that diagnosis makes no claim about process liveness.
     ///
-    /// A record is only ever marked Failed on a *definitive* "gone" answer. When
-    /// the OS probe is inconclusive (`tasklist` failing or timing out on a
-    /// loaded machine) the record is returned unchanged, because the wrong
-    /// verdict would rewrite a successful job's history — the display can be
-    /// stale, the persisted outcome may not.
+    /// For registered workers, only a *definitive* "gone" answer marks Failed.
+    /// When the OS probe is inconclusive the record is returned unchanged:
+    /// the display can be stale, the persisted outcome may not.
     pub fn refresh(&self, id: &str) -> Result<BackgroundSessionRecord> {
+        self.refresh_at(id, timestamp())
+    }
+
+    fn refresh_at(&self, id: &str, now: u64) -> Result<BackgroundSessionRecord> {
         let mut record = self.load(id)?;
+        if record.state == BackgroundState::Starting && record.pid.is_none() {
+            return self.expire_registration_at(id, now);
+        }
         if matches!(
             record.state,
             BackgroundState::Starting | BackgroundState::Running | BackgroundState::Stopping
-        ) && !(record.state == BackgroundState::Starting && record.pid.is_none())
-        {
+        ) {
             let identity_matches = match (record.pid, record.process_identity.as_deref()) {
                 // `ps` is called from a fresh short-lived process on every
                 // refresh. On Windows, resolving creation time by spawning
@@ -5077,6 +5115,7 @@ mod tests {
 
     #[test]
     fn graceful_restore_writer_respects_armed_and_title_gates() {
+        let _env = crate::env_guard::EnvGuard::remove("CLAUDE_CODE_DISABLE_TERMINAL_TITLE");
         #[derive(Default)]
         struct FakeStdout {
             bytes: Vec<u8>,
@@ -5106,6 +5145,18 @@ mod tests {
         let mut out = FakeStdout::default();
         write_graceful_terminal_restore(&mut out, true, true);
         assert_eq!(out.bytes, graceful_terminal_restore_sequence());
+    }
+
+    #[test]
+    fn disabled_title_restore_preserves_progress_terminator() {
+        let _env = crate::env_guard::EnvGuard::set("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "true");
+        let mut out = Vec::new();
+        write_graceful_terminal_restore(&mut out, true, true);
+        assert_eq!(
+            out,
+            b"\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1049l\x1b[?2004l\x1b[?25h\x1b]9;4;0\x07"
+        );
+        assert!(!out.ends_with(b"\x1b]0;\x07"));
     }
 
     #[test]
@@ -6033,6 +6084,172 @@ mod tests {
             write_chrome_frame(&mut Vec::new(), &JsValue::Array(vec![])).is_err(),
             "non-object frames must be rejected"
         );
+    }
+
+    #[test]
+    fn background_registration_timeout_respects_grace_boundary_and_future_timestamps() {
+        for (now, expected_state) in [
+            (1_000, BackgroundState::Starting),
+            (1_029, BackgroundState::Starting),
+            (1_030, BackgroundState::Failed),
+            (1_031, BackgroundState::Failed),
+            (999, BackgroundState::Starting),
+        ] {
+            let directory = tempdir().unwrap();
+            let registry = BackgroundSessionRegistry::new(directory.path()).unwrap();
+            let mut record = BackgroundSessionRecord::new("registration-age", vec![]).unwrap();
+            record.started_at = 900;
+            record.updated_at = 1_000;
+            registry.register(&record).unwrap();
+
+            let refreshed = registry.refresh_at(&record.id, now).unwrap();
+            assert_eq!(refreshed.state, expected_state, "now={now}");
+            if expected_state == BackgroundState::Starting {
+                assert_eq!(refreshed, record);
+            } else {
+                assert_eq!(refreshed.updated_at, now);
+                assert!(refreshed.error.unwrap().contains("registration timed out"));
+            }
+        }
+    }
+
+    #[test]
+    fn background_registration_timeout_persists_preserves_metadata_and_is_idempotent() {
+        let directory = tempdir().unwrap();
+        let registry = BackgroundSessionRegistry::new(directory.path()).unwrap();
+        let mut record = BackgroundSessionRecord::new(
+            "registration-metadata",
+            vec!["program".into(), "argument".into()],
+        )
+        .unwrap();
+        record.started_at = 900;
+        record.updated_at = 1_000;
+        record.cwd = Some(directory.path().to_string_lossy().into_owned());
+        let log = directory.path().join("registration-metadata.log");
+        fs::write(&log, b"launch diagnostics\n").unwrap();
+        record.log_path = Some(log.to_string_lossy().into_owned());
+        record.exit_code = Some(17);
+        record.error = Some("previous launch diagnostic".into());
+        registry.register(&record).unwrap();
+
+        let expired = registry.refresh_at(&record.id, 1_030).unwrap();
+        let mut expected = record.clone();
+        expected.state = BackgroundState::Failed;
+        expected.updated_at = 1_030;
+        expected.error = Some("background worker registration timed out before PID and process identity were recorded".into());
+        assert_eq!(expired, expected);
+        let reopened = BackgroundSessionRegistry::new(directory.path()).unwrap();
+        assert_eq!(reopened.load(&record.id).unwrap(), expected);
+        assert_eq!(reopened.refresh_at(&record.id, 2_000).unwrap(), expected);
+        assert_eq!(reopened.refresh(&record.id).unwrap(), expected);
+        assert_eq!(fs::read(&log).unwrap(), b"launch diagnostics\n");
+    }
+
+    #[test]
+    fn background_registration_timeout_rechecks_latest_state_and_timestamp_under_lock() {
+        for (state, updated_at) in [
+            (BackgroundState::Running, 1_000),
+            (BackgroundState::Stopping, 1_000),
+            (BackgroundState::Exited, 1_000),
+            (BackgroundState::Failed, 1_000),
+            (BackgroundState::Starting, 1_029),
+            (BackgroundState::Starting, 1_032),
+        ] {
+            let directory = tempdir().unwrap();
+            let registry = BackgroundSessionRegistry::new(directory.path()).unwrap();
+            let mut candidate = BackgroundSessionRecord::new("registration-race", vec![]).unwrap();
+            candidate.updated_at = 1_000;
+            registry.register(&candidate).unwrap();
+            let stale = registry.load(&candidate.id).unwrap();
+            assert_eq!(stale.state, BackgroundState::Starting);
+
+            // An intervening writer changes the record after refresh's first
+            // read. Even Starting is now fresh and must not be expired.
+            let mut latest = candidate.clone();
+            latest.state = state;
+            latest.updated_at = updated_at;
+            latest.error = Some("intervening update".into());
+            registry.update(&latest).unwrap();
+            assert_eq!(
+                registry.expire_registration_at(&stale.id, 1_031).unwrap(),
+                latest
+            );
+            assert_eq!(registry.load(&stale.id).unwrap(), latest);
+        }
+    }
+
+    #[test]
+    fn background_registration_timeout_requires_both_pid_and_identity_to_be_absent() {
+        for (pid, identity) in [
+            (Some(123), None),
+            (None, Some("creation-time".to_owned())),
+            (Some(123), Some("creation-time".to_owned())),
+        ] {
+            let directory = tempdir().unwrap();
+            let registry = BackgroundSessionRegistry::new(directory.path()).unwrap();
+            let mut record = BackgroundSessionRecord::new("registration-partial", vec![]).unwrap();
+            record.updated_at = 1_000;
+            record.pid = pid;
+            record.process_identity = identity;
+            registry.register(&record).unwrap();
+            assert_eq!(
+                registry.expire_registration_at(&record.id, 2_000).unwrap(),
+                record
+            );
+        }
+    }
+
+    #[test]
+    fn background_registration_timeout_rejects_late_publication_and_launch_failure() {
+        let directory = tempdir().unwrap();
+        let registry = BackgroundSessionRegistry::new(directory.path()).unwrap();
+        let mut record = BackgroundSessionRecord::new("registration-late", vec![]).unwrap();
+        record.updated_at = 0;
+        registry.register(&record).unwrap();
+        // Exercise the public refresh wiring as well as the injected clock.
+        let expired = registry.refresh(&record.id).unwrap();
+        assert_eq!(expired.state, BackgroundState::Failed);
+        assert!(
+            expired
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("registration timed out")
+        );
+
+        record.pid = Some(std::process::id());
+        record.process_identity = Some("late-identity".into());
+        record.state = BackgroundState::Running;
+        record.touch();
+        assert!(!registry.update_if_active(&record).unwrap());
+        record.state = BackgroundState::Failed;
+        record.error = Some("late launch failure".into());
+        assert!(!registry.update_if_active(&record).unwrap());
+        assert_eq!(registry.load(&record.id).unwrap(), expired);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn background_registration_timeout_failed_commit_preserves_original() {
+        let directory = tempdir().unwrap();
+        let registry = BackgroundSessionRegistry::new(directory.path()).unwrap();
+        let mut record = BackgroundSessionRecord::new("registration-protected", vec![]).unwrap();
+        record.updated_at = 1_000;
+        registry.register(&record).unwrap();
+        let path = registry.path_for(&record.id);
+        let original = fs::read(&path).unwrap();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&path, permissions.clone()).unwrap();
+
+        let result = registry.refresh_at(&record.id, 1_030);
+        permissions.set_readonly(false);
+        fs::set_permissions(&path, permissions).unwrap();
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("could not commit"), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(registry.load(&record.id).unwrap(), record);
+        assert!(!registry.lock_path(&record.id).exists());
     }
 
     #[test]

@@ -1322,9 +1322,9 @@ const SUBAGENT_MAX_PARALLEL: usize = 4;
 /// semantics for every non-read tool.
 ///
 /// Three conditions keep the whole batch serial:
-/// * a hook set is installed: `PreToolUse`/`PostToolUse` fire per call as it
-///   completes, and a batch completes out of model order, so the serial arm is
-///   the only one that can preserve the hook ordering legacy observes;
+/// * a child tool-execution hook is configured: `PreToolUse`/
+///   `PostToolUse`/`PostToolUseFailure` run per call, and a batch completes out
+///   of model order, so the serial arm is the only one that preserves hook order;
 /// * the host has no fork seam ([`SubagentToolHost::supports_parallel`]):
 ///   threads that all queue on one lock buy no concurrency;
 /// * a call is an MCP tool: only local read tools are batchable, and an MCP
@@ -1348,7 +1348,7 @@ fn parallel_run(
     let is_mcp = |name: &str| {
         child_mcp.is_some_and(|mcp| mcp.definitions.iter().any(|tool| tool.name == name))
     };
-    if hooks.is_some()
+    if hooks.is_some_and(crate::hooks::ProcessHooks::has_child_tool_execution_hooks)
         || !host.supports_parallel()
         || !is_advertised(&actual.name)
         || is_mcp(&actual.name)
@@ -1369,8 +1369,8 @@ fn parallel_run(
         }
         // Replay the serial arm's decision chain for this call, in its order:
         // blanket deny first, the policy when one is installed, else the host's
-        // verdict. A hook is absent here, and hook composition was already
-        // excluded by the `hooks.is_some()` gate above.
+        // verdict. Hook composition was already excluded by the tool-hook gate
+        // above.
         if policy.is_blanket_denied(&candidate.name) {
             return false;
         }
@@ -1420,7 +1420,8 @@ fn parallel_batch(
     host: &dyn SubagentToolHost,
     calls: &[ToolCall],
     cancel: &CancellationToken,
-    cancellation_flag: &AtomicBool,
+    cancellation_flag: &Arc<AtomicBool>,
+    monitor: &crate::agent_diagnostics::AgentRunMonitor,
 ) -> Vec<(ToolResult, Vec<Vec<crate::api::ContentBlock>>)> {
     // Chunked (not one thread per call) so a wide batch cannot start more
     // workers than the parent's own `max_parallel`.
@@ -1431,11 +1432,28 @@ fn parallel_batch(
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(chunk.len());
             for (offset, call) in chunk.iter().enumerate() {
-                let cancelled =
-                    || cancellation_flag.load(Ordering::Acquire) || cancel.is_cancelled();
+                // Start each timeout when its worker starts, rather than when
+                // an earlier chunk starts. A slow call must remain recoverable
+                // whether it runs alone or beside another read.
                 handles.push((
                     offset,
-                    scope.spawn(move || host.execute_parallel(call, &cancelled)),
+                    scope.spawn(move || {
+                        let tool_timeout = effective_tool_timeout(monitor);
+                        let timeout = ToolTimeout::new(tool_timeout, Arc::clone(cancellation_flag));
+                        let (mut result, mut notes) = host.execute_parallel(call, &|| {
+                            cancellation_flag.load(Ordering::Acquire)
+                                || cancel.is_cancelled()
+                                || timeout.cancelled.load(Ordering::Acquire)
+                        });
+                        if timeout.finish() {
+                            result = ToolResult::failure(
+                                &call.id,
+                                format!("tool execution timed out after {tool_timeout:?}"),
+                            );
+                            notes.clear();
+                        }
+                        (result, notes)
+                    }),
                 ));
             }
             for (offset, handle) in handles {
@@ -2164,7 +2182,12 @@ impl SubagentRunnerImpl {
                 // A name the parent never advertised cannot execute anyway, so
                 // firing hooks for it would only spawn processes for a call that
                 // is about to be denied.
-                if advertised && let Some(hooks) = &self.hooks {
+                if advertised
+                    && let Some(hooks) = self
+                        .hooks
+                        .as_ref()
+                        .filter(|hooks| hooks.has_child_tool_execution_hooks())
+                {
                     let hook_result = run_child_tool_hook(
                         hooks,
                         crate::hooks::HookEvent::PreToolUse,
@@ -2371,7 +2394,7 @@ impl SubagentRunnerImpl {
                             )));
                         }
                     }
-                } else if let Some((end, calls)) = parallel_run(
+                } else if let Some((_, mut calls)) = parallel_run(
                     &turn.tool_calls,
                     index,
                     &actual,
@@ -2391,9 +2414,17 @@ impl SubagentRunnerImpl {
                     // the parent. This mirrors the parent's concurrent arm while
                     // preserving MODEL ORDER: results are pushed one per call,
                     // in call order, and each carries its own id.
+                    // begin_tool_call checked only the first call. Reserve no
+                    // more than the remaining run budget before any worker is
+                    // dispatched. The next loop iteration answers every skipped
+                    // call through the ordinary paired budget-stop path.
+                    if let Some(remaining) = monitor.remaining_tool_calls()? {
+                        calls.truncate(remaining as usize);
+                    }
+                    let end = index + calls.len();
                     let starts: Vec<Instant> = calls.iter().map(|_| Instant::now()).collect();
                     let completed =
-                        parallel_batch(host.as_ref(), &calls, &cancel, &cancellation.flag);
+                        parallel_batch(host.as_ref(), &calls, &cancel, &cancellation.flag, monitor);
                     for ((call, (result, notes)), started) in
                         calls.iter().zip(completed).zip(starts.into_iter())
                     {
@@ -2458,12 +2489,16 @@ impl SubagentRunnerImpl {
                     // the same event pair the parent's executor fires for its own
                     // results. A blocking post-hook ends the turn, so this run
                     // fails the way `main.rs`'s executor fails the parent's.
-                    if let Some(hooks) = &self.hooks {
-                        let event = if result.is_error {
-                            crate::hooks::HookEvent::PostToolUseFailure
-                        } else {
-                            crate::hooks::HookEvent::PostToolUse
-                        };
+                    let event = if result.is_error {
+                        crate::hooks::HookEvent::PostToolUseFailure
+                    } else {
+                        crate::hooks::HookEvent::PostToolUse
+                    };
+                    if let Some(hooks) = self
+                        .hooks
+                        .as_ref()
+                        .filter(|hooks| !hooks.commands_for(event).is_empty())
+                    {
                         let (outcome, _) = run_child_tool_hook(
                             hooks,
                             event,
@@ -4255,7 +4290,7 @@ fn compact_subagent_messages(
     if conversation.len() < 3 {
         return Ok(false);
     }
-    let Some(prefix_end) = subagent_compact_prefix_end(conversation) else {
+    let Some(prefix_end) = crate::compact::rich_compact_prefix_end(conversation) else {
         return Ok(false);
     };
     let transcript = subagent_conversation_transcript(&conversation[..prefix_end]);
@@ -4268,48 +4303,6 @@ fn compact_subagent_messages(
         std::iter::once(summary_message),
     );
     Ok(true)
-}
-
-/// The split point for the child's in-memory compaction: everything before the
-/// LAST API round is summarized, and that round — its assistant turn plus the
-/// tool results answering it — survives verbatim.
-///
-/// The boundary is the START of the last group, which is always an assistant
-/// index. Splitting anywhere later (the previous shape forced at least two
-/// summarized messages with `.max(2)`) can keep a `tool_result` whose
-/// `tool_use` was summarized away: on a conversation with a single completed
-/// round the request became `[summary, tool_result]` with no `tool_use`, and
-/// Anthropic rejects that sequence. Keeping the whole round is also what
-/// `group_messages_by_api_round`'s callers mean by "the newest round".
-fn subagent_compact_prefix_end(conversation: &[RichMessage]) -> Option<usize> {
-    let groups = subagent_api_rounds(conversation);
-    if groups.len() < 2 {
-        return None;
-    }
-    let prefix_end = groups[groups.len() - 2].1;
-    (prefix_end > 0 && prefix_end < conversation.len()).then_some(prefix_end)
-}
-
-/// API rounds for the child conversation, as half-open index ranges.
-///
-/// `compact::group_messages_by_api_round` splits on a *distinct assistant
-/// message id*. The child's `RichMessage` history carries no ids, and passing
-/// `None` for every turn would collapse the whole conversation into one group.
-/// Each assistant turn is its own provider round here, which is the same
-/// partition legacy gets when every response has a distinct id.
-fn subagent_api_rounds(conversation: &[RichMessage]) -> Vec<(usize, usize)> {
-    let mut groups = Vec::new();
-    let mut start = 0;
-    for (index, message) in conversation.iter().enumerate() {
-        if message.role == "assistant" && index > start {
-            groups.push((start, index));
-            start = index;
-        }
-    }
-    if start < conversation.len() {
-        groups.push((start, conversation.len()));
-    }
-    groups
 }
 
 /// `request_compact_summary`'s child-side equivalent (`main.rs` owns the
@@ -4332,7 +4325,7 @@ fn request_subagent_compact_summary(
         crate::api::Message::user(&prompt),
     ];
     let summary = crate::api::compact_prompt_too_long_retry(&request, |messages| {
-        client.send_cancelable_aux(messages, cancel, crate::api::AuxThinking::Disabled)
+        client.send_complete_cancelable_aux(messages, cancel, crate::api::AuxThinking::Disabled)
     })
     .map_err(
         |error| match crate::compact::compact_summary_failure_text(&error) {
@@ -4577,6 +4570,67 @@ mod tests {
         assert!(requests[1].contains("slow-call"));
         assert!(requests[2].contains("read after timeout"));
         assert_eq!(host.calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn parallel_tool_timeout_returns_a_result_without_cancelling_a_healthy_sibling() {
+        struct CancellableHost;
+        impl SubagentToolHost for CancellableHost {
+            fn execute(&self, _call: &ToolCall) -> ToolResult {
+                panic!("this fixture must exercise parallel dispatch");
+            }
+
+            fn supports_parallel(&self) -> bool {
+                true
+            }
+
+            fn execute_parallel(
+                &self,
+                call: &ToolCall,
+                cancelled: &(dyn Fn() -> bool + Send + Sync),
+            ) -> (ToolResult, Vec<Vec<crate::api::ContentBlock>>) {
+                if call.id == "slow-call" {
+                    let watchdog = Instant::now() + Duration::from_secs(3);
+                    while !cancelled() && Instant::now() < watchdog {
+                        thread::park_timeout(Duration::from_millis(2));
+                    }
+                    return (ToolResult::success(&call.id, "late result"), Vec::new());
+                }
+                (
+                    ToolResult::success(&call.id, "healthy sibling result"),
+                    Vec::new(),
+                )
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (base_url, server) = scripted_server(vec![
+            json!({"content":[
+                {"type":"tool_use","id":"slow-call","name":"Read","input":{"file_path":"slow.txt"}},
+                {"type":"tool_use","id":"fast-call","name":"Read","input":{"file_path":"fast.txt"}}
+            ],"stop_reason":"tool_use"}),
+            json!({"content":[{"type":"text","text":"recovered"}],"stop_reason":"end_turn"}),
+        ]);
+        let runner = SubagentRunnerImpl::new(
+            settings_for(base_url, dir.path().to_path_buf()),
+            Arc::new(CancellableHost),
+            dir.path().to_path_buf(),
+        )
+        .with_agent_resource_limits(crate::agent_execution::ResourceLimits {
+            tool_timeout: Duration::from_millis(100),
+            max_duration: Some(Duration::from_secs(10)),
+            max_memory_mb: None,
+            ..crate::agent_execution::ResourceLimits::default()
+        });
+        let outcome = runner
+            .run(&request("recover from a parallel timeout"))
+            .unwrap();
+        assert_eq!(outcome.last_assistant_message.as_deref(), Some("recovered"));
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].contains("tool execution timed out"));
+        assert!(requests[1].contains("healthy sibling result"));
+        assert!(!requests[1].contains("late result"));
     }
 
     /// Restores the named environment variables when dropped. The caller holds
@@ -5958,11 +6012,16 @@ mod tests {
             ("toolu_b", Duration::from_millis(350)),
             ("toolu_c", Duration::from_millis(250)),
         ]));
+        let hooks = crate::hooks::ProcessHooks::new().with_command(
+            crate::hooks::HookEvent::SubagentStart,
+            crate::hooks::HookCommand::new("unused", Vec::<String>::new()),
+        );
         let runner = SubagentRunnerImpl::new(
             settings_for(base_url, dir.path().to_path_buf()),
             host.clone(),
             dir.path().to_path_buf(),
-        );
+        )
+        .with_process_hooks(hooks);
         let started = Instant::now();
         let mut child = request("read three");
         child.tools = vec!["Read".to_owned()];
@@ -6085,6 +6144,71 @@ mod tests {
             "the live denial must break the run before Glob is grouped; \
              otherwise the serial arm's per-call live-policy check is skipped"
         );
+    }
+
+    #[test]
+    fn parallel_run_only_serializes_for_child_tool_execution_hooks() {
+        let calls = vec![
+            ToolCall {
+                id: "read-a".to_owned(),
+                name: "Read".to_owned(),
+                input: json!({"file_path": "a"}),
+            },
+            ToolCall {
+                id: "read-b".to_owned(),
+                name: "Read".to_owned(),
+                input: json!({"file_path": "b"}),
+            },
+        ];
+        let definitions = vec![ToolDefinition::new("Read", "", json!({"type": "object"}))];
+        let host = RecordingHost::new("ok").with_parallel();
+        let parallel_batch = |hooks: Option<&crate::hooks::ProcessHooks>| {
+            parallel_run(
+                &calls,
+                0,
+                &calls[0],
+                PermissionDecision::Allow,
+                &Permissions::default(),
+                true,
+                &host,
+                &definitions,
+                None,
+                hooks,
+            )
+        };
+
+        assert!(
+            parallel_batch(None).is_some(),
+            "no hook set permits batching"
+        );
+        let empty_hooks = crate::hooks::ProcessHooks::new();
+        assert!(
+            parallel_batch(Some(&empty_hooks)).is_some(),
+            "an empty hook set permits batching"
+        );
+        let lifecycle_hooks = crate::hooks::ProcessHooks::new().with_command(
+            crate::hooks::HookEvent::SubagentStart,
+            crate::hooks::HookCommand::new("unused", Vec::<String>::new()),
+        );
+        assert!(
+            parallel_batch(Some(&lifecycle_hooks)).is_some(),
+            "lifecycle-only hooks permit batching"
+        );
+
+        for event in [
+            crate::hooks::HookEvent::PreToolUse,
+            crate::hooks::HookEvent::PostToolUse,
+            crate::hooks::HookEvent::PostToolUseFailure,
+        ] {
+            let tool_hooks = crate::hooks::ProcessHooks::new().with_command(
+                event,
+                crate::hooks::HookCommand::new("unused", Vec::<String>::new()),
+            );
+            assert!(
+                parallel_batch(Some(&tool_hooks)).is_none(),
+                "{event} hooks require serial execution"
+            );
+        }
     }
 
     /// A batch containing a non-batchable tool (`Bash`) stays serial: the run
@@ -6474,7 +6598,8 @@ mod tests {
             assistant("toolu_1", "first"),
             results("toolu_1"),
         ];
-        let prefix_end = subagent_compact_prefix_end(&conversation).expect("two rounds");
+        let prefix_end =
+            crate::compact::rich_compact_prefix_end(&conversation).expect("two rounds");
         assert_eq!(prefix_end, 1, "the last round starts at its assistant turn");
         assert_paired(&conversation[prefix_end..]);
 
@@ -6486,7 +6611,8 @@ mod tests {
             assistant("toolu_2", "second"),
             results("toolu_2"),
         ];
-        let prefix_end = subagent_compact_prefix_end(&conversation).expect("two rounds");
+        let prefix_end =
+            crate::compact::rich_compact_prefix_end(&conversation).expect("two rounds");
         assert_eq!(prefix_end, 3);
         assert_paired(&conversation[prefix_end..]);
         assert!(
@@ -6500,7 +6626,7 @@ mod tests {
 
         // A single message has no round to keep.
         assert_eq!(
-            subagent_compact_prefix_end(&[RichMessage::user("task")]),
+            crate::compact::rich_compact_prefix_end(&[RichMessage::user("task")]),
             None
         );
     }
@@ -6803,6 +6929,15 @@ mod tests {
     /// paired for a resume) and the report carries the budget marker.
     #[test]
     fn a_tool_call_cap_answers_the_rest_of_the_batch_and_stops_the_run() {
+        assert_tool_call_cap_answers_the_rest_of_the_batch(false);
+    }
+
+    #[test]
+    fn a_parallel_tool_call_cap_answers_the_rest_before_dispatch() {
+        assert_tool_call_cap_answers_the_rest_of_the_batch(true);
+    }
+
+    fn assert_tool_call_cap_answers_the_rest_of_the_batch(parallel: bool) {
         let dir = tempfile::tempdir().unwrap();
         let two_calls = json!({
             "content": [
@@ -6823,7 +6958,11 @@ mod tests {
             }),
         ]);
 
-        let host = Arc::new(RecordingHost::new("recorded"));
+        let mut host = RecordingHost::new("recorded");
+        if parallel {
+            host = host.with_parallel();
+        }
+        let host = Arc::new(host);
         let runner = SubagentRunnerImpl::new(
             settings_for(base_url, dir.path().to_path_buf()),
             host.clone(),
@@ -6875,6 +7014,56 @@ mod tests {
             1,
             "the loop must not request another turn after a budget stop"
         );
+    }
+
+    #[test]
+    fn parallel_tool_budget_accounts_for_calls_completed_in_earlier_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool_turn = |first: &str, second: &str| {
+            json!({"content":[
+                {"type":"text","text":"working"},
+                {"type":"tool_use","id":first,"name":"Read","input":{"file_path":"x"}},
+                {"type":"tool_use","id":second,"name":"Read","input":{"file_path":"y"}}
+            ],"stop_reason":"tool_use","usage":{"input_tokens":10,"output_tokens":5}})
+        };
+        let (base_url, server) = scripted_server(vec![
+            tool_turn("read-a", "read-b"),
+            tool_turn("read-c", "read-d"),
+            json!({"content":[{"type":"text","text":"never requested"}],"stop_reason":"end_turn"}),
+        ]);
+        let host = Arc::new(RecordingHost::new("read result").with_parallel());
+        let runner = SubagentRunnerImpl::new(
+            settings_for(base_url, dir.path().to_path_buf()),
+            host.clone(),
+            dir.path().to_path_buf(),
+        )
+        .with_agent_resource_limits(crate::agent_execution::ResourceLimits {
+            max_tool_calls: Some(3),
+            max_duration: None,
+            max_memory_mb: None,
+            ..crate::agent_execution::ResourceLimits::default()
+        });
+        let outcome = runner.run(&request("read four files")).unwrap();
+        assert!(outcome_is_truncated(&outcome), "{:?}", outcome.content);
+        let calls = host.calls.lock().unwrap();
+        let ids: BTreeSet<_> = calls.iter().map(|call| call.id.as_str()).collect();
+        assert_eq!(ids, BTreeSet::from(["read-a", "read-b", "read-c"]));
+        assert_eq!(calls.len(), 3);
+        drop(calls);
+        let transcript = std::fs::read_to_string(outcome.transcript_path.unwrap()).unwrap();
+        let results: Vec<_> = transcript
+            .lines()
+            .filter(|line| line.contains("\"tool_result\""))
+            .collect();
+        assert_eq!(results.len(), 2);
+        assert!(
+            results
+                .iter()
+                .all(|line| line.matches("\"tool_result\"").count() == 2)
+        );
+        assert!(results[1].contains("read-d"));
+        assert!(results[1].contains("tool-call budget"));
+        assert_eq!(server.join().unwrap().len(), 2);
     }
 
     /// A fresh child runs legacy's `query()` too, so an oversized tool result

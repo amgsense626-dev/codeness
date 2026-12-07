@@ -4946,7 +4946,7 @@ pub const SETTINGS_FIELD_KINDS: &[(&str, FieldKind)] = &[
     ("alwaysThinkingEnabled", FieldKind::Bool),
     (
         "effortLevel",
-        FieldKind::Enum(&["low", "medium", "high", "max"]),
+        FieldKind::Enum(&["low", "medium", "high", "xhigh", "max"]),
     ),
     // `model_runtime::store_effort_level` persists an explicit "none" as this
     // sidecar boolean (the enum above cannot spell it), so the strict field

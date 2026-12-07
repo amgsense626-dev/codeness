@@ -437,6 +437,15 @@ pub fn group_messages_by_api_round(messages: &[RoundMessage<'_>]) -> Vec<(usize,
     groups
 }
 
+/// Rich histories contain one assembled assistant message per provider turn,
+/// without response ids. Keep the newest entire round, including its results.
+pub fn rich_compact_prefix_end(messages: &[crate::api::RichMessage]) -> Option<usize> {
+    messages
+        .iter()
+        .rposition(|message| message.role == "assistant")
+        .filter(|index| *index > 0)
+}
+
 // ===========================================================================
 // microCompact.ts token estimation
 // ===========================================================================

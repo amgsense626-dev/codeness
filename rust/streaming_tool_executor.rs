@@ -7,7 +7,8 @@
 //!
 //! * **Concurrency with an explicit exclusivity rule.** A concurrency-safe call
 //!   (legacy's `isConcurrencySafe(input)`; here [`crate::tools::is_parallel_batchable`])
-//!   may run beside other concurrency-safe calls. Every other call runs alone:
+//!   may run beside other concurrency-safe calls, up to four by default.
+//!   Every other call runs alone:
 //!   it can only start when nothing is executing, and once it starts no later
 //!   call may begin (`StreamingToolExecutor.ts:129-151`).
 //! * **Legacy completion order.** [`Self::next_action`] scans the calls in
@@ -119,6 +120,7 @@ use std::{
 /// How long [`StreamingToolExecutor::next_action`] blocks for a worker before
 /// returning [`ExecutorAction::Wait`] so the driver can check cancellation.
 const WAIT_SLICE: Duration = Duration::from_millis(50);
+const DEFAULT_MAX_PARALLEL: usize = 4;
 
 /// `TrackedTool.status` (`StreamingToolExecutor.ts:19`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -434,6 +436,9 @@ pub struct StreamingToolExecutor<A> {
     /// Executing counts keep `can_execute` and `has_executing` O(1).
     executing_total: usize,
     executing_safe: usize,
+    /// A wide provider batch must not create an unbounded number of native
+    /// workers. Streamed starts and end-of-turn starts share this budget.
+    max_parallel: usize,
     /// How many [`Self::add_tool`] calls were ignored because their `tool_use`
     /// id was already tracked (or empty). See `add_tool` for why an id may only
     /// own one slot.
@@ -467,8 +472,16 @@ impl<A> StreamingToolExecutor<A> {
             start_cursor: 0,
             executing_total: 0,
             executing_safe: 0,
+            max_parallel: DEFAULT_MAX_PARALLEL,
             duplicate_adds: 0,
         }
+    }
+
+    /// Limit simultaneous safe calls. Zero selects one worker so the queue can
+    /// always make progress; exclusive calls still run alone in arrival order.
+    pub fn with_max_parallel(mut self, max_parallel: usize) -> Self {
+        self.max_parallel = max_parallel.max(1);
+        self
     }
 
     /// Lend the executor the throttle state the driver already uses for
@@ -662,6 +675,9 @@ impl<A> StreamingToolExecutor<A> {
     /// [`Self::next_action`] does.
     pub fn start_ready_safe(&mut self) -> Option<ToolStart> {
         self.drain_live_progress();
+        while let Ok(completion) = self.rx.try_recv() {
+            self.apply_completion(completion);
+        }
         loop {
             match self.start_next_filtered(true) {
                 StartOutcome::Started(start) => return Some(start),
@@ -828,13 +844,10 @@ impl<A> StreamingToolExecutor<A> {
                 break;
             }
             if !self.can_execute(concurrency_safe) {
-                if !concurrency_safe {
-                    // `:147-149`: stop, because order matters for exclusive
-                    // calls and nothing behind them may start.
-                    break;
-                }
-                index += 1;
-                continue;
+                // A full safe group cannot admit any later safe call either.
+                // Stop here so queued calls keep their arrival order and no
+                // call behind an exclusive barrier can jump ahead.
+                break;
             }
             let id = self.tools[index].id.clone();
             let call = self.tools[index].call.clone();
@@ -865,7 +878,9 @@ impl<A> StreamingToolExecutor<A> {
 
     fn can_execute(&self, concurrency_safe: bool) -> bool {
         self.executing_total == 0
-            || (concurrency_safe && self.executing_total == self.executing_safe)
+            || (concurrency_safe
+                && self.executing_total == self.executing_safe
+                && self.executing_total < self.max_parallel)
     }
 
     fn apply_completion(&mut self, completion: Completion<A>) {
@@ -1210,6 +1225,90 @@ mod tests {
             panic!("the second safe call must start beside the first");
         };
         assert_eq!(second.id, "b");
+    }
+
+    #[test]
+    fn a_wide_streamed_batch_uses_four_slots_and_refills_after_completion() {
+        let mut executor = StreamingToolExecutor::<()>::new();
+        for index in 0..20 {
+            executor.add_tool(
+                call(&format!("read-{index}"), "Read", json!({"file_path":"x"})),
+                ToolSpec::known_call("Read"),
+            );
+        }
+        for index in 0..4 {
+            let start = executor.start_ready_safe().expect("a slot is available");
+            assert_eq!(start.id, format!("read-{index}"));
+        }
+        assert!(executor.start_ready_safe().is_none());
+        assert_eq!(executor.status("read-4"), Some(ToolStatus::Queued));
+        assert!(matches!(executor.next_action(), ExecutorAction::Wait));
+        executor
+            .sender()
+            .send(Completion::new(
+                "read-1",
+                ToolResult::success("read-1", "done"),
+            ))
+            .unwrap();
+        assert_eq!(
+            executor.start_ready_safe().map(|start| start.id),
+            Some("read-4".to_owned()),
+            "one completion releases exactly one slot, including mid-stream"
+        );
+        assert!(executor.start_ready_safe().is_none());
+        assert_eq!(executor.executing_total, 4);
+        assert_eq!(executor.status("read-5"), Some(ToolStatus::Queued));
+    }
+
+    #[test]
+    fn configured_parallel_slots_preserve_exclusive_barriers() {
+        let mut executor = StreamingToolExecutor::<()>::new().with_max_parallel(2);
+        for (id, name) in [
+            ("a", "Read"),
+            ("b", "Read"),
+            ("c", "Read"),
+            ("write", "Write"),
+            ("after", "Read"),
+        ] {
+            executor.add_tool(call(id, name, json!({})), ToolSpec::known_call(name));
+        }
+        assert_eq!(executor.start_ready_safe().unwrap().id, "a");
+        assert_eq!(executor.start_ready_safe().unwrap().id, "b");
+        assert!(executor.start_ready_safe().is_none());
+        executor.complete(Completion::new("a", ToolResult::success("a", "done")));
+        assert_eq!(executor.start_ready_safe().unwrap().id, "c");
+        assert!(executor.start_ready_safe().is_none());
+        executor.complete(Completion::new("b", ToolResult::success("b", "done")));
+        assert!(executor.start_ready_safe().is_none());
+        assert_eq!(executor.status("after"), Some(ToolStatus::Queued));
+        executor.complete(Completion::new("c", ToolResult::success("c", "done")));
+        let write = loop {
+            match executor.next_action() {
+                ExecutorAction::Update(_) => {}
+                ExecutorAction::Start(start) => break start,
+                other => panic!("the exclusive call must start next: {other:?}"),
+            }
+        };
+        assert_eq!(write.id, "write");
+        assert_eq!(executor.executing_total, 1);
+        assert!(executor.start_ready_safe().is_none());
+        executor.complete(Completion::new(
+            "write",
+            ToolResult::success("write", "done"),
+        ));
+        assert_eq!(executor.start_ready_safe().unwrap().id, "after");
+    }
+
+    #[test]
+    fn a_zero_parallel_limit_still_allows_one_call_to_make_progress() {
+        let mut executor = StreamingToolExecutor::<()>::new().with_max_parallel(0);
+        for id in ["a", "b"] {
+            executor.add_tool(call(id, "Read", json!({})), ToolSpec::known_call("Read"));
+        }
+        assert_eq!(executor.start_ready_safe().unwrap().id, "a");
+        assert!(executor.start_ready_safe().is_none());
+        executor.complete(Completion::new("a", ToolResult::success("a", "done")));
+        assert_eq!(executor.start_ready_safe().unwrap().id, "b");
     }
 
     #[test]

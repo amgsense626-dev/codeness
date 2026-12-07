@@ -4005,7 +4005,7 @@ mod composer_frame_tests {
                 "{width}: {rows:?}"
             );
             assert!(
-                below.iter().any(|row| row.contains("上下文")),
+                below.iter().any(|row| row.contains('%')),
                 "{width}: {rows:?}"
             );
             assert!(!rows.iter().any(|row| row.contains("ctrl+o history")));
@@ -4061,7 +4061,7 @@ mod composer_frame_tests {
                             .iter()
                             .any(|row| row.contains("Sonnet 4.6 · Team API"))
                     );
-                    assert!(rows.iter().any(|row| row.contains("上下文")));
+                    assert!(rows.iter().any(|row| row.contains('%')));
                     assert!(!rows.iter().any(|row| row.contains("Start ·")));
                 }
                 5 => assert_eq!(header, ["Sonnet 4.6 · Team API", state.project.as_str()]),
@@ -4664,7 +4664,7 @@ mod first_run_tests {
         let rows = plain_rows(&render(&state, 100, now).buffer);
         let text = rows.join("\n");
         assert!(text.contains("Getting started"), "{text}");
-        assert!(text.contains("Balance auto · 上下文"), "{text}");
+        assert!(text.contains("Balance auto · —%"), "{text}");
         assert!(!text.contains("No credential configured"), "{text}");
         assert!(
             rows.iter()

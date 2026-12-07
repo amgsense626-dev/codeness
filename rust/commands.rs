@@ -6105,15 +6105,17 @@ fn history_command(args: &GenericArgs) -> Result<()> {
 pub fn normalize_effort(value: &str) -> Result<Option<String>> {
     match value.trim().to_ascii_lowercase().as_str() {
         "" | "auto" => Ok(None),
-        "none" | "low" | "medium" | "high" | "max" => Ok(Some(value.trim().to_ascii_lowercase())),
-        other => bail!("effort must be low, medium, high, max, or auto (got {other})"),
+        "none" | "low" | "medium" | "high" | "xhigh" | "max" => {
+            Ok(Some(value.trim().to_ascii_lowercase()))
+        }
+        other => bail!("effort must be none, low, medium, high, xhigh, max, or auto (got {other})"),
     }
 }
 
 fn effort_command(args: &GenericArgs) -> Result<()> {
     match args.args.as_slice() {
         [] => println!(
-            "Use `--effort low|medium|high|max|auto` for a request, or `/effort LEVEL` in an interactive session."
+            "Use `--effort none|low|medium|high|xhigh|max|auto` for a request, or `/effort LEVEL` in an interactive session."
         ),
         [value] => {
             let normalized = normalize_effort(value)?;
@@ -6122,7 +6124,7 @@ fn effort_command(args: &GenericArgs) -> Result<()> {
                 normalized.as_deref().unwrap_or("auto")
             );
         }
-        _ => bail!("usage: codeness effort [low|medium|high|max|auto]"),
+        _ => bail!("usage: codeness effort [none|low|medium|high|xhigh|max|auto]"),
     }
     Ok(())
 }
@@ -6461,7 +6463,7 @@ This subcommand is a CodeNess (Rust) extension: legacy Claude Code has no
 (src/commands/permissions/index.ts).
 ";
 
-const EFFORT_HELP: &str = "Usage: codeness effort [low|medium|high|max|auto]
+const EFFORT_HELP: &str = "Usage: codeness effort [none|low|medium|high|xhigh|max|auto]
 
 With no argument, explain how to set effort. With one, echo the normalised effort
 override (rust/commands.rs::effort_command). This only reports the override; to
@@ -28328,6 +28330,10 @@ mod tests {
         assert_eq!(normalize_effort("low").unwrap().as_deref(), Some("low"));
         assert_eq!(normalize_effort("none").unwrap().as_deref(), Some("none"));
         assert_eq!(normalize_effort("max").unwrap().as_deref(), Some("max"));
+        assert_eq!(
+            normalize_effort(" XHIGH ").unwrap().as_deref(),
+            Some("xhigh")
+        );
         assert!(normalize_effort("bogus").is_err());
         assert!(normalize_effort("auto").unwrap().is_none());
     }

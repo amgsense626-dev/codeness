@@ -408,6 +408,7 @@ pub enum EffortLevel {
     Low,
     Medium,
     High,
+    Xhigh,
     Max,
 }
 
@@ -418,6 +419,7 @@ impl EffortLevel {
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
+            Self::Xhigh => "xhigh",
             Self::Max => "max",
         }
     }
@@ -436,6 +438,7 @@ impl EffortLevel {
             "low" => Some(Self::Low),
             "medium" => Some(Self::Medium),
             "high" => Some(Self::High),
+            "xhigh" => Some(Self::Xhigh),
             "max" => Some(Self::Max),
             _ => None,
         }
@@ -519,13 +522,7 @@ pub fn to_persistable_effort(
     _user_type_is_ant: bool,
 ) -> Option<EffortLevel> {
     match value? {
-        SkillEffort::Level(
-            level @ (EffortLevel::None
-            | EffortLevel::Low
-            | EffortLevel::Medium
-            | EffortLevel::High
-            | EffortLevel::Max),
-        ) => Some(level),
+        SkillEffort::Level(level) => Some(level),
         _ => None,
     }
 }
@@ -6766,6 +6763,15 @@ pub(crate) mod tests {
         // without pre-lowercasing; legacy's `parseEffortValue` lowercases too.
         assert_eq!(EffortLevel::from_name("HIGH"), Some(EffortLevel::High));
         assert_eq!(EffortLevel::from_name(" Max "), Some(EffortLevel::Max));
+        assert_eq!(EffortLevel::from_name(" XHIGH "), Some(EffortLevel::Xhigh));
+        assert_eq!(
+            parse_effort_value(" XHIGH "),
+            Some(SkillEffort::Level(EffortLevel::Xhigh))
+        );
+        assert_eq!(
+            get_initial_effort_setting(Some("xhigh"), false),
+            Some(EffortLevel::Xhigh)
+        );
         assert_eq!(EffortLevel::from_name("none"), Some(EffortLevel::None));
         assert_eq!(EffortLevel::from_name("turbo"), None);
         assert_eq!(EffortLevel::from_name(""), None);

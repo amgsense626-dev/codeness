@@ -8233,10 +8233,9 @@ fn headers_helper_shell() -> std::ffi::OsString {
 /// here is that command; `raw_arg` is required because Rust's ordinary
 /// argument quoting would escape the quotes before `cmd.exe` sees them.
 ///
-/// Returns `None` on spawn failure, non-zero exit, or the 10s deadline. A
-/// timed-out child is killed; on Windows that kills `cmd.exe`, not a
-/// grandchild it already started, which is the same limit Node's own
-/// `child.kill()` has.
+/// Returns `None` on spawn failure, non-zero exit, or the 10s deadline.
+/// The helper's process tree is owned by a kill-on-close Windows job, so a
+/// timeout also reaps grandchildren that inherited its stdout pipe.
 fn run_headers_helper(helper: &str, server_name: &str, url: &str) -> Option<Vec<u8>> {
     run_headers_helper_with_timeout(helper, server_name, url, HEADERS_HELPER_TIMEOUT)
 }
@@ -8266,6 +8265,11 @@ fn run_headers_helper_with_timeout(
         // window from the TUI.
         command.creation_flags(0x0800_0000);
     }
+    #[cfg(windows)]
+    let job = crate::lifecycle::windows_process::JobHandle::kill_on_close().ok()?;
+    #[cfg(windows)]
+    let mut child = job.spawn_helper(&mut command).ok()?;
+    #[cfg(not(windows))]
     let mut child = command.spawn().ok()?;
     let mut stdout = child.stdout.take()?;
     let reader = thread::spawn(move || {
@@ -8284,16 +8288,25 @@ fn run_headers_helper_with_timeout(
             Err(_) => break None,
         }
         if Instant::now() >= deadline {
+            #[cfg(windows)]
+            let _ = job.terminate(1);
             let _ = child.kill();
             let _ = child.wait();
             break None;
         }
         thread::sleep(Duration::from_millis(10));
     };
-    // A timed-out `cmd.exe` may have already started a grandchild that still
-    // holds the stdout pipe. Do NOT join the reader on that path: the thread
-    // detaches and exits when the grandchild does, and the caller gets its
-    // `None` at the deadline instead of after the helper's full runtime.
+    // Close the job before joining: even a successfully exited wrapper may
+    // leave descendants holding stdout open. On timeout this also lets the
+    // reader finish instead of detaching a pipe-owning thread into the CLI.
+    #[cfg(windows)]
+    drop(job);
+    #[cfg(windows)]
+    if status.is_none() {
+        let _ = child.wait();
+        let _ = reader.join();
+        return None;
+    }
     let status = status?;
     let stdout = reader.join().ok()?;
     if !status.success() {
@@ -33497,7 +33510,7 @@ for line in sys.stdin:
             elapsed >= deadline,
             "the call must not return before its {deadline:?} deadline: took {elapsed:?}"
         );
-        // Without the detached-reader rule the call would block until the
+        // Without descendant cleanup the reader would block until the
         // helper's own ~20 s runtime. 10 s is a bounded window around the
         // deadline with 8 s of scheduler headroom, and still half the helper's
         // runtime, so a regression that joins the reader fails here.
@@ -33506,6 +33519,29 @@ for line in sys.stdin:
             elapsed < window,
             "the call must return near its {deadline:?} deadline, took {elapsed:?} \
              (the helper runs for about {helper_runtime:?})"
+        );
+    }
+
+    #[test]
+    fn headers_helper_success_reaps_descendants_holding_stdout() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = helper_file(
+            dir.path(),
+            "detached.cmd",
+            "start \"\" /b cmd.exe /d /s /c \"ping -n 21 127.0.0.1 >nul\"\r\necho {\"A\":\"b\"}",
+        );
+        let started = Instant::now();
+        let stdout = run_headers_helper_with_timeout(
+            &helper,
+            "srv",
+            "https://x.test/mcp",
+            Duration::from_secs(5),
+        )
+        .expect("the wrapper itself succeeds");
+        assert_eq!(String::from_utf8(stdout).unwrap().trim(), "{\"A\":\"b\"}");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "an inherited pipe must not wait for the 20s descendant"
         );
     }
 

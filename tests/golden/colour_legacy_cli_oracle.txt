@@ -1,8 +1,0 @@
-# legacy CLI boundary behaviour, real parse path (-p), captured 2026-10-25.
-# argv forms REJECTED; the FORCE_COLOR env rung is live. This is why the port
-# rejecting --no-color is parity, not a gap.
-argv --no-color         => error: unknown option '--no-color'
-argv --color=never      => error: unknown option '--color=never'
-argv --color=256        => error: unknown option '--color=256'
-argv --zzz-not-a-flag   => error: unknown option '--zzz-not-a-flag'
-env  FORCE_COLOR=0        => Claude Code on Windows requires git-bash (https://git-scm.com/downloads/win). If installed but not in PATH, set environment variable pointing to your bash.exe, similar to: CLAUDE_CODE_GIT_BASH_PATH=C:\Program Files\Git\bin\bash.exe

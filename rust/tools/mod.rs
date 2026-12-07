@@ -6267,7 +6267,7 @@ mod tests {
                 Some(json!({
                     "type": "string",
                     "description": "Optional reasoning effort for this run. Omit to use the agent definition's effort or the parent's selection. Cannot enable thinking when the parent has turned it off.",
-                    "enum": ["none", "low", "medium", "high", "max"]
+                    "enum": ["none", "low", "medium", "high", "xhigh", "max"]
                 }))
             );
         }
@@ -7460,6 +7460,80 @@ mod tests {
             result.content
         );
         assert!(result.content.contains("<usage>"), "{}", result.content);
+    }
+
+    #[test]
+    fn agent_dispatch_passes_the_parent_tool_pool_and_session_context_to_the_runner() {
+        let root = tempfile::tempdir().unwrap();
+        let mut roster = crate::agents::built_in_agents();
+        let general = roster
+            .iter_mut()
+            .find(|definition| definition.agent_type == "general-purpose")
+            .expect("the general-purpose agent must be available");
+        general.tools = Some(vec![
+            "Read".to_owned(),
+            "Write".to_owned(),
+            "Bash".to_owned(),
+        ]);
+
+        let mut tools = LocalTools::new(root.path()).unwrap();
+        tools.set_session_id("parent-session");
+        tools.set_agent_parent_transcript("parent-transcript.jsonl".to_owned());
+        tools.set_advertised_tools(vec![
+            "Read".to_owned(),
+            "Grep".to_owned(),
+            "Write".to_owned(),
+        ]);
+        tools.set_agent_denied_tool_names(vec!["Write".to_owned()]);
+        tools.set_agent_roster(roster);
+        let runner = Arc::new(DispatchRunner {
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        tools.set_subagent_runner(runner.clone());
+
+        let entered_plan = tools.execute(&call("enter-plan", "EnterPlanMode", json!({})));
+        assert!(!entered_plan.is_error, "{}", entered_plan.content);
+
+        let result = tools.execute(&call(
+            "parent-agent-tool-use",
+            AGENT_TOOL_NAME,
+            json!({
+                "description": "Inspect the project",
+                "prompt": "Check the requested files",
+                "subagent_type": "general-purpose"
+            }),
+        ));
+        assert!(!result.is_error, "{}", result.content);
+        assert!(result.content.contains("fork report"), "{}", result.content);
+
+        let seen = runner
+            .seen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(
+            seen.len(),
+            1,
+            "the real Agent dispatch must call the runner"
+        );
+        let request = &seen[0];
+        assert_eq!(
+            request.parent_tool_use_id.as_deref(),
+            Some("parent-agent-tool-use")
+        );
+        assert_eq!(request.session_id, "parent-session");
+        assert_eq!(request.cwd, root.path().canonicalize().unwrap());
+        assert_eq!(
+            request
+                .parent_advertised_tools
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["Read", "Grep"]
+        );
+        assert_eq!(request.tools, vec!["Read"]);
+        assert_eq!(request.permission_mode.as_deref(), Some("plan"));
     }
 
     #[test]
@@ -8867,6 +8941,9 @@ mod tests {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .push(request.clone());
             Ok(crate::agents::SubagentOutcome {
+                content: vec![crate::agents::SubagentTextBlock {
+                    text: "fork report".to_owned(),
+                }],
                 last_assistant_message: Some("fork report".into()),
                 ..Default::default()
             })

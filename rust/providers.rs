@@ -1698,6 +1698,7 @@ impl ChatThinking {
             Some("low") => Some("low"),
             Some("medium") => Some("medium"),
             Some("high") => Some("high"),
+            Some("xhigh") => Some("xhigh"),
             Some("max") => Some("max"),
             Some(n) if n.parse::<i64>().is_ok() => Some("high"),
             _ => None,
@@ -3080,7 +3081,7 @@ fn gemini_thinking_budget(model: &str, effort: &str, output_cap: u32) -> Result<
         "none" => return Ok(None),
         "low" => 1024,
         "medium" => 4096,
-        "high" | "max" => 8192,
+        "high" | "xhigh" | "max" => 8192,
         level if level.parse::<i64>().is_ok() => 8192,
         other => bail!("unsupported Gemini reasoning_effort: {other}"),
     };
@@ -5087,7 +5088,7 @@ mod tests {
 
     #[test]
     fn effort_wire_chat_distinguishes_explicit_levels_without_enabling_disabled_thinking() {
-        for effort in ["none", "low", "medium", "high", "max"] {
+        for effort in ["none", "low", "medium", "high", "xhigh", "max"] {
             let options = RichOptions {
                 reasoning_effort: Some(effort.into()),
                 ..Default::default()
@@ -5158,7 +5159,7 @@ mod tests {
 
     #[test]
     fn effort_wire_responses_none_max_and_summary_match_legacy() {
-        for effort in ["none", "low", "medium", "high", "max"] {
+        for effort in ["none", "low", "medium", "high", "xhigh", "max"] {
             let body = RESPONSES
                 .rich_body(
                     "fake-model",

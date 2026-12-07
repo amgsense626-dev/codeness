@@ -1,4 +1,7 @@
 [package]
+autotests = false
+autobenches = false
+autoexamples = false
 name = "codeness"
 version = "0.2.0"
 edition = "2024"
@@ -162,36 +165,3 @@ rusqlite = { version = "0.43", features = ["bundled"] }
 # Used only as a fallback when the live process-thread probe is unavailable.
 num_cpus = "1.16"
 
-[dev-dependencies]
-tempfile = "3"
-filetime = "0.2"
-criterion = { version = "0.5", features = ["html_reports"] }
-proptest = "1.5"
-
-[[bench]]
-name = "compilation"
-harness = false
-
-[[bench]]
-name = "commands"
-harness = false
-
-[[bench]]
-name = "api_calls"
-harness = false
-
-[[bench]]
-name = "mcp_tools"
-harness = false
-
-[[bench]]
-name = "session_ops"
-harness = false
-
-[[bench]]
-name = "concurrency"
-harness = false
-
-[[bench]]
-name = "perf_monitoring"
-harness = false

@@ -5131,12 +5131,9 @@ impl SessionStore {
                 .write_all(&bytes)
                 .with_context(|| format!("could not write {}", temporary.path().display()))?;
         }
-        // Lenient, as this call site has always been: a filesystem that refuses
-        // an fsync must not turn a save that would otherwise succeed into an
-        // error. `doge_config.rs:268` is strict there because it is writing
-        // credentials; the commit's own atomicity comes from `persist` below,
-        // not from this call.
-        temporary.as_file().sync_all().ok();
+        temporary.as_file().sync_all().with_context(|| {
+            format!("could not flush session replacement for {}", path.display())
+        })?;
         temporary
             .persist(&path)
             .map_err(|error| error.error)

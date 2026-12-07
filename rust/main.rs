@@ -7641,7 +7641,7 @@ fn handle_action(
         }
         slash::Action::Effort(argument) => {
             let argument = argument.trim();
-            const USAGE: &str = "Usage: /effort [none|low|medium|high|max|auto|status]\nUse /effort status to see the active setting and reported token usage for the last response and its tool rounds. With auto, the provider chooses the level.";
+            const USAGE: &str = "Usage: /effort [none|low|medium|high|xhigh|max|auto|status]\nUse /effort status to see the active setting and reported token usage for the last response and its tool rounds. With auto, the provider chooses the level.";
             let lower = argument.to_ascii_lowercase();
             let env = model_runtime::EffortEnv::from_env();
             let describe = |registry: &ToolRegistry| {
@@ -7678,7 +7678,7 @@ fn handle_action(
                         println!("Effort level set to auto. {}", describe(registry));
                     }
                 }
-                "none" | "low" | "medium" | "high" | "max" => {
+                "none" | "low" | "medium" | "high" | "xhigh" | "max" => {
                     let saved = models.set_effort_level(options, Some(&lower))?;
                     registry.effort = models.request_effort();
                     registry.rich = true;
@@ -7695,7 +7695,7 @@ fn handle_action(
                     }
                 }
                 _ => println!(
-                    "Invalid argument: {argument}. Valid options are: none, low, medium, high, max, auto"
+                    "Invalid argument: {argument}. Valid options are: none, low, medium, high, xhigh, max, auto"
                 ),
             }
             Ok(())
@@ -7817,6 +7817,7 @@ fn handle_action(
             // stale value makes the next proactive check compact a
             // conversation the user just rewound.
             registry.last_usage = None;
+            registry.last_request_overhead_tokens = None;
             registry.last_input_tokens = None;
             state.save()?;
             println!("Rewound session to {count} messages.");
@@ -7973,6 +7974,7 @@ fn handle_action(
             state.clear_conversation(messages, &mut registry.history)?;
             registry.prompt_usage = Default::default();
             registry.last_usage = None;
+            registry.last_request_overhead_tokens = None;
             registry.last_input_tokens = None;
             // The attachment tag log described the conversation just discarded;
             // aligning it against the new one would attach old session tags to
@@ -8313,6 +8315,28 @@ fn input_tokens_from_usage(usage: Option<&serde_json::Value>) -> Option<u64> {
         .and_then(serde_json::Value::as_u64)
 }
 
+fn usage_has_input_tokens(usage: Option<&serde_json::Value>) -> bool {
+    let Some(usage) = usage else {
+        return false;
+    };
+    [
+        "input_tokens",
+        "prompt_tokens",
+        "promptTokenCount",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+        "cached_tokens",
+    ]
+    .into_iter()
+    .any(|key| {
+        usage
+            .get(key)
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+            > 0
+    })
+}
+
 /// Estimate a request history while counting system-role prompt blocks.
 ///
 /// `compact::estimate_rich_messages_tokens` intentionally ignores system
@@ -8328,6 +8352,57 @@ fn estimate_request_history_tokens(request_history: &[RichMessage]) -> i64 {
         }
     }
     compact::estimate_rich_messages_tokens(&countable)
+}
+
+fn estimate_request_tool_tokens(tools: &[ToolDefinition]) -> i64 {
+    if tools.is_empty() {
+        return 0;
+    }
+    let serialized =
+        serde_json::Value::Array(tools.iter().map(ToolDefinition::as_json).collect()).to_string();
+    compact::pad_token_estimate(compact::rough_token_count(&serialized))
+}
+
+fn estimate_request_overhead_tokens(
+    registry: &ToolRegistry,
+    request_tools: &[ToolDefinition],
+    request_additions: &[RichMessage],
+    provider: api::ProviderKind,
+) -> i64 {
+    let mut request = registry.request_history_with_tools(&[], request_tools);
+    request.extend_from_slice(request_additions);
+    if registry.search_enabled {
+        tool_discovery::insert_catalog(&mut request, &registry.search_pool, provider);
+    }
+    estimate_request_history_tokens(&request)
+        .saturating_add(estimate_request_tool_tokens(request_tools))
+}
+
+fn request_plan_for_turn(
+    definitions: &[ToolDefinition],
+    deferred_tools: &HashSet<String>,
+    conversation: &[RichMessage],
+    carried: &HashSet<String>,
+    search_enabled: bool,
+    permissions: &Permissions,
+    options: &api::RichOptions,
+    final_answer: &query_helpers::FinalAnswerRecovery,
+    continuation: &query_helpers::OutputContinuation,
+    has_completed_tools: bool,
+) -> (api::RichOptions, Vec<RichMessage>) {
+    let mut options = options.clone();
+    options.tools = tool_discovery::request_tools(
+        definitions,
+        deferred_tools,
+        conversation,
+        carried,
+        search_enabled,
+        permissions,
+    );
+    let mut request_additions = Vec::new();
+    continuation.append_to_request(&mut request_additions);
+    final_answer.prepare(&mut request_additions, &mut options, has_completed_tools);
+    (options, request_additions)
 }
 
 /// Tokens the model is actually holding in context right now.
@@ -8351,6 +8426,8 @@ fn context_tokens_in_use(
     registry: &ToolRegistry,
     conversation: &[RichMessage],
     provider: api::ProviderKind,
+    request_tools: &[ToolDefinition],
+    request_additions: &[RichMessage],
 ) -> i64 {
     let Some(tokens) = registry
         .last_usage
@@ -8364,12 +8441,16 @@ fn context_tokens_in_use(
         // transcript estimate. The token estimator intentionally ignores
         // system-role messages, so treat those prompt blocks as ordinary text
         // for this conservative estimate only.
-        let mut request = registry.request_history(conversation);
+        let mut request = registry.request_history_with_tools(conversation, request_tools);
+        request.extend_from_slice(request_additions);
         if registry.search_enabled {
             tool_discovery::insert_catalog(&mut request, &registry.search_pool, provider);
         }
-        return estimate_request_history_tokens(&request);
+        return estimate_request_history_tokens(&request)
+            .saturating_add(estimate_request_tool_tokens(request_tools));
     };
+    let request_overhead_tokens =
+        estimate_request_overhead_tokens(registry, request_tools, request_additions, provider);
     // `tokenCountWithEstimation` (`tokens.ts:214-261`, the input
     // `autoCompact.ts:225` reads) is the newest response's full context PLUS a
     // rough estimate of every message appended after it. This port's usage is
@@ -8385,7 +8466,11 @@ fn context_tokens_in_use(
         .rposition(|message| message.role == "assistant")
         .map_or(0, |index| index.saturating_add(1));
     let tail = compact::estimate_rich_messages_tokens(&conversation[tail_start..]);
-    tokens.saturating_add(tail)
+    let previous_overhead_tokens = registry.last_request_overhead_tokens.unwrap_or_default();
+    let request_overhead_delta = request_overhead_tokens.saturating_sub(previous_overhead_tokens);
+    tokens
+        .saturating_add(tail)
+        .saturating_add(request_overhead_delta)
 }
 
 /// Transcript path for a session, used for the `read the full transcript at:`
@@ -8590,7 +8675,7 @@ fn request_summary_text(
         // (`:1639-1643`). The plain `send_cancelable` has no way to say so — it
         // never sees a `RichOptions` — so the aux intent carries it. See
         // `AuxThinking`.
-        client.send_cancelable_aux(messages, cancel, api::AuxThinking::Disabled)
+        client.send_complete_cancelable_aux(messages, cancel, api::AuxThinking::Disabled)
     })
     .map_err(
         |error| match compact::compact_summary_failure_text(&error) {
@@ -8681,6 +8766,7 @@ fn apply_rewind_request(
             // removed turn would otherwise be zipped onto an older human turn.
             registry.turn_history.clear();
             registry.last_usage = None;
+            registry.last_request_overhead_tokens = None;
             registry.last_input_tokens = None;
             session.metadata.last_usage = None;
             state.session = Some(session);
@@ -8787,6 +8873,7 @@ fn apply_rewind_request(
     // the tag log and the usage snapshot both described the removed tail.
     registry.turn_history.clear();
     registry.last_usage = None;
+    registry.last_request_overhead_tokens = None;
     registry.last_input_tokens = None;
     session.metadata.last_usage = None;
     state.session = Some(session);
@@ -11014,7 +11101,7 @@ impl DefaultPrompt {
     /// A no-op when neither value moved, so an unchanged turn re-sends the exact
     /// bytes the previous request cached rather than a re-rendered copy.
     fn refresh_live_environment(&mut self, cwd: &std::path::Path, is_worktree: bool) {
-        let cwd = cwd.to_string_lossy().into_owned();
+        let cwd = prompt_environment::display_path(cwd);
         // `--bare` renders `CWD: {cwd}` on every request
         // (`src/constants/prompts.ts:452`), so its prompt reads the live value
         // even though it has no environment section to re-render.
@@ -11659,8 +11746,10 @@ mod worktree_turn_prompt_tests {
     /// (`src/constants/prompts.ts:674-681`).
     #[test]
     fn a_mid_session_worktree_change_reaches_the_next_turn_prompt() {
+        let process_cwd = tempfile::tempdir().unwrap();
         let original = tempfile::tempdir().unwrap();
         let worktree = tempfile::tempdir().unwrap();
+        let _cwd = crate::test_support::CwdGuard::enter(process_cwd.path());
         let mut registry = seeded_registry(original.path());
 
         let before = registry.default_system_text().expect("a default prompt");
@@ -11689,14 +11778,22 @@ mod worktree_turn_prompt_tests {
                 worktree.path(),
                 "creator",
             )));
-        registry.refresh_turn_prompt(worktree.path());
+        registry
+            .local
+            .workspace_mut()
+            .switch_root(worktree.path())
+            .unwrap();
+        registry.refresh_turn_prompt();
+        assert_eq!(
+            std::env::current_dir().unwrap(),
+            process_cwd.path(),
+            "refreshing the prompt reads the session workspace without changing process cwd"
+        );
 
         let after = registry.default_system_text().expect("a default prompt");
+        let expected_cwd = prompt_environment::display_path(registry.local.workspace().root());
         assert!(
-            after.contains(&format!(
-                "Primary working directory: {}",
-                worktree.path().to_string_lossy()
-            )),
+            after.contains(&format!("Primary working directory: {}", expected_cwd)),
             "the next turn must name the worktree as the working directory: {after}"
         );
         assert!(
@@ -11729,7 +11826,7 @@ mod worktree_turn_prompt_tests {
 
         // A second turn with no transition is a no-op: the cached prefix is
         // re-sent byte-for-byte rather than re-rendered.
-        registry.refresh_turn_prompt(worktree.path());
+        registry.refresh_turn_prompt();
         assert_eq!(
             registry.default_system_text().expect("a default prompt"),
             after,
@@ -11739,7 +11836,12 @@ mod worktree_turn_prompt_tests {
         // `ExitWorktree`: the record is dropped and the session is back in the
         // launch directory.
         registry.local.clear_worktree_session();
-        registry.refresh_turn_prompt(original.path());
+        registry
+            .local
+            .workspace_mut()
+            .switch_root(original.path())
+            .unwrap();
+        registry.refresh_turn_prompt();
         let exited = registry.default_system_text().expect("a default prompt");
         assert!(
             !exited.contains(WORKTREE_NOTE),
@@ -11777,7 +11879,12 @@ mod worktree_turn_prompt_tests {
                 worktree.path(),
                 "creator",
             )));
-        registry.refresh_turn_prompt(worktree.path());
+        registry
+            .local
+            .workspace_mut()
+            .switch_root(worktree.path())
+            .unwrap();
+        registry.refresh_turn_prompt();
 
         let text = registry.default_system_text().expect("a bare prompt");
         assert!(
@@ -13377,9 +13484,7 @@ fn ask_with_cancel_and_sdk_permission(
         // reads `getCwd()` and `getCurrentWorktreeSession()` on each turn
         // (`src/constants/prompts.ts:674-681`), and both are process state any
         // turn's tools can move.
-        if let Ok(cwd) = std::env::current_dir() {
-            registry.refresh_turn_prompt(&cwd);
-        }
+        registry.refresh_turn_prompt();
         let mut rollback_len = messages.len();
         // Capture the pre-turn filesystem state before the user request can cause
         // any Write/Edit/NotebookEdit calls. The visible message count is stable
@@ -13423,10 +13528,14 @@ fn ask_with_cancel_and_sdk_permission(
             )
         } else {
             client
-                .send_cancelable(&registry.request_messages(messages), &cancel)
+                .send_cancelable(
+                    &registry.request_messages_with_tools(messages, &[]),
+                    &cancel,
+                )
                 .and_then(|answer| {
                     // This text-only path returns no provider usage with the answer.
                     registry.last_usage = None;
+                    registry.last_request_overhead_tokens = None;
                     registry.last_input_tokens = None;
                     registry.prompt_usage = Default::default();
                     let mut history = session::reconcile_rich_history(
@@ -13764,6 +13873,9 @@ struct ToolRegistry {
     /// The `token_usage` attachment wants the SUM with the cache and output
     /// halves, which is why the whole object is retained rather than re-derived.
     last_usage: Option<serde_json::Value>,
+    /// Estimated request-only prompt, catalog and schema tokens included in
+    /// the request that produced `last_usage`.
+    last_request_overhead_tokens: Option<i64>,
     prompt_usage: tokens::PromptOutputUsage,
     /// The saved cost state restored by `restoreCostStateForSession`
     /// (`src/cost-tracker.ts:130-138`). Legacy's restore writes the process
@@ -14553,18 +14665,44 @@ impl ToolRegistry {
             .close()
     }
 
-    fn default_system_text(&self) -> Option<String> {
+    fn prompt_input_for_request_tools(
+        &self,
+        request_tools: Option<&[ToolDefinition]>,
+    ) -> Option<system_prompt::PromptInput> {
         self.default_prompt.as_ref().map(|prompt| {
-            let instructions = self
-                .mcp
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .all_instructions();
-            system_prompt::wire_text(
-                &system_prompt::sections(&prompt.input, &instructions),
-                self.default_prompt_append.as_deref(),
-            )
+            let mut input = prompt.input.clone();
+            if let Some(request_tools) = request_tools {
+                input.tools = request_tools.iter().map(|tool| tool.name.clone()).collect();
+                input.deferred_tools = request_tools
+                    .iter()
+                    .filter(|tool| tool.defer_loading)
+                    .map(|tool| tool.name.clone())
+                    .collect();
+                input.tool_search_enabled =
+                    Some(request_tools.iter().any(|tool| tool.name == "ToolSearch"));
+            }
+            input
         })
+    }
+
+    fn default_system_text(&self) -> Option<String> {
+        self.default_system_text_for_tools(None)
+    }
+
+    fn default_system_text_for_tools(
+        &self,
+        request_tools: Option<&[ToolDefinition]>,
+    ) -> Option<String> {
+        let input = self.prompt_input_for_request_tools(request_tools)?;
+        let instructions = self
+            .mcp
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .all_instructions();
+        Some(system_prompt::wire_text(
+            &system_prompt::sections(&input, &instructions),
+            self.default_prompt_append.as_deref(),
+        ))
     }
 
     /// The RICH-transport spelling of [`Self::default_system_text`].
@@ -14577,27 +14715,35 @@ impl ToolRegistry {
     /// static block's `scope:'global'` marker. The non-rich path keeps
     /// `default_system_text` so the marker never reaches a plain-string system
     /// parameter.
-    fn default_system_wire_text(&self) -> Option<String> {
-        self.default_prompt.as_ref().map(|prompt| {
-            let instructions = self
-                .mcp
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .all_instructions();
-            let mut sections = system_prompt::sections(&prompt.input, &instructions);
-            if prompt.input.compatible_provider {
-                return system_prompt::wire_text(&sections, self.default_prompt_append.as_deref());
-            }
-            sections.insert(
-                0,
-                system_prompt::cli_sysprompt_prefix(
-                    prompt.input.interactive,
-                    self.default_prompt_append.is_some(),
-                )
-                .to_owned(),
-            );
-            system_prompt::wire_text_with_boundary(&sections, self.default_prompt_append.as_deref())
-        })
+    fn default_system_wire_text_for_tools(
+        &self,
+        request_tools: Option<&[ToolDefinition]>,
+    ) -> Option<String> {
+        let input = self.prompt_input_for_request_tools(request_tools)?;
+        let instructions = self
+            .mcp
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .all_instructions();
+        let mut sections = system_prompt::sections(&input, &instructions);
+        if input.compatible_provider {
+            return Some(system_prompt::wire_text(
+                &sections,
+                self.default_prompt_append.as_deref(),
+            ));
+        }
+        sections.insert(
+            0,
+            system_prompt::cli_sysprompt_prefix(
+                input.interactive,
+                self.default_prompt_append.is_some(),
+            )
+            .to_owned(),
+        );
+        Some(system_prompt::wire_text_with_boundary(
+            &sections,
+            self.default_prompt_append.as_deref(),
+        ))
     }
 
     /// The individual prompt sections `analyzeContextUsage` counts
@@ -14674,10 +14820,11 @@ impl ToolRegistry {
     /// Nothing else is rebuilt: the settings, memory, output-style and skill
     /// discovery behind the rest of the prompt stay the startup capture, so this
     /// cannot turn a turn into a re-capture.
-    fn refresh_turn_prompt(&mut self, cwd: &std::path::Path) {
+    fn refresh_turn_prompt(&mut self) {
+        let cwd = self.local.workspace().root().to_path_buf();
         let is_worktree = self.local.worktree_session().is_some();
         if let Some(prompt) = self.default_prompt.as_mut() {
-            prompt.refresh_live_environment(cwd, is_worktree);
+            prompt.refresh_live_environment(&cwd, is_worktree);
         }
     }
 
@@ -14700,17 +14847,25 @@ impl ToolRegistry {
         }
     }
 
-    fn request_messages(&self, messages: &[Message]) -> Vec<Message> {
+    fn request_messages_with_tools(
+        &self,
+        messages: &[Message],
+        tools: &[ToolDefinition],
+    ) -> Vec<Message> {
         let mut request = messages.to_vec();
-        if let Some(text) = self.default_system_text() {
+        if let Some(text) = self.default_system_text_for_tools(Some(tools)) {
             request.insert(0, Message::system(text));
         }
         self.context.request_messages(&request)
     }
 
-    fn request_history(&self, messages: &[RichMessage]) -> Vec<RichMessage> {
+    fn request_history_with_tools(
+        &self,
+        messages: &[RichMessage],
+        tools: &[ToolDefinition],
+    ) -> Vec<RichMessage> {
         let mut request = messages.to_vec();
-        if let Some(text) = self.default_system_wire_text() {
+        if let Some(text) = self.default_system_wire_text_for_tools(Some(tools)) {
             request.insert(
                 0,
                 RichMessage {
@@ -15764,6 +15919,7 @@ impl ToolRegistry {
             sdk_url: options.sdk_url_enabled(),
             last_input_tokens: None,
             last_usage: None,
+            last_request_overhead_tokens: None,
             prompt_usage: Default::default(),
             restored_cost: None,
             output_style_setting,
@@ -21017,19 +21173,7 @@ fn try_auto_compact_in_turn(
             return Ok(true);
         }
     }
-    let round_messages: Vec<compact::RoundMessage<'_>> = conversation
-        .iter()
-        .map(|msg| compact::RoundMessage {
-            is_assistant: msg.role == "assistant",
-            api_message_id: None,
-        })
-        .collect();
-    let groups = compact::group_messages_by_api_round(&round_messages);
-    if groups.len() >= 2 && conversation.len() >= 3 {
-        let prefix_end = groups[groups.len() - 2]
-            .1
-            .max(2)
-            .min(conversation.len() - 1);
+    if let Some(prefix_end) = compact::rich_compact_prefix_end(conversation) {
         if prefix_end > 0 && prefix_end < conversation.len() {
             let transcript = rich_conversation_transcript(&conversation[..prefix_end]);
             let summary = request_compact_summary(client, &transcript, "", cancel)?;
@@ -22782,8 +22926,37 @@ fn ask_rich(
                 &compact::TIME_BASED_MC_CONFIG_DEFAULTS,
             );
             let auto_compact_enabled = compact::is_auto_compact_enabled_for_process();
-            let estimated_tokens =
-                context_tokens_in_use(registry, &conversation, client.provider()); // `autoCompactIfNeeded`'s decision (`autoCompact.ts:241-285`): the
+            let carried = state
+                .session
+                .as_ref()
+                .map(tool_discovery::session_discovered)
+                .unwrap_or_default();
+            registry.refresh_mcp_definitions();
+            let round_policy = registry.live_controls.as_ref().map(|control| {
+                let mut policy = permissions.clone();
+                policy.apply_mode(control.mode());
+                policy
+            });
+            let request_permissions = round_policy.as_ref().unwrap_or(permissions);
+            let (mut request_options, mut request_additions) = request_plan_for_turn(
+                &registry.definitions,
+                &registry.deferred_tools,
+                &conversation,
+                &carried,
+                registry.search_enabled,
+                request_permissions,
+                &options,
+                &final_answer,
+                &continuation,
+                last_completed_tool.is_some(),
+            );
+            let estimated_tokens = context_tokens_in_use(
+                registry,
+                &conversation,
+                client.provider(),
+                &request_options.tools,
+                &request_additions,
+            ); // `autoCompactIfNeeded`'s decision (`autoCompact.ts:241-285`): the
             // recursion guards, the reactive-only / context-collapse
             // suppressions, the threshold compare and the circuit breaker all
             // live in `compact`. This build is the external one, so every
@@ -22824,6 +22997,24 @@ fn ask_rich(
                         // A compaction rewrote the history, so the usage this
                         // tracked is no longer the context's shape.
                         registry.last_usage = None;
+                        registry.last_request_overhead_tokens = None;
+                        let carried = state
+                            .session
+                            .as_ref()
+                            .map(tool_discovery::session_discovered)
+                            .unwrap_or_default();
+                        (request_options, request_additions) = request_plan_for_turn(
+                            &registry.definitions,
+                            &registry.deferred_tools,
+                            &conversation,
+                            &carried,
+                            registry.search_enabled,
+                            request_permissions,
+                            &options,
+                            &final_answer,
+                            &continuation,
+                            last_completed_tool.is_some(),
+                        );
                     }
                     Ok(false) => {}
                     Err(_) => {
@@ -22850,37 +23041,10 @@ fn ask_rich(
                 session.metadata.thinking_mode = registry.thinking_mode.clone();
                 session.metadata.thinking_budget_tokens = registry.thinking_budget_tokens;
             }
-            let carried = state
-                .session
-                .as_ref()
-                .map(tool_discovery::session_discovered)
-                .unwrap_or_default();
-            // The MCP registry may have refreshed its tool list since the last
-            // request (`notifications/tools/list_changed`, auth reconnect);
-            // legacy advertises the live set on every request.
-            registry.refresh_mcp_definitions();
-            let round_policy = registry.live_controls.as_ref().map(|control| {
-                let mut policy = permissions.clone();
-                policy.apply_mode(control.mode());
-                policy
-            });
-            let permissions = round_policy.as_ref().unwrap_or(permissions);
-            options.tools = tool_discovery::request_tools(
-                &registry.definitions,
-                &registry.deferred_tools,
-                &conversation,
-                &carried,
-                registry.search_enabled,
-                permissions,
-            );
+            options = request_options;
             let mut request_history =
                 tool_discovery::request_history(&conversation, registry.search_enabled);
-            continuation.append_to_request(&mut request_history);
-            final_answer.prepare(
-                &mut request_history,
-                &mut options,
-                last_completed_tool.is_some(),
-            );
+            request_history.extend_from_slice(&request_additions);
             // `applyToolResultBudget(messagesForQuery, contentReplacementState,
             // …, new Set(options.tools.filter(t =>
             // !Number.isFinite(t.maxResultSizeChars)).map(t => t.name))`
@@ -22917,7 +23081,7 @@ fn ask_rich(
             {
                 request_history = session.resume_wire_history(request_history, prior_history_len);
             }
-            request_history = registry.request_history(&request_history);
+            request_history = registry.request_history_with_tools(&request_history, &options.tools);
             if registry.search_enabled {
                 tool_discovery::insert_catalog(
                     &mut request_history,
@@ -22953,6 +23117,12 @@ fn ask_rich(
                 live.effort
                     .begin_request(busy_effort_mirror(client, registry), &mut options);
             }
+            let request_overhead_tokens = estimate_request_overhead_tokens(
+                registry,
+                &options.tools,
+                &request_additions,
+                client.provider(),
+            );
             let turn = if registry.stream {
                 // Start this request's clock BEFORE the call. Without this the
                 // streaming path never ran `begin_request`, so the footer kept
@@ -23144,6 +23314,7 @@ fn ask_rich(
                                 turn_index = turn_index.saturating_sub(1);
                                 registry.last_input_tokens = None;
                                 registry.last_usage = None;
+                                registry.last_request_overhead_tokens = None;
                                 continue;
                             }
                         }
@@ -23268,6 +23439,9 @@ fn ask_rich(
                     continuation.retain_cut(&turn, resume);
                     registry.last_input_tokens = input_tokens_from_usage(turn.usage.as_ref());
                     registry.last_usage = turn.usage.clone();
+                    registry.last_request_overhead_tokens =
+                        usage_has_input_tokens(turn.usage.as_ref())
+                            .then_some(request_overhead_tokens);
                     // A recovery transition carries `turnCount` over unchanged
                     // (`src/query.ts:1231-1244`), so it must not spend a
                     // `--max-turns` slot — the same undo the reactive-compact
@@ -23285,6 +23459,8 @@ fn ask_rich(
             if final_answer.observe(&turn, &options, continuation.awaiting_fragment())? {
                 registry.last_input_tokens = input_tokens_from_usage(turn.usage.as_ref());
                 registry.last_usage = turn.usage.clone();
+                registry.last_request_overhead_tokens =
+                    usage_has_input_tokens(turn.usage.as_ref()).then_some(request_overhead_tokens);
                 turn_index = turn_index.saturating_sub(1);
                 continue;
             }
@@ -23313,6 +23489,8 @@ fn ask_rich(
                 turn.tool_calls.clear();
                 registry.last_input_tokens = input_tokens_from_usage(turn.usage.as_ref());
                 registry.last_usage = turn.usage.clone();
+                registry.last_request_overhead_tokens =
+                    usage_has_input_tokens(turn.usage.as_ref()).then_some(request_overhead_tokens);
                 conversation.push(turn.assistant_message());
                 messages.push(Message::assistant(text));
                 let history = session::reconcile_rich_history(messages, &conversation);
@@ -23342,6 +23520,8 @@ fn ask_rich(
             }
             registry.last_input_tokens = input_tokens_from_usage(turn.usage.as_ref());
             registry.last_usage = turn.usage.clone();
+            registry.last_request_overhead_tokens =
+                usage_has_input_tokens(turn.usage.as_ref()).then_some(request_overhead_tokens);
             // `src/query.ts:1001-1008` — the post-sampling hook point. The
             // assistant turn exists and its usage is recorded, but no tool has
             // run and the message is not yet committed to the transcript: the
@@ -24887,6 +25067,7 @@ mod command_queue_turn_tests {
             sdk_url: false,
             last_input_tokens: None,
             last_usage: None,
+            last_request_overhead_tokens: None,
             prompt_usage: Default::default(),
             restored_cost: None,
             // No settings document in the unit-test doubles, so this is
@@ -24931,6 +25112,12 @@ mod command_queue_turn_tests {
     fn context_tokens_in_use_estimates_the_tail_after_the_last_response() {
         let dir = tempfile::tempdir().unwrap();
         let mut registry = test_registry(dir.path());
+        assert!(!usage_has_input_tokens(Some(&serde_json::json!({
+            "output_tokens": 42,
+        }))));
+        assert!(usage_has_input_tokens(Some(&serde_json::json!({
+            "cache_read_input_tokens": 42,
+        }))));
         let conversation = vec![
             RichMessage::user("an earlier prompt"),
             RichMessage {
@@ -24944,7 +25131,13 @@ mod command_queue_turn_tests {
         // No reported usage: the whole conversation is estimated.
         registry.last_usage = None;
         assert_eq!(
-            context_tokens_in_use(&registry, &conversation, api::ProviderKind::Anthropic),
+            context_tokens_in_use(
+                &registry,
+                &conversation,
+                api::ProviderKind::Anthropic,
+                &[],
+                &[],
+            ),
             compact::estimate_rich_messages_tokens(&conversation)
         );
 
@@ -24954,14 +25147,20 @@ mod command_queue_turn_tests {
             environment: None,
         });
         registry.default_prompt_append = Some("project instruction ".repeat(4_000));
-        let request = registry.request_history(&conversation);
+        let request = registry.request_history_with_tools(&conversation, &[]);
         let request_tokens = estimate_request_history_tokens(&request);
         assert!(
             request_tokens > compact::estimate_rich_messages_tokens(&conversation),
             "the request-only system prompt must contribute to the no-usage estimate"
         );
         assert_eq!(
-            context_tokens_in_use(&registry, &conversation, api::ProviderKind::Anthropic),
+            context_tokens_in_use(
+                &registry,
+                &conversation,
+                api::ProviderKind::Anthropic,
+                &[],
+                &[],
+            ),
             request_tokens,
             "the first request estimate must include system prompt and appended instructions"
         );
@@ -24973,17 +25172,95 @@ mod command_queue_turn_tests {
             "cache_read_input_tokens": 500,
             "output_tokens": 100,
         }));
+        registry.last_request_overhead_tokens = Some(estimate_request_overhead_tokens(
+            &registry,
+            &[],
+            &[],
+            api::ProviderKind::Anthropic,
+        ));
         let tail = compact::estimate_rich_messages_tokens(&conversation[2..]);
         assert!(tail > 0, "the new prompt must contribute tokens");
         assert_eq!(
-            context_tokens_in_use(&registry, &conversation, api::ProviderKind::Anthropic),
+            context_tokens_in_use(
+                &registry,
+                &conversation,
+                api::ProviderKind::Anthropic,
+                &[],
+                &[],
+            ),
             1_600 + tail,
             "the tail after the last response must be estimated on top of usage"
+        );
+
+        let mut continuation = query_helpers::OutputContinuation::default();
+        continuation.retain_cut(
+            &api::ProviderTurn {
+                content: vec![api::ContentBlock::Text("partial answer".into())],
+                tool_calls: Vec::new(),
+                usage: None,
+                stop_reason: Some("max_tokens".into()),
+                status: api::TurnStatus::Incomplete("max_tokens".into()),
+                message_id: None,
+            },
+            "resume from the cut",
+        );
+        let (recovery_options, request_additions) = request_plan_for_turn(
+            &[],
+            &HashSet::new(),
+            &conversation,
+            &HashSet::new(),
+            false,
+            &Permissions::default(),
+            &api::RichOptions::default(),
+            &query_helpers::FinalAnswerRecovery::Requested,
+            &continuation,
+            false,
+        );
+        assert_eq!(request_additions.len(), 3);
+        let recovery_tokens = estimate_request_history_tokens(&request_additions);
+        assert!(recovery_tokens > 0);
+        registry.last_usage = None;
+        let recovery_history =
+            registry.request_history_with_tools(&conversation, &recovery_options.tools);
+        assert_eq!(
+            context_tokens_in_use(
+                &registry,
+                &conversation,
+                api::ProviderKind::Anthropic,
+                &recovery_options.tools,
+                &request_additions,
+            ),
+            estimate_request_history_tokens(&recovery_history)
+                + estimate_request_tool_tokens(&recovery_options.tools)
+                + recovery_tokens,
+            "no-usage preflight must include continuation and final-answer request additions"
+        );
+        registry.last_request_overhead_tokens = Some(estimate_request_overhead_tokens(
+            &registry,
+            &recovery_options.tools,
+            &request_additions,
+            api::ProviderKind::Anthropic,
+        ));
+        registry.last_usage = Some(serde_json::json!({
+            "input_tokens": 1_000,
+            "cache_read_input_tokens": 500,
+            "output_tokens": 100,
+        }));
+        assert_eq!(
+            context_tokens_in_use(
+                &registry,
+                &conversation,
+                api::ProviderKind::Anthropic,
+                &recovery_options.tools,
+                &request_additions,
+            ),
+            1_600 + tail,
+            "provider usage baseline must account for the recovery-only prompt"
         );
     }
 
     #[test]
-    fn context_preflight_counts_prompt_and_catalog_without_mutating_or_double_counting() {
+    fn context_preflight_counts_prompt_catalog_and_advertised_schemas_without_double_counting() {
         let dir = tempfile::tempdir().unwrap();
         let _cwd = crate::test_support::CwdGuard::enter(dir.path());
         let _env = crate::test_support::EnvGuard::new(&[
@@ -25026,10 +25303,48 @@ mod command_queue_turn_tests {
             "mcp__fixture__deferred",
             "catalog-only description",
         )];
+        registry.definitions = vec![
+            ToolDefinition::new("ToolSearch", "search", serde_json::json!({"type":"object"})),
+            ToolDefinition::new(
+                "Read",
+                format!("advertised {}", "schema ".repeat(500)),
+                serde_json::json!({"type":"object","description":"advertised schema"}),
+            ),
+            ToolDefinition::new(
+                "DeniedFixture",
+                format!("denied {}", "schema ".repeat(1_000)),
+                serde_json::json!({"type":"object","description":"denied schema"}),
+            ),
+            ToolDefinition::new(
+                "mcp__fixture__deferred",
+                format!("deferred {}", "schema ".repeat(1_000)),
+                serde_json::json!({"type":"object","description":"deferred schema"}),
+            ),
+        ];
+        registry.deferred_tools = HashSet::from(["mcp__fixture__deferred".to_owned()]);
+        let permissions =
+            permissions::Permissions::with_tool_filters(None::<[&str; 0]>, ["DeniedFixture"]);
         let conversation = vec![RichMessage::user("prompt")];
+        let carried = HashSet::new();
+        let request_tools = tool_discovery::request_tools(
+            &registry.definitions,
+            &registry.deferred_tools,
+            &conversation,
+            &carried,
+            true,
+            &permissions,
+        );
+        assert_eq!(
+            request_tools
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            ["ToolSearch", "Read"],
+            "permission-denied and undiscovered deferred schemas are not sent"
+        );
         let original = serde_json::to_value(&conversation).unwrap();
         let transcript_tokens = compact::estimate_rich_messages_tokens(&conversation);
-        let request = registry.request_history(&conversation);
+        let request = registry.request_history_with_tools(&conversation, &request_tools);
         assert!(
             request.iter().any(|message| {
                 message.role == "user"
@@ -25047,21 +25362,32 @@ mod command_queue_turn_tests {
             api::ProviderKind::Anthropic,
         );
         let request_tokens = estimate_request_history_tokens(&request_with_catalog);
+        let advertised_schema_tokens = estimate_request_tool_tokens(&request_tools);
         assert!(
-            request_tokens > transcript_tokens + 1,
-            "request-only prompt and deferred catalog must affect the estimate"
+            request_tokens > transcript_tokens + 1 && advertised_schema_tokens > 0,
+            "request-only prompt/catalog and advertised schemas must affect the estimate"
         );
 
         registry.last_usage = None;
-        let no_usage =
-            context_tokens_in_use(&registry, &conversation, api::ProviderKind::Anthropic);
+        let no_usage = context_tokens_in_use(
+            &registry,
+            &conversation,
+            api::ProviderKind::Anthropic,
+            &request_tools,
+            &[],
+        );
         registry.last_usage = Some(serde_json::json!({
             "input_tokens": 0,
             "output_tokens": 0,
         }));
-        let zero_usage =
-            context_tokens_in_use(&registry, &conversation, api::ProviderKind::Anthropic);
-        assert_eq!(no_usage, request_tokens);
+        let zero_usage = context_tokens_in_use(
+            &registry,
+            &conversation,
+            api::ProviderKind::Anthropic,
+            &request_tools,
+            &[],
+        );
+        assert_eq!(no_usage, request_tokens + advertised_schema_tokens);
         assert_eq!(
             zero_usage, no_usage,
             "zero usage must use the request estimate"
@@ -25088,6 +25414,14 @@ mod command_queue_turn_tests {
             })
         }));
 
+        let previous_overhead = estimate_request_overhead_tokens(
+            &registry,
+            &request_tools,
+            &[],
+            api::ProviderKind::Anthropic,
+        );
+        registry.last_request_overhead_tokens = Some(previous_overhead);
+
         let threshold = transcript_tokens + (request_tokens - transcript_tokens) / 2;
         let inputs = |token_count| compact::AutoCompactInputs {
             token_count,
@@ -25107,17 +25441,116 @@ mod command_queue_turn_tests {
             "input_tokens": 100,
             "output_tokens": 20,
         }));
+        let discovered = HashSet::from(["mcp__fixture__deferred".to_owned()]);
+        let discovered_tools = tool_discovery::request_tools(
+            &registry.definitions,
+            &registry.deferred_tools,
+            &conversation,
+            &discovered,
+            true,
+            &permissions,
+        );
+        assert!(
+            discovered_tools
+                .iter()
+                .any(|tool| tool.name == "mcp__fixture__deferred")
+        );
+        let current_overhead = estimate_request_overhead_tokens(
+            &registry,
+            &discovered_tools,
+            &[],
+            api::ProviderKind::Anthropic,
+        );
+        assert!(current_overhead > previous_overhead);
         let tail = compact::estimate_rich_messages_tokens(&conversation);
         assert_eq!(
-            context_tokens_in_use(&registry, &conversation, api::ProviderKind::Anthropic),
-            120 + tail,
-            "reported usage already covers the request-only prompt and catalog"
+            context_tokens_in_use(
+                &registry,
+                &conversation,
+                api::ProviderKind::Anthropic,
+                &discovered_tools,
+                &[],
+            ),
+            120 + tail + current_overhead - previous_overhead,
+            "usage already covers the previous request prompt, catalog and schemas"
         );
         assert_eq!(
             serde_json::to_value(&conversation).unwrap(),
             original,
             "usage path must not mutate transcript history"
         );
+    }
+
+    #[test]
+    fn request_tool_selection_tracks_deferred_references_after_compaction() {
+        let definitions = vec![
+            ToolDefinition::new("ToolSearch", "search", serde_json::json!({"type":"object"})),
+            ToolDefinition::new("Read", "read", serde_json::json!({"type":"object"})),
+            ToolDefinition::new(
+                "mcp__fixture__deferred",
+                "deferred read",
+                serde_json::json!({"type":"object"}),
+            ),
+        ];
+        let deferred_tools = HashSet::from(["mcp__fixture__deferred".to_owned()]);
+        let carried = HashSet::new();
+        let permissions = Permissions::default();
+        let options = api::RichOptions::default();
+        let final_answer = query_helpers::FinalAnswerRecovery::default();
+        let conversation = vec![RichMessage {
+            role: "user".into(),
+            content: vec![api::ContentBlock::ToolReferences {
+                id: "search-1".into(),
+                names: vec!["mcp__fixture__deferred".into()],
+            }],
+            is_meta: None,
+        }];
+        let (before_options, before_additions) = request_plan_for_turn(
+            &definitions,
+            &deferred_tools,
+            &conversation,
+            &carried,
+            true,
+            &permissions,
+            &options,
+            &final_answer,
+            &query_helpers::OutputContinuation::default(),
+            false,
+        );
+        assert!(
+            before_options
+                .tools
+                .iter()
+                .any(|tool| tool.name == "mcp__fixture__deferred")
+        );
+        assert!(before_additions.is_empty());
+
+        let compacted = vec![RichMessage::user("A summary of the earlier work")];
+        let (after_options, after_additions) = request_plan_for_turn(
+            &definitions,
+            &deferred_tools,
+            &compacted,
+            &carried,
+            true,
+            &permissions,
+            &options,
+            &final_answer,
+            &query_helpers::OutputContinuation::default(),
+            false,
+        );
+        assert!(
+            !after_options
+                .tools
+                .iter()
+                .any(|tool| tool.name == "mcp__fixture__deferred")
+        );
+        assert!(
+            after_options
+                .tools
+                .iter()
+                .any(|tool| tool.name == "ToolSearch")
+        );
+        assert!(after_additions.is_empty());
     }
 
     /// Every action that replaces or truncates the provider transcript must

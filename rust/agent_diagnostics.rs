@@ -676,6 +676,17 @@ impl AgentRunMonitor {
         self.with_context(AgentExecutionContext::begin_tool_call)
     }
 
+    /// Calls that may still be dispatched by this run. Parallel batches must
+    /// be capped before execution, since completion records each call later.
+    pub fn remaining_tool_calls(&self) -> Result<Option<u32>> {
+        self.with_context(|context| {
+            Ok(context
+                .limits
+                .max_tool_calls
+                .map(|limit| limit.saturating_sub(context.usage.tool_calls)))
+        })
+    }
+
     pub fn tool_timeout(&self) -> Duration {
         self.with_context(|context| Ok(context.limits.tool_timeout))
             .unwrap_or(Duration::from_secs(300))

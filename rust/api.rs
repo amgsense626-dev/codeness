@@ -5624,6 +5624,26 @@ impl ApiClient {
         cancel: &CancellationToken,
         thinking: AuxThinking,
     ) -> Result<String> {
+        self.send_cancelable_aux_inner(messages, cancel, thinking, false)
+    }
+
+    /// A loss-aware summary must never replace history with a truncated reply.
+    pub fn send_complete_cancelable_aux(
+        &self,
+        messages: &[Message],
+        cancel: &CancellationToken,
+        thinking: AuxThinking,
+    ) -> Result<String> {
+        self.send_cancelable_aux_inner(messages, cancel, thinking, true)
+    }
+
+    fn send_cancelable_aux_inner(
+        &self,
+        messages: &[Message],
+        cancel: &CancellationToken,
+        thinking: AuxThinking,
+        require_complete: bool,
+    ) -> Result<String> {
         let body = self.body_aux(messages, thinking)?;
         // Only `Disabled` needs to say anything: an absent intent must stay
         // absent (`None`), never become `RichOptions::default()`, whose
@@ -5641,7 +5661,11 @@ impl ApiClient {
             |response, cancel| {
                 let text = String::from_utf8(read_response_cancelable(response, cancel)?)
                     .context("provider response body is not UTF-8")?;
-                Ok(Attempt::Done(parse_response(self.kind, &text)?))
+                Ok(Attempt::Done(if require_complete {
+                    parse_complete_response(self.kind, &text)?
+                } else {
+                    parse_response(self.kind, &text)?
+                }))
             },
         )
     }
@@ -10685,6 +10709,19 @@ fn parse_response(kind: ProviderKind, text: &str) -> Result<String> {
     adapter_for(kind).text(&value)
 }
 
+fn parse_complete_response(kind: ProviderKind, text: &str) -> Result<String> {
+    let value: Value = serde_json::from_str(text).context("provider returned invalid JSON")?;
+    let adapter = adapter_for(kind);
+    let turn = adapter.turn(&value)?;
+    if turn.status != TurnStatus::Completed {
+        bail!(
+            "Compaction summary did not complete ({:?}); original conversation was preserved",
+            turn.status
+        );
+    }
+    adapter.text(&value)
+}
+
 // ---------------------------------------------------------------------------
 // `services/api/sessionIngress.ts` — session ingress and the teleport log
 // ---------------------------------------------------------------------------
@@ -12438,6 +12475,47 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("non-text")
+        );
+    }
+
+    #[test]
+    fn complete_summary_rejects_nonempty_truncated_provider_replies() {
+        for (kind, body) in [
+            (
+                ProviderKind::Anthropic,
+                serde_json::json!({
+                    "content":[{"type":"text","text":"partial constraints"}],
+                    "stop_reason":"max_tokens"
+                }),
+            ),
+            (
+                ProviderKind::OpenAiChat,
+                serde_json::json!({
+                    "choices":[{"message":{"content":"partial constraints"},"finish_reason":"length"}]
+                }),
+            ),
+            (
+                ProviderKind::OpenAiResponses,
+                serde_json::json!({
+                    "status":"incomplete", "incomplete_details":{"reason":"max_output_tokens"},
+                    "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"partial constraints"}]}]
+                }),
+            ),
+        ] {
+            let error = parse_complete_response(kind, &body.to_string()).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("original conversation was preserved"),
+                "{kind:?}: {error:#}"
+            );
+        }
+        let complete = serde_json::json!({
+            "content":[{"type":"text","text":"all constraints"}], "stop_reason":"end_turn"
+        });
+        assert_eq!(
+            parse_complete_response(ProviderKind::Anthropic, &complete.to_string()).unwrap(),
+            "all constraints"
         );
     }
 

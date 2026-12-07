@@ -266,7 +266,7 @@ mod tests {
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(before.contains("上下文 —%"), "{before}");
+        assert!(before.contains("—%"), "{before}");
 
         identity.commit_turn_usage(&band, finished);
         let after = identity
@@ -276,7 +276,7 @@ mod tests {
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(after.contains("上下文 1%"), "{after}");
+        assert!(after.contains("1%"), "{after}");
         assert!(!after.contains("Output avg"), "{after}");
         assert_eq!(
             identity.request_footer().usage.snapshot(finished),
@@ -348,7 +348,7 @@ mod tests {
         footer.usage.begin_request(now);
         let observed = now + std::time::Duration::from_secs(2);
         footer.observe(&json!({"input_tokens":7,"output_tokens":6}), observed);
-        for (width, budget) in [(125, 1), (48, 2), (30, 2)] {
+        for (width, budget) in [(125, 1), (48, 2), (24, 2)] {
             let rows = footer.rows(&effort, observed, width, budget, &theme);
             let text = rows
                 .iter()
@@ -356,7 +356,7 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n");
             assert!(rows.len() <= budget && rows.iter().all(|row| row.width() <= width as usize));
-            for expected in ["部署[128k] max", "上下文 1% 128k"] {
+            for expected in ["部署[128k] max", "1% 128k"] {
                 assert!(
                     text.contains(expected),
                     "{expected} missing at {width}: {text}"
@@ -411,7 +411,7 @@ mod tests {
                 rows.iter().all(|row| row.width() <= usize::from(width)),
                 "{width}: {text:?}"
             );
-            assert!(text.contains("上下文 100% 1M"), "{width}: {text:?}");
+            assert!(text.contains("100% 1M"), "{width}: {text:?}");
             if width >= 40 {
                 assert!(text.contains("max"), "{width}: {text:?}");
             }
@@ -433,7 +433,7 @@ mod tests {
             );
             let text = rows[0].to_string();
             assert!(
-                text.contains("…") || text.contains("上下文 —% 128k"),
+                text.contains("…") || text.contains("—% 128k"),
                 "{width}: {text:?}"
             );
         }
@@ -458,13 +458,13 @@ mod tests {
             let rows = footer.rows(&EffortReport::Auto, now, 100, 1, &theme);
             assert_eq!(
                 rows[0].to_string().trim(),
-                format!("deployment auto · 上下文 {expected} 1M")
+                format!("deployment auto · {expected} 1M")
             );
         }
         for capacity in ["0", "—", "not-a-number"] {
             footer.capacity = capacity.into();
             let rows = footer.rows(&EffortReport::Auto, now, 100, 1, &theme);
-            assert!(rows[0].to_string().contains("上下文 —%"), "{rows:?}");
+            assert!(rows[0].to_string().contains("—%"), "{rows:?}");
         }
     }
 
@@ -493,7 +493,7 @@ mod tests {
             let rows = footer.rows(&effort, now, 100, 2, &theme);
             assert_eq!(
                 rows[0].to_string().trim(),
-                format!("模型部署[1m] {expected} · 上下文 —% 1M")
+                format!("模型部署[1m] {expected} · —% 1M")
             );
             for width in 0..=80 {
                 for budget in 0..=2 {
@@ -617,7 +617,7 @@ impl RequestFooter {
                     format!("{}%", if used == 0 { 0 } else { percent.max(1) })
                 },
             );
-        let context = format!("上下文 {percentage} {capacity}");
+        let context = format!("{percentage} {capacity}");
         let effort = match effort {
             EffortReport::Requested(level) | EffortReport::RequestedWithBudget { level, .. } => {
                 level.clone()

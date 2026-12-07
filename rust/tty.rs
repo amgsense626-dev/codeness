@@ -18115,9 +18115,10 @@ impl<W: Write> InlineRenderer<W> {
         let height = i32::from(rendered.buffer.area.height).min((viewport_height - 1).max(1));
         if let Some(prev) = &self.previous {
             if prev.viewport_width != viewport_width || prev.viewport_height != viewport_height {
-                self.erase_resized_frame(viewport_width, viewport_height)?;
+                self.reflow_cursor_for_erase(viewport_width, viewport_height);
+                self.erase_frame_restoring_cursor(rendered.caret.is_some())?;
             } else if prev.screen.height != height {
-                self.erase_frame()?;
+                self.erase_frame_restoring_cursor(rendered.caret.is_some())?;
             }
         }
         if self.previous.is_some()
@@ -18245,10 +18246,14 @@ impl<W: Write> InlineRenderer<W> {
     }
 
     fn erase_resized_frame(&mut self, width: i32, height: i32) -> io::Result<()> {
+        self.reflow_cursor_for_erase(width, height);
+        self.erase_frame()
+    }
+
+    fn reflow_cursor_for_erase(&mut self, width: i32, height: i32) {
         if let Some(previous) = &self.previous {
             self.cursor_row = previous.caret_row_after_resize(width).min(height - 1) as u16;
         }
-        self.erase_frame()
     }
 
     /// Erase the block and park the cursor where the next normal write goes.
@@ -18266,8 +18271,20 @@ impl<W: Write> InlineRenderer<W> {
     }
 
     fn erase_frame(&mut self) -> io::Result<()> {
+        self.erase_frame_restoring_cursor(true)
+    }
+
+    fn erase_frame_restoring_cursor(&mut self, restore_cursor: bool) -> io::Result<()> {
         self.move_to_start()?;
         queue!(self.out, Clear(ClearType::FromCursorDown))?;
+        if restore_cursor
+            && self
+                .previous
+                .as_ref()
+                .is_some_and(|frame| !frame.cursor_visible)
+        {
+            queue!(self.out, crossterm::cursor::Show)?;
+        }
         self.drawn_lines = 0;
         self.previous = None;
         self.previous_input = None;
@@ -18290,6 +18307,8 @@ struct RawModeGuard;
 
 impl Drop for RawModeGuard {
     fn drop(&mut self) {
+        // A failed paint can leave the terminal hidden before a frame is saved.
+        let _ = crossterm::execute!(io::stdout(), crossterm::cursor::Show);
         let _ = crossterm::terminal::disable_raw_mode();
     }
 }
@@ -29783,6 +29802,43 @@ mod interactive_tests {
             strip_ansi(&draw(&mut renderer, &moved)).contains("hi"),
             "erase left a stale frame cached"
         );
+    }
+
+    #[test]
+    fn clearing_a_hidden_frame_restores_the_cursor_for_exit_and_editor_handoff() {
+        use ratatui::{buffer::Buffer, layout::Rect};
+
+        let frame = ui::Rendered::new(Buffer::empty(Rect::new(0, 0, 20, 2)), None);
+        let mut renderer = InlineRenderer::new(Vec::new());
+        renderer.draw_in_viewport(&frame, 0, &[], (20, 10)).unwrap();
+        assert!(String::from_utf8_lossy(&renderer.out).contains("\u{1b}[?25l"));
+        renderer.out.clear();
+        renderer.clear().unwrap();
+        let cleared = String::from_utf8_lossy(&renderer.out);
+        assert!(cleared.ends_with("\u{1b}[?25h"), "{cleared:?}");
+        assert!(renderer.previous.is_none());
+
+        renderer.out.clear();
+        renderer.draw_in_viewport(&frame, 0, &[], (20, 10)).unwrap();
+        assert!(String::from_utf8_lossy(&renderer.out).contains("\u{1b}[?25l"));
+    }
+
+    #[test]
+    fn resizing_a_hidden_frame_does_not_flash_a_visible_cursor() {
+        use ratatui::{buffer::Buffer, layout::Rect};
+
+        let frame = ui::Rendered::new(Buffer::empty(Rect::new(0, 0, 20, 2)), None);
+        let mut renderer = InlineRenderer::new(Vec::new());
+        renderer.draw_in_viewport(&frame, 0, &[], (20, 10)).unwrap();
+        renderer.out.clear();
+        renderer.draw_in_viewport(&frame, 0, &[], (20, 8)).unwrap();
+        let resized = String::from_utf8_lossy(&renderer.out);
+        assert!(!resized.contains("\u{1b}[?25h"), "{resized:?}");
+
+        let caret = ui::Rendered::new(frame.buffer, Some((0, 0)));
+        renderer.out.clear();
+        renderer.draw_in_viewport(&caret, 0, &[], (20, 8)).unwrap();
+        assert!(String::from_utf8_lossy(&renderer.out).contains("\u{1b}[?25h"));
     }
 
     #[test]
