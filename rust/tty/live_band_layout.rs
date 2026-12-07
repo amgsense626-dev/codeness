@@ -379,7 +379,19 @@ impl LiveBand {
             &slots,
             slots.tail_prompt.map(|at| tail_start + at),
         );
+        let mut metrics = slots.metrics;
         if let Some(mut line) = controls {
+            let metadata_reserve = if metrics.len() == 1 {
+                let text = metrics[0].to_string();
+                let reserved = Span::raw(text.trim_start()).width() + 2;
+                if line.width() + reserved <= width {
+                    reserved
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
             let hint = if line.to_string().trim().is_empty() {
                 "PgUp to review"
             } else {
@@ -388,7 +400,7 @@ impl LiveBand {
             if cfg!(windows)
                 && self.can_review()
                 && slots.live_room != 0
-                && line.width() + super::band_width(hint) <= width
+                && line.width() + super::band_width(hint) <= width - metadata_reserve
                 && self
                     .wrapped_rows
                     .get()
@@ -399,9 +411,17 @@ impl LiveBand {
                     self.theme.style("inactive").unwrap_or_default(),
                 ));
             }
-            rows.push(line);
+            if metrics.len() == 1
+                && let Some(joined) =
+                    super::ui::join_footer_status(line.clone(), &metrics[0], self.width)
+            {
+                rows.push(joined);
+                metrics.clear();
+            } else {
+                rows.push(line);
+            }
         }
-        rows.extend(slots.metrics);
+        rows.extend(metrics);
         BandFrame {
             answer_rows,
             rows,
@@ -460,6 +480,47 @@ mod tests {
         band.turn_chrome = Some(TurnChrome::new(&state, now));
         band.set_tail(&mut Vec::new(), tail).unwrap();
         band
+    }
+
+    #[test]
+    fn busy_permission_and_request_metadata_share_a_row_when_the_group_fits() {
+        use crate::{api::EffortReport, permissions::PermissionMode};
+        let mut band = with_composer(125, 12);
+        let theme = band.theme.clone();
+        let chrome = band.turn_chrome.as_mut().unwrap();
+        chrome.mode =
+            crate::tty::ui::mode_segment(PermissionMode::BypassPermissions, "shift+tab", &theme);
+        chrome.footer = crate::tty::request_footer::RequestFooter::new(
+            "部署[1m]",
+            crate::api::ProviderKind::OpenAiChat,
+        );
+        chrome.effort = EffortReport::Requested("max".into());
+        let group = "—% 1M  部署[1m] max";
+        let just_fit = (chrome.controls(125).width() + band_width(group) + 2) as u16;
+        for width in [125, just_fit, 64, 32, 125] {
+            band.resize_for(&mut Vec::new(), width, 24).unwrap();
+            let painted = band.block_parts();
+            let rows: Vec<_> = painted.rows.iter().map(ToString::to_string).collect();
+            let at = rows.iter().position(|row| row.ends_with(group)).unwrap();
+            let permission = rows
+                .iter()
+                .position(|row| row.contains("bypass permissions"))
+                .unwrap();
+            assert!(painted.rows.len() <= band.budget);
+            assert!(painted.rows.iter().all(|row| row.width() <= width as usize));
+            assert_eq!(painted.rows[at].width(), usize::from(width));
+            assert_eq!(rows.iter().filter(|row| row.contains("—% 1M")).count(), 1);
+            if width >= just_fit {
+                assert_eq!(permission, at, "{width}: {rows:?}");
+            } else {
+                assert_eq!(permission + 1, at, "{width}: {rows:?}");
+            }
+            if width == just_fit {
+                assert!(!rows[at].contains("PgUp to review"), "{rows:?}");
+            }
+            let (_, caret_row) = painted.caret.unwrap();
+            assert!(caret_row >= painted.answer_rows && caret_row < permission);
+        }
     }
 
     #[test]

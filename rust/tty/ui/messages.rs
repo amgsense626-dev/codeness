@@ -1,4 +1,4 @@
-﻿use ratatui::{
+use ratatui::{
     style::Style,
     text::{Line, Span},
 };
@@ -50,6 +50,8 @@ struct MessageRows<'a> {
     marker_style: Style,
     indent: String,
     body_room: usize,
+    /// Session storage retains logical rows; the viewport wraps them later.
+    logical: bool,
     /// The message body already began before these rows (a retained stream
     /// tail cut out of a fenced block). The first row must use the hanging
     /// gutter rather than redrawing the message marker mid-answer.
@@ -87,6 +89,7 @@ impl<'a> MessageRows<'a> {
             marker_style,
             indent: " ".repeat(marker_width),
             body_room: room - marker_width,
+            logical: false,
             continued,
             lines: Vec::new(),
         }
@@ -115,44 +118,48 @@ impl<'a> MessageRows<'a> {
                 0
             }
         };
-        wrap_line(
-            Line::from(spans),
-            self.body_room - hanging,
-            wrap,
-            |part, before| {
-                let first_row = self.lines.is_empty() && !self.continued;
-                let lead = if first_row { self.marker } else { &self.indent };
-                let mut row = Vec::with_capacity(1 + usize::from(hanging > 0) + part.spans.len());
-                row.push(Span::styled(
-                    lead.to_owned(),
-                    if first_row {
-                        self.marker_style
-                    } else {
-                        Style::default()
-                    },
-                ));
-                let mut skip = self.indent.len(); // One ASCII space per marker column.
-                if let Some((kind, span)) = &prefix {
-                    let first = before == RowBreak::Hard;
-                    if !first || *kind == Prefix::Gutter {
-                        skip += hanging;
-                    }
-                    row.push(if first || *kind == Prefix::Quote {
-                        span.clone()
-                    } else {
-                        Span::raw(" ".repeat(hanging))
-                    });
+        let room = self.body_room - hanging;
+        let logical = self.logical;
+        let mut emit = |part: Line<'static>, before| {
+            let first_row = self.lines.is_empty() && !self.continued;
+            let lead = if first_row { self.marker } else { &self.indent };
+            let mut row = Vec::with_capacity(1 + usize::from(hanging > 0) + part.spans.len());
+            row.push(Span::styled(
+                lead.to_owned(),
+                if first_row {
+                    self.marker_style
+                } else {
+                    Style::default()
+                },
+            ));
+            let mut skip = self.indent.len(); // One ASCII space per marker column.
+            if let Some((kind, span)) = &prefix {
+                let first = before == RowBreak::Hard;
+                if !first || *kind == Prefix::Gutter {
+                    skip += hanging;
                 }
-                row.extend(part.spans);
-                self.lines.push(MessageRow {
-                    line: Line::from(row),
-                    copy: CopyLayout {
-                        prefix: skip,
-                        before,
-                    },
+                row.push(if first || *kind == Prefix::Quote {
+                    span.clone()
+                } else {
+                    Span::raw(" ".repeat(hanging))
                 });
-            },
-        );
+            }
+            row.extend(part.spans);
+            self.lines.push(MessageRow {
+                line: Line::from(row),
+                copy: CopyLayout {
+                    prefix: skip,
+                    before,
+                },
+            });
+        };
+        let mut line = Line::from(spans);
+        if logical {
+            align_grapheme_styles(&mut line.spans);
+            emit(line, RowBreak::Hard);
+        } else {
+            wrap_line(line, room, wrap, emit);
+        }
     }
 }
 
@@ -293,11 +300,36 @@ pub(in crate::tty) fn plain_rows(
     into_lines(plain_copy_rows(entry, theme, room, false))
 }
 
+/// Styled source rows for the session journal, before viewport wrapping.
+/// Retain the entire submitted prompt, including rows hidden by its preview.
+pub(in crate::tty) fn session_canonical_prompt(
+    entry: &TranscriptEntry,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    into_lines(plain_copy_rows_with_layout(
+        entry,
+        theme,
+        usize::MAX,
+        true,
+        true,
+    ))
+}
+
 pub(super) fn plain_copy_rows(
     entry: &TranscriptEntry,
     theme: &Theme,
     room: usize,
     expanded: bool,
+) -> Vec<MessageRow> {
+    plain_copy_rows_with_layout(entry, theme, room, expanded, false)
+}
+
+fn plain_copy_rows_with_layout(
+    entry: &TranscriptEntry,
+    theme: &Theme,
+    room: usize,
+    expanded: bool,
+    logical: bool,
 ) -> Vec<MessageRow> {
     let user = entry.kind == TranscriptKind::User;
     let mut text = display_text(&entry.text);
@@ -319,6 +351,7 @@ pub(super) fn plain_copy_rows(
         body = Style::default().fg(fg).bg(bg);
     }
     let mut rows = MessageRows::new(room, entry.kind.marker(), marker);
+    rows.logical = logical;
     for line in text.split('\n') {
         rows.push(
             vec![Span::styled(line.to_owned(), body)],
@@ -336,6 +369,21 @@ pub(super) fn plain_copy_rows(
 
 pub(in crate::tty) fn assistant_rows(text: &str, width: u16, theme: &Theme) -> Vec<Line<'static>> {
     into_lines(assistant_themed_rows(text, width, theme))
+}
+
+/// Render Markdown to styled logical rows without consulting terminal size.
+pub(in crate::tty) fn session_canonical_assistant(text: &str, theme: &Theme) -> Vec<Line<'static>> {
+    // Markdown's intrinsic table widths and language labels use usize, while
+    // rules have their own 32-column cap. An unconstrained room selects the
+    // table's ideal widths; it does not pad rows to this room. Actual wrapping
+    // is disabled separately, so soft breaks never become journal hard lines.
+    into_lines(assistant_tail_rows_with_layout(
+        &display_text(text),
+        usize::MAX,
+        theme,
+        Lead::default(),
+        true,
+    ))
 }
 
 #[cfg(test)]
@@ -357,11 +405,20 @@ pub(in crate::tty) fn assistant_tail_rows(
     theme: &Theme,
     lead: Lead,
 ) -> Vec<MessageRow> {
+    assistant_tail_rows_with_layout(text, usize::from(width.max(1)), theme, lead, false)
+}
+
+fn assistant_tail_rows_with_layout(
+    text: &str,
+    room: usize,
+    theme: &Theme,
+    lead: Lead,
+    logical: bool,
+) -> Vec<MessageRow> {
     let (marker, marker_style) = (
         TranscriptKind::Assistant.marker(),
         design::message_marker(theme, MessageRole::Assistant),
     );
-    let room = usize::from(width.max(1));
     // Only a labelled opener has already painted a row. An unlabelled or
     // unknown fence consumed no row, so its first retained body row still
     // owns the message marker.
@@ -370,6 +427,7 @@ pub(in crate::tty) fn assistant_tail_rows(
     } else {
         MessageRows::new(room, marker, marker_style)
     };
+    rows.logical = logical;
     let text = match lead {
         Lead {
             first: None,
@@ -533,6 +591,92 @@ mod tests {
     use super::*;
     use crate::tty::{HistoryStore, InteractiveState, Screen, selection, strip_ansi_sequences, ui};
     use ratatui::style::Modifier;
+
+    #[test]
+    fn session_canonical_prompt_preserves_unicode_and_unfolded_source_lines() {
+        let theme = Theme::from_name("dark");
+        let source = "中文 e\u{301} 👩‍💻\n下一行 😀\n三\n四\n五\n六\n七\n八\n九\n十\n十一\n十二";
+        let entry = TranscriptEntry::user(source);
+        let rows = session_canonical_prompt(&entry, &theme);
+        let expected: Vec<_> = source
+            .split('\n')
+            .enumerate()
+            .map(|(index, line)| format!("{}{line}", if index == 0 { "❯ " } else { "  " }))
+            .collect();
+        assert_eq!(
+            rows.iter().map(Line::to_string).collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(rows, into_lines(plain_copy_rows(&entry, &theme, 200, true)));
+        // The ordinary width-one rendering cannot hold a wide grapheme. It
+        // must never be used as the journal's source for a later wider frame.
+        assert_ne!(rows, plain_rows(&entry, &theme, 1));
+        assert!(
+            rows.iter()
+                .all(|row| row.style.bg == theme.color("userMessageBackground"))
+        );
+    }
+
+    #[test]
+    fn session_canonical_assistant_retains_markdown_text_and_styles() {
+        let theme = Theme::from_name("dark");
+        let source = "# 标题\n\n- **中文 👩‍💻** and `inline`\n\n> 引用 e\u{301} 😀\n\n```rust\nlet 中文 = \"😀\";\n```";
+        let rows = session_canonical_assistant(source, &theme);
+        assert_eq!(rows, assistant_rows(source, 120, &theme));
+        let text = rows
+            .iter()
+            .map(Line::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        for expected in ["中文 👩‍💻", "引用 e\u{301} 😀", "let 中文 = \"😀\";"] {
+            assert!(text.contains(expected), "{text:?}");
+        }
+        assert!(rows.iter().flat_map(|row| &row.spans).any(|span| {
+            span.content.contains("中文") && span.style.add_modifier.contains(Modifier::BOLD)
+        }));
+        assert_ne!(rows, assistant_rows(source, 1, &theme));
+    }
+
+    #[test]
+    fn session_canonical_entries_keep_paragraphs_beyond_u16_width() {
+        let theme = Theme::from_name("dark");
+        let source = format!("{} 中文 e\u{301} 👩‍💻", "long ".repeat(14_000));
+        for (rows, marker) in [
+            (
+                session_canonical_prompt(&TranscriptEntry::user(&source), &theme),
+                "❯ ",
+            ),
+            (session_canonical_assistant(&source, &theme), "● "),
+        ] {
+            assert_eq!(
+                rows.len(),
+                1,
+                "a viewport wrap became a permanent source line"
+            );
+            assert_eq!(rows[0].to_string(), format!("{marker}{source}"));
+            assert!(rows[0].width() > usize::from(u16::MAX));
+        }
+        let marked = format!("**{source}**");
+        let rows = session_canonical_assistant(&marked, &theme);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].to_string(), format!("● {source}"));
+        assert!(rows[0].spans.iter().any(|span| {
+            span.content.contains("👩‍💻") && span.style.add_modifier.contains(Modifier::BOLD)
+        }));
+    }
+
+    #[test]
+    fn session_canonical_table_uses_intrinsic_columns_without_viewport_padding() {
+        let theme = Theme::from_name("dark");
+        let source = "| 名称 | 内容 |\n| --- | --- |\n| 中文 | 👩‍💻 e\u{301} |";
+        let rows = session_canonical_assistant(source, &theme);
+        assert_eq!(rows, assistant_rows(source, 120, &theme));
+        assert!(rows.iter().all(|row| row.width() < 80));
+        assert!(
+            rows.iter()
+                .any(|row| row.to_string().contains("👩‍💻 e\u{301}"))
+        );
+    }
 
     pub(super) fn state() -> InteractiveState {
         let mut state =

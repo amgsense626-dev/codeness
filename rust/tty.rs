@@ -695,6 +695,114 @@ use serde::{Deserialize, Serialize};
 
 use crate::permissions;
 
+pub(crate) mod session_viewport;
+
+static SESSION_MODAL_PAINTS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Display ownership is separate from the busy reader's input ownership.
+/// Internal dialogs keep the same alternate screen and suppress background paints.
+pub(crate) struct SessionModalPaintGuard {
+    active: bool,
+}
+
+impl SessionModalPaintGuard {
+    pub(crate) fn new() -> Self {
+        SESSION_MODAL_PAINTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self { active: true }
+    }
+
+    pub(crate) fn release(&mut self) -> bool {
+        if !std::mem::take(&mut self.active) {
+            return false;
+        }
+        SESSION_MODAL_PAINTS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1
+    }
+}
+
+impl Drop for SessionModalPaintGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Route ordinary interactive host notices through the same owned UTF-8 journal.
+/// Outside a TUI the caller retains the standard stdout/stderr byte contract.
+pub(crate) fn print_host_line(arguments: std::fmt::Arguments<'_>, stderr: bool) {
+    let viewport = session_viewport::diagnostics();
+    if !viewport.owned || viewport.finishing {
+        if stderr {
+            std::eprintln!("{arguments}");
+        } else {
+            std::println!("{arguments}");
+        }
+        return;
+    }
+    let formatted = arguments.to_string();
+    let text = clean_multiline_text(&formatted);
+    let rows = text
+        .split('\n')
+        .map(|line| Line::raw(line.to_owned()))
+        .collect();
+    if let Err(error) = with_band_output(|out| append_session_rows(out, rows, colour::level())) {
+        panic!("failed printing to terminal: {error}");
+    }
+}
+
+// The caller owns output serialization. Never acquire CONOUT from this helper:
+// queued prompts and tool commits already hold that lock.
+fn append_session_rows(
+    out: &mut dyn Write,
+    rows: Vec<Line<'static>>,
+    level: i8,
+) -> io::Result<bool> {
+    if SESSION_MODAL_PAINTS.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+        session_viewport::append_deferred(rows, level)
+    } else {
+        session_viewport::append(out, rows, level)
+    }
+}
+
+fn write_output_spacer(out: &mut dyn Write) -> io::Result<()> {
+    if session_viewport::diagnostics().owned {
+        append_session_rows(out, vec![Line::default()], colour::level()).map(|_| ())
+    } else {
+        out.write_all(b"\r\n")
+    }
+}
+
+fn follow_session_input(event: &InputEvent) -> io::Result<()> {
+    if session_viewport::diagnostics().reviewing
+        && !matches!(
+            event,
+            InputEvent::Tick
+                | InputEvent::Resize(..)
+                | InputEvent::ScrollUp
+                | InputEvent::ScrollDown
+                | InputEvent::PageUp
+                | InputEvent::PageDown
+        )
+    {
+        with_band_output(|out| session_viewport::resume_latest(out))?;
+    }
+    Ok(())
+}
+
+fn session_buffer_rows(buffer: &ratatui::buffer::Buffer) -> Vec<ratatui::text::Line<'static>> {
+    use ratatui::text::{Line, Span};
+    (0..buffer.area.height)
+        .map(|y| {
+            let spans = ui::row_cells(buffer, y)
+                .filter_map(|(_, cell, _)| {
+                    (cell.diff_option != ratatui::buffer::CellDiffOption::Skip)
+                        .then(|| Span::styled(cell.symbol().to_owned(), cell.style()))
+                })
+                .collect::<Vec<_>>();
+            Line::from(spans)
+        })
+        .collect()
+}
+
 fn poll_composer_event(timeout: Duration) -> io::Result<bool> {
     #[cfg(windows)]
     if std::env::var_os("SSH_CONNECTION").is_none() {
@@ -813,6 +921,7 @@ mod native_clipboard_paste {
     struct ComposerInput {
         ready: Option<Event>,
         paste: Option<PendingPaste>,
+        alt_code: PendingPaste,
     }
 
     fn composer_input() -> &'static Mutex<ComposerInput> {
@@ -846,6 +955,13 @@ mod native_clipboard_paste {
         let mut queue = Win32InputQueue { handle };
         let deadline = Instant::now().checked_add(timeout);
         loop {
+            // ConPTY emits BMP characters without a physical key mapping as
+            // VK_MENU releases. Keep that native provenance before crossterm
+            // turns them into ordinary Release events, which are not input.
+            if let Some(event) = queued_alt_code(&mut input.alt_code, &mut queue)? {
+                input.ready = Some(event);
+                return Ok(true);
+            }
             if let Some(event) = queued_paste(
                 &mut input.paste,
                 || image_paste::Win32Clipboard::new().read_text(),
@@ -929,6 +1045,59 @@ mod native_clipboard_paste {
                 output.push(char::REPLACEMENT_CHARACTER);
             }
         }
+    }
+
+    /// Consume only a real native Alt-code release. Do not infer provenance
+    /// by matching a prefetched KeyEvent against later console records.
+    /// Zero-timeout crossterm polling reads at most one native record, so its
+    /// ignored Alt/numpad scaffold returns here before the text-bearing release.
+    fn queued_alt_code(
+        decoder: &mut PendingPaste,
+        queue: &mut impl NativeInputQueue,
+    ) -> io::Result<Option<Event>> {
+        if queue.count().unwrap_or(0) == 0 {
+            return Ok(None);
+        }
+        let Some(first) = queue.peek(1).and_then(|records| records.first().copied()) else {
+            return Ok(None);
+        };
+        let key = first.key;
+        let alt_release = first.kind == 1
+            && key.down == 0
+            && key.virtual_key == 0x12
+            && key.character != 0
+            && key.modifiers & 0x1f == 0
+            && key.repeat <= 1;
+        if alt_release {
+            if queue.consume(1)? != 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "native Alt-code input changed while reading",
+                ));
+            }
+            let mut output = String::new();
+            decoder.push(key.character, &mut output);
+            return Ok(Some(Event::Paste(output)));
+        }
+        // A surrogate pair may span separate Alt-code sequences and a resize.
+        // Ignore the modifier/numpad scaffold. A different real key is a text
+        // boundary: emit the unmatched half first, leaving that key untouched.
+        let modifier = matches!(key.virtual_key, 0x10..=0x12) && key.character == 0;
+        let alt_numpad = (0x60..=0x69).contains(&key.virtual_key)
+            && key.character == 0
+            && key.modifiers & 0x03 != 0
+            && key.modifiers & 0x1c == 0;
+        if decoder.high_surrogate.is_some()
+            && first.kind == 1
+            && key.down != 0
+            && !modifier
+            && !alt_numpad
+        {
+            let mut output = String::new();
+            decoder.finish(&mut output);
+            return Ok(Some(Event::Paste(output)));
+        }
+        Ok(None)
     }
 
     fn normalize_newline(character: u16) -> u16 {
@@ -1293,6 +1462,203 @@ mod native_clipboard_paste {
                 chunks.push(text);
             }
             panic!("native paste drain did not stop");
+        }
+
+        fn alt_code_release(character: u16) -> InputRecord {
+            InputRecord {
+                kind: 1,
+                key: KeyRecord {
+                    down: 0,
+                    repeat: 1,
+                    virtual_key: 0x12,
+                    scan_code: 56,
+                    character,
+                    modifiers: 0,
+                },
+            }
+        }
+
+        #[test]
+        fn native_alt_code_preserves_combining_zwj_and_surrogates_across_every_split() {
+            let source = "e\u{301}🐱😀👩‍💻";
+            let records: Vec<_> = source.encode_utf16().map(alt_code_release).collect();
+            for split in 0..=records.len() {
+                let mut decoder = PendingPaste::default();
+                let mut queue = FixtureQueue {
+                    records: records[..split].to_vec(),
+                };
+                let mut output = String::new();
+                for tail in [None, Some(&records[split..])] {
+                    if let Some(tail) = tail {
+                        queue.records.extend_from_slice(tail);
+                    }
+                    while let Some(event) = queued_alt_code(&mut decoder, &mut queue).unwrap() {
+                        let Event::Paste(text) = event else {
+                            panic!("Alt-code became a key: {event:?}");
+                        };
+                        output.push_str(&text);
+                    }
+                    assert!(queue.records.is_empty());
+                }
+                assert_eq!(output, source, "native Alt-code split {split}");
+                assert!(decoder.high_surrogate.is_none());
+                let mut state = InteractiveState::with_history(
+                    HistoryStore::in_memory("native-alt-code", None),
+                    (1, 20),
+                );
+                assert_eq!(
+                    state.apply(InputEvent::Paste(output), Instant::now()),
+                    InteractiveOutcome::Redraw
+                );
+                assert_eq!(state.input.text(), source);
+            }
+        }
+
+        #[test]
+        fn native_alt_code_pair_survives_modifier_scaffold_and_resize_without_claiming_it() {
+            let mut decoder = PendingPaste::default();
+            let mut queue = FixtureQueue {
+                records: vec![alt_code_release(0xd83d)],
+            };
+            assert_eq!(
+                queued_alt_code(&mut decoder, &mut queue).unwrap(),
+                Some(Event::Paste(String::new()))
+            );
+            for record in [
+                InputRecord {
+                    kind: 4,
+                    ..Default::default()
+                },
+                InputRecord {
+                    kind: 1,
+                    key: KeyRecord {
+                        down: 1,
+                        virtual_key: 0x12,
+                        modifiers: 2,
+                        ..Default::default()
+                    },
+                },
+                InputRecord {
+                    kind: 1,
+                    key: KeyRecord {
+                        down: 1,
+                        virtual_key: 0x65,
+                        modifiers: 2,
+                        ..Default::default()
+                    },
+                },
+            ] {
+                queue.records.push(record);
+                assert!(queued_alt_code(&mut decoder, &mut queue).unwrap().is_none());
+                assert_eq!(queue.records, [record]);
+                assert!(decoder.high_surrogate.is_some());
+                queue.consume(1).unwrap();
+            }
+            queue.records.push(alt_code_release(0xde00));
+            assert_eq!(
+                queued_alt_code(&mut decoder, &mut queue).unwrap(),
+                Some(Event::Paste("😀".into()))
+            );
+            assert!(queue.records.is_empty());
+        }
+
+        #[test]
+        fn native_alt_code_unmatched_half_is_flushed_before_a_physical_submit() {
+            let mut decoder = PendingPaste::default();
+            let mut queue = FixtureQueue {
+                records: vec![alt_code_release(0xd83d)],
+            };
+            queued_alt_code(&mut decoder, &mut queue).unwrap();
+            queue.records.push(physical_enter());
+            assert_eq!(
+                queued_alt_code(&mut decoder, &mut queue).unwrap(),
+                Some(Event::Paste("�".into()))
+            );
+            assert_eq!(queue.records, [physical_enter()]);
+            assert!(queued_alt_code(&mut decoder, &mut queue).unwrap().is_none());
+            assert_eq!(queue.records, [physical_enter()]);
+            queue.records.insert(0, alt_code_release(0xdc00));
+            assert_eq!(
+                queued_alt_code(&mut decoder, &mut queue).unwrap(),
+                Some(Event::Paste("�".into()))
+            );
+            assert_eq!(queue.records, [physical_enter()]);
+        }
+
+        #[test]
+        fn native_alt_code_never_claims_physical_key_releases_or_other_input() {
+            let exact = alt_code_release(0x301);
+            for first in [
+                physical_enter(),
+                InputRecord {
+                    kind: 1,
+                    key: KeyRecord {
+                        virtual_key: 0x45,
+                        ..exact.key
+                    },
+                },
+                InputRecord {
+                    kind: 1,
+                    key: KeyRecord {
+                        down: 1,
+                        ..exact.key
+                    },
+                },
+                InputRecord {
+                    kind: 1,
+                    key: KeyRecord {
+                        character: 0,
+                        ..exact.key
+                    },
+                },
+                InputRecord {
+                    kind: 1,
+                    key: KeyRecord {
+                        modifiers: 2,
+                        ..exact.key
+                    },
+                },
+                InputRecord {
+                    kind: 1,
+                    key: KeyRecord {
+                        repeat: 2,
+                        ..exact.key
+                    },
+                },
+                InputRecord { kind: 2, ..exact },
+            ] {
+                let mut decoder = PendingPaste::default();
+                let mut queue = FixtureQueue {
+                    records: vec![first, exact],
+                };
+                assert!(queued_alt_code(&mut decoder, &mut queue).unwrap().is_none());
+                assert_eq!(queue.records, [first, exact]);
+                assert!(decoder.high_surrogate.is_none());
+            }
+        }
+
+        #[test]
+        fn native_alt_code_failed_consume_keeps_decoder_state_unaccepted() {
+            struct ChangedQueue;
+            impl NativeInputQueue for ChangedQueue {
+                fn count(&mut self) -> Option<usize> {
+                    Some(1)
+                }
+                fn peek(&mut self, _: usize) -> Option<Vec<InputRecord>> {
+                    Some(vec![alt_code_release(0xd83d)])
+                }
+                fn consume(&mut self, _: usize) -> io::Result<usize> {
+                    Ok(0)
+                }
+            }
+            let mut decoder = PendingPaste::default();
+            assert_eq!(
+                queued_alt_code(&mut decoder, &mut ChangedQueue)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::UnexpectedEof
+            );
+            assert!(decoder.high_surrogate.is_none());
         }
 
         #[test]
@@ -18660,6 +19026,25 @@ impl<W: Write> InlineRenderer<W> {
         (viewport_width, viewport_height): (i32, i32),
     ) -> io::Result<()> {
         let height = i32::from(rendered.buffer.area.height).min((viewport_height - 1).max(1));
+        if session_viewport::active() {
+            let rows = session_buffer_rows(&rendered.buffer);
+            let caret = rendered.caret.map(|(x, y)| (x, usize::from(y)));
+            with_band_output(|out| {
+                session_viewport::paint(
+                    out,
+                    rows,
+                    caret,
+                    viewport_width.max(1) as u16,
+                    viewport_height.max(1) as u16,
+                    level,
+                )
+            })?;
+            self.cursor_row = rendered.caret.map_or(0, |(_, y)| y);
+            self.drawn_lines = rendered.buffer.area.height;
+            self.previous =
+                Some(self.frame_from(rendered, level, viewport_width, viewport_height, links));
+            return Ok(());
+        }
         if let Some(prev) = &self.previous {
             if prev.viewport_width != viewport_width || prev.viewport_height != viewport_height {
                 self.reflow_cursor_for_erase(viewport_width, viewport_height);
@@ -18716,6 +19101,12 @@ impl<W: Write> InlineRenderer<W> {
     /// includes a cursor parked below the screen, but that row is not selectable.
     fn mouse_frame_row(&self, terminal_row: u16) -> Option<u16> {
         let frame = self.previous.as_ref()?;
+        let view = session_viewport::diagnostics();
+        if view.owned {
+            let top = view.overlay_origin?;
+            let row = usize::from(terminal_row.checked_sub(top)?) + view.overlay_start_row;
+            return (row < frame.screen.height as usize).then(|| row as u16);
+        }
         let top = (frame.viewport_height as u16).saturating_sub(self.drawn_lines);
         terminal_row
             .checked_sub(top)
@@ -18822,6 +19213,14 @@ impl<W: Write> InlineRenderer<W> {
     }
 
     fn erase_frame_restoring_cursor(&mut self, restore_cursor: bool) -> io::Result<()> {
+        if session_viewport::active() {
+            with_band_output(|out| session_viewport::clear_overlay(out))?;
+            self.drawn_lines = 0;
+            self.cursor_row = 0;
+            self.previous = None;
+            self.previous_input = None;
+            return Ok(());
+        }
         self.move_to_start()?;
         queue!(self.out, Clear(ClearType::FromCursorDown))?;
         if restore_cursor
@@ -18976,9 +19375,19 @@ impl<W: Write> prompt_editor::EditorTerminal for PromptEditorTerminal<'_, W> {
                 }
             }
             TerminalEffect::Alternate(true) => {
+                if with_band_output(|out| session_viewport::suspend(out))? {
+                    return Ok(());
+                }
                 queue!(self.renderer.out, crossterm::terminal::EnterAlternateScreen)?;
             }
             TerminalEffect::Alternate(false) => {
+                let (width, height) = crossterm::terminal::size().unwrap_or_else(|_| {
+                    let scene = session_viewport::diagnostics();
+                    (scene.width, scene.height)
+                });
+                if with_band_output(|out| session_viewport::resume(out, width, height))? {
+                    return Ok(());
+                }
                 queue!(self.renderer.out, crossterm::terminal::LeaveAlternateScreen)?;
             }
         }
@@ -20357,7 +20766,7 @@ pub fn record_transcript(mut entry: TranscriptEntry) {
         TranscriptKind::ToolUse | TranscriptKind::ToolResult
     );
     if is_tool_activity {
-        let committed = commit_tool_entry_to_band(&mut io::stdout(), &entry).unwrap_or(false);
+        let committed = commit_tool_entry_to_terminal(&entry).unwrap_or(false);
         // The band is the main view's only painter of tool rows. When it
         // printed this entry, the row already exists in scrollback and the
         // idle prompt's transcript preview must not paint it again. Held
@@ -20445,9 +20854,9 @@ pub(crate) fn report_system_result(text: &str) {
     // already prints its own spacing.
     if stream_band_live() {
         use std::io::Write as _;
-        let mut out = io::stdout();
-        let _ = writeln!(out);
-        let _ = out.flush();
+        with_band_output(|out| {
+            let _ = write_output_spacer(out);
+        });
     }
 }
 
@@ -20668,6 +21077,8 @@ pub(crate) struct LiveBand {
     kind: BandKind,
     /// Retained UTF-8 suffix and the display state at its first byte.
     text: PreviewText,
+    /// Complete assistant segment for the owned journal; preview eviction is visual only.
+    session_text: String,
     theme: theme::Theme,
     wrapped_rows: std::cell::OnceCell<LiveTextRows>,
     review: Option<live_review::Review>,
@@ -20934,6 +21345,7 @@ impl LiveBand {
             budget: rows.min(STREAM_BAND_ROWS),
             kind: BandKind::Assistant,
             text: PreviewText::default(),
+            session_text: String::new(),
             theme: theme::current(),
             wrapped_rows: std::cell::OnceCell::new(),
             review: None,
@@ -21238,6 +21650,7 @@ impl LiveBand {
                 }
                 self.review = None;
                 self.text.clear();
+                self.session_text.clear();
                 self.wrapped_rows.take();
                 self.kind = BandKind::Assistant;
                 self.refresh_footer(now);
@@ -21264,6 +21677,7 @@ impl LiveBand {
                 self.review = None;
                 self.draft_multiline = false;
                 self.text.clear();
+                self.session_text.clear();
                 self.wrapped_rows.take();
                 // The draft is transient like the answer: the host is about
                 // to write the committed answer with its own (unlocked)
@@ -21323,10 +21737,17 @@ impl LiveBand {
                 self.sync_terminal_size(out)?;
                 self.commit_collapse_rows(out)?;
                 let style = TranscriptKind::System.style(&self.theme);
-                let rows: Vec<_> = wrap_band_text(&clean_multiline_text(notice), self.width)
-                    .into_iter()
-                    .map(|row| Line::styled(row, style))
-                    .collect();
+                let rows: Vec<_> = if session_viewport::diagnostics().owned {
+                    clean_multiline_text(notice)
+                        .split('\n')
+                        .map(|row| Line::styled(row.to_owned(), style))
+                        .collect()
+                } else {
+                    wrap_band_text(&clean_multiline_text(notice), self.width)
+                        .into_iter()
+                        .map(|row| Line::styled(row, style))
+                        .collect()
+                };
                 self.commit_activity_lines(out, &rows, colour::level())
             }
         }
@@ -21342,9 +21763,13 @@ impl LiveBand {
             self.review = None;
             self.kind = kind;
             self.text.clear();
+            self.session_text.clear();
         }
         self.wrapped_rows.take();
         self.text.push(delta);
+        if kind == BandKind::Assistant && session_viewport::diagnostics().owned {
+            self.session_text.push_str(delta);
+        }
         Ok(())
     }
 
@@ -21427,6 +21852,25 @@ impl LiveBand {
         // measure.
         self.sync_terminal_size_force(out)?;
         let painted = self.block_parts();
+        if session_viewport::diagnostics().owned {
+            // A modal owns the screen even if provider deltas continue arriving.
+            if SESSION_MODAL_PAINTS.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+                return Ok(());
+            }
+            let mut rows = painted.rows.clone();
+            if self.kind == BandKind::Reasoning {
+                for row in rows.iter_mut().take(painted.answer_rows) {
+                    row.style = row.style.add_modifier(ratatui::style::Modifier::ITALIC);
+                }
+            }
+            let height = self
+                .terminal_height
+                .unwrap_or_else(|| crossterm::terminal::size().map_or(24, |size| size.1));
+            session_viewport::paint(out, rows, painted.caret, self.width, height, level)?;
+            self.visible = painted.rows.len();
+            self.printed = Some((self.kind, level, painted));
+            return Ok(());
+        }
         // A row wider than the terminal soft-wraps into a second screen row
         // that `visible` never counts, which makes the next erase walk back one
         // row too few and leaves the wrapped tail in scrollback. Every row
@@ -21577,7 +22021,7 @@ impl LiveBand {
                 .terminal_height
                 .is_some_and(|previous| previous != height)
             || self.budget != budget;
-        if changed && self.visible > 0 {
+        if changed && self.visible > 0 && !session_viewport::diagnostics().owned {
             let caret = self.printed.as_ref().and_then(|(_, _, frame)| frame.caret);
             let (column, row) = caret.unwrap_or((0, self.visible));
             let mut rows = row;
@@ -21632,6 +22076,15 @@ impl LiveBand {
 
     /// Erase against the geometry already synchronized by the caller.
     fn erase_current_frame<W: Write>(&mut self, out: &mut W) -> io::Result<()> {
+        if session_viewport::diagnostics().owned {
+            self.visible = 0;
+            self.printed = None;
+            return if SESSION_MODAL_PAINTS.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+                session_viewport::clear_overlay_deferred().map(|_| ())
+            } else {
+                session_viewport::clear_overlay(out).map(|_| ())
+            };
+        }
         if self.visible == 0 {
             return Ok(());
         }
@@ -21698,7 +22151,11 @@ impl LiveBand {
     ) -> io::Result<()> {
         self.finish_thinking(out)?;
         self.review = None;
-        let rows = self.styled_rows();
+        let rows = if session_viewport::diagnostics().owned {
+            ui::session_canonical_assistant(&self.session_text, &self.theme)
+        } else {
+            self.styled_rows()
+        };
         let attributes = self.kind.attributes_at(level);
         self.erase(out)?;
         for row in &rows {
@@ -21708,6 +22165,7 @@ impl LiveBand {
             write_band_line(row, level, &[], out)?;
         }
         self.text.clear();
+        self.session_text.clear();
         self.wrapped_rows.take();
         self.kind = BandKind::Assistant;
         self.visible = 0;
@@ -21767,7 +22225,11 @@ fn commit_tool_activity<W: Write>(
                 band.pending_tools.insert(id.clone(), call);
                 Vec::new()
             } else {
-                call.rows(band.width, &band.theme, level, None)
+                if session_viewport::diagnostics().owned {
+                    call.session_rows(&band.theme, level, None)
+                } else {
+                    call.rows(band.width, &band.theme, level, None)
+                }
             }
         }
         TranscriptKind::ToolResult => {
@@ -21776,14 +22238,17 @@ fn commit_tool_activity<W: Write>(
                 .as_ref()
                 .and_then(|id| band.pending_tools.remove(id))
                 .map_or_else(Vec::new, |call| {
-                    call.rows(band.width, &band.theme, level, Some(entry.error))
+                    if session_viewport::diagnostics().owned {
+                        call.session_rows(&band.theme, level, Some(entry.error))
+                    } else {
+                        call.rows(band.width, &band.theme, level, Some(entry.error))
+                    }
                 });
-            rows.extend(ui::tool_activity::result_rows(
-                entry,
-                band.width,
-                &band.theme,
-                false,
-            ));
+            rows.extend(if session_viewport::diagnostics().owned {
+                ui::tool_activity::session_result_rows(entry, &band.theme)
+            } else {
+                ui::tool_activity::result_rows(entry, band.width, &band.theme, false)
+            });
             if rows.is_empty() {
                 return Ok(false);
             }
@@ -21844,6 +22309,16 @@ enum CollapseStep {
 /// state machine over them on every entry — the same per-frame recomputation
 /// legacy does in its `useMemo` — then commits the rows the port's summary
 /// formatter returns.
+fn commit_tool_entry_to_terminal(entry: &TranscriptEntry) -> io::Result<bool> {
+    let Ok(mut slot) = band_slot().lock() else {
+        return Ok(false);
+    };
+    let Some(band) = slot.as_mut() else {
+        return Ok(false);
+    };
+    with_band_output(|mut out| commit_tool_entry_with(&mut out, entry, band))
+}
+
 fn commit_tool_entry_to_band<W: Write>(out: &mut W, entry: &TranscriptEntry) -> io::Result<bool> {
     let Ok(mut slot) = band_slot().lock() else {
         return Ok(false);
@@ -21851,6 +22326,14 @@ fn commit_tool_entry_to_band<W: Write>(out: &mut W, entry: &TranscriptEntry) -> 
     let Some(band) = slot.as_mut() else {
         return Ok(false);
     };
+    commit_tool_entry_with(out, entry, band)
+}
+
+fn commit_tool_entry_with<W: Write>(
+    out: &mut W,
+    entry: &TranscriptEntry,
+    band: &mut LiveBand,
+) -> io::Result<bool> {
     let now = Instant::now();
     if matches!(
         entry.kind,
@@ -22347,12 +22830,13 @@ pub(crate) fn report_turn_event(event: TurnEvent) {
     let Some(band) = slot.as_mut() else {
         return;
     };
-    let _ = band.apply(&mut io::stdout(), &event);
+    with_band_output(|mut out| {
+        let _ = band.apply(&mut out, &event);
+    });
 }
 
 pub(crate) fn write_interactive_answer(text: &str, out: &mut dyn Write) -> io::Result<()> {
     let (width, _) = crossterm::terminal::size().unwrap_or((80, 24));
-    write_interactive_answer_at(text, width, colour::level(), out)?;
     let summary = band_slot().lock().ok().and_then(|slot| {
         let band = slot.as_ref()?;
         let text = band.turn_chrome.as_ref()?.duration_line()?;
@@ -22361,13 +22845,30 @@ pub(crate) fn write_interactive_answer(text: &str, out: &mut dyn Write) -> io::R
             band.theme.style("inactive").unwrap_or_default(),
         ))
     });
+    if session_viewport::diagnostics().owned {
+        return with_band_output(|out| write_interactive_answer_inner(text, width, summary, out));
+    }
+    write_interactive_answer_inner(text, width, summary, out)
+}
+
+fn write_interactive_answer_inner(
+    text: &str,
+    width: u16,
+    summary: Option<Line<'static>>,
+    out: &mut dyn Write,
+) -> io::Result<()> {
+    write_interactive_answer_at(text, width, colour::level(), out)?;
     if let Some(summary) = summary {
-        out.write_all(b"\r\n")?;
-        write_styled_line(&summary, colour::level(), out)?;
-        out.write_all(b"\r\n")?;
+        if session_viewport::diagnostics().owned {
+            append_session_rows(out, vec![Line::default(), summary], colour::level())?;
+        } else {
+            out.write_all(b"\r\n")?;
+            write_styled_line(&summary, colour::level(), out)?;
+            out.write_all(b"\r\n")?;
+        }
     }
     if !text.trim().is_empty() {
-        out.write_all(b"\r\n")?;
+        write_output_spacer(out)?;
     }
     out.flush()
 }
@@ -22378,6 +22879,10 @@ fn write_interactive_answer_at(
     level: i8,
     out: &mut dyn Write,
 ) -> io::Result<()> {
+    if session_viewport::diagnostics().owned {
+        let rows = ui::session_canonical_assistant(text, &theme::current());
+        return append_session_rows(out, rows, level).map(|_| ());
+    }
     let rows = ui::assistant_rows(text, width, &theme::current());
     if rows.is_empty() {
         out.write_all(b"\r\n")?;
@@ -22397,6 +22902,10 @@ fn write_submitted_prompt(
     out: &mut dyn Write,
 ) -> io::Result<()> {
     let entry = TranscriptEntry::user(text);
+    if session_viewport::diagnostics().owned {
+        let rows = ui::session_canonical_prompt(&entry, theme);
+        return append_session_rows(out, rows, level).map(|_| ());
+    }
     for row in ui::literal_message_rows(&entry, theme, usize::from(width)) {
         if row.style.bg.is_some()
             && let Some(fill) = ui::ansi_at(level, row.style)
@@ -22428,6 +22937,21 @@ fn write_band_line<W: Write>(
     attributes: &[Attribute],
     out: &mut W,
 ) -> io::Result<()> {
+    if session_viewport::diagnostics().owned {
+        let mut owned = Line::from(
+            row.spans
+                .iter()
+                .map(|span| ratatui::text::Span::styled(span.content.to_string(), span.style))
+                .collect::<Vec<_>>(),
+        );
+        owned.style = row.style;
+        owned.alignment = row.alignment;
+        let mut row = owned;
+        if attributes.contains(&Attribute::Italic) {
+            row.style = row.style.add_modifier(ratatui::style::Modifier::ITALIC);
+        }
+        return append_session_rows(out, vec![row], level).map(|_| ());
+    }
     for attribute in attributes {
         queue!(out, SetAttribute(*attribute))?;
     }
@@ -22455,7 +22979,9 @@ pub(crate) fn report_tool_progress(id: &str, payload: crate::tools::progress::Pa
         return;
     };
     band.update_tool_payload(id, payload);
-    let _ = band.tick(&mut io::stdout(), Instant::now());
+    with_band_output(|mut out| {
+        let _ = band.tick(&mut out, Instant::now());
+    });
 }
 
 /// Advance the busy frame and repaint it, if a band is armed.
@@ -22493,8 +23019,47 @@ fn page_stream_preview(direction: live_review::Direction) {
     let Ok(mut slot) = band_slot().lock() else {
         return;
     };
-    let Some(band) = slot.as_mut() else { return };
     with_band_output(|mut out| {
+        if session_viewport::active() {
+            let page = crossterm::terminal::size()
+                .map_or(10, |(_, h)| h.saturating_sub(2).max(1) as isize);
+            let delta = if direction == live_review::Direction::Older {
+                page
+            } else {
+                -page
+            };
+            // A permanent-history page owns its anchor until PgDn reaches the
+            // latest row. Background band paints only replace its hidden overlay.
+            if session_viewport::diagnostics().reviewing {
+                let _ = session_viewport::page(out, delta);
+                return;
+            }
+            if let Some(band) = slot.as_mut() {
+                if band.sync_terminal_size(&mut out).is_err() {
+                    return;
+                }
+                // In-flight assistant prose is still transient. Reuse the band's
+                // frozen UTF-8 review before looking behind it in permanent rows;
+                // otherwise PgUp would hide all not-yet-committed streamed text.
+                let at_oldest_preview = direction == live_review::Direction::Older
+                    && band
+                        .review
+                        .as_ref()
+                        .is_some_and(|review| review.range(band.budget).0 == 1);
+                if !at_oldest_preview && band.page(direction) {
+                    let _ = band.repaint(&mut out);
+                    return;
+                }
+                // Keep that frozen preview as the overlay while looking farther
+                // back. Returning from permanent history reveals it, so PgDn can
+                // continue through the preview and finally restore its live tail.
+            }
+            if direction == live_review::Direction::Older {
+                let _ = session_viewport::page(out, delta);
+            }
+            return;
+        }
+        let Some(band) = slot.as_mut() else { return };
         if band.sync_terminal_size(&mut out).is_ok() && band.page(direction) {
             let _ = band.repaint(&mut out);
         }
@@ -22518,18 +23083,34 @@ fn page_stream_preview(direction: live_review::Direction) {
 /// host's `report_turn_event` and the pump serialise their bytes even though
 /// they use different handles. With no console (a `-p` run never arms a band,
 /// but a test may) the open fails and this falls back to `io::stdout()`.
+#[cfg(windows)]
+fn band_console() -> &'static std::sync::Mutex<Option<encoding::ConsoleHandleWriter>> {
+    static CONSOLE: std::sync::OnceLock<
+        std::sync::Mutex<Option<encoding::ConsoleHandleWriter>>,
+    > = std::sync::OnceLock::new();
+    CONSOLE.get_or_init(|| std::sync::Mutex::new(encoding::ConsoleHandleWriter::open()))
+}
+
+/// Teardown may run during unwinding. Reuse the writer that owns pending
+/// UTF-16 output, without waiting if that writer is already on the stack.
+#[cfg(windows)]
+fn try_with_band_output<R>(paint: impl FnOnce(&mut dyn Write) -> R) -> Option<R> {
+    let mut slot = match band_console().try_lock() {
+        Ok(slot) => slot,
+        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    slot.as_mut().map(|writer| paint(writer))
+}
+
 fn with_band_output<R>(paint: impl FnOnce(&mut dyn Write) -> R) -> R {
     #[cfg(windows)]
     {
-        static CONSOLE: std::sync::OnceLock<
-            std::sync::Mutex<Option<encoding::ConsoleHandleWriter>>,
-        > = std::sync::OnceLock::new();
-        let console =
-            CONSOLE.get_or_init(|| std::sync::Mutex::new(encoding::ConsoleHandleWriter::open()));
-        if let Ok(mut slot) = console.lock() {
-            if let Some(writer) = slot.as_mut() {
-                return paint(writer);
-            }
+        let mut slot = band_console()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(writer) = slot.as_mut() {
+            return paint(writer);
         }
     }
     let mut stdout = io::stdout();
@@ -22667,9 +23248,13 @@ fn arm_stream_band(width: u16, rows: usize, bindings: &[keybindings::Binding]) {
 /// never shown at all. Here the run cannot grow any further, which is exactly
 /// legacy's `is_active === false` condition, so it flushes as finalised.
 fn release_stream_band() {
-    let mut out = io::stdout();
     let env = collapse_frame_env();
-    release_stream_band_to_with(&mut out, &env, env.fullscreen);
+    let Ok(mut slot) = band_slot().lock() else {
+        return;
+    };
+    with_band_output(|mut out| {
+        release_stream_band_locked(&mut out, &env, env.fullscreen, &mut slot)
+    });
 }
 
 /// The release path with sink AND env injected, so the final flush is testable:
@@ -22686,6 +23271,15 @@ fn release_stream_band_to_with<W: Write>(
     let Ok(mut slot) = band_slot().lock() else {
         return;
     };
+    release_stream_band_locked(out, env, fullscreen, &mut slot);
+}
+
+fn release_stream_band_locked<W: Write>(
+    out: &mut W,
+    env: &dyn collapse_read_search::CollapseEnv,
+    fullscreen: collapse_read_search::Fullscreen,
+    slot: &mut Option<LiveBand>,
+) {
     if let Some(band) = slot.as_mut() {
         if band.collapse_pending() {
             // A failed write here cannot be propagated (this is a `Drop` path),
@@ -22785,7 +23379,7 @@ pub(crate) fn start_queued_prompt(text: Option<&str>) -> io::Result<()> {
         band.printed = None;
         if let Some(prompt) = text {
             write_submitted_prompt(prompt, band.width, &band.theme, colour::level(), &mut out)?;
-            out.write_all(b"\r\n")?;
+            write_output_spacer(&mut out)?;
         }
         let now = Instant::now();
         if let Some(chrome) = band.turn_chrome.as_mut() {
@@ -23587,6 +24181,15 @@ fn run_tui(
     // position as `MouseCaptureGuard` — see `diagnostics::install_panic_hook`,
     // which is a no-op on a non-TTY `-p` run (`gracefulShutdown.ts:59-140`).
     crate::diagnostics::arm_terminal_restore();
+    // Own the interactive viewport for the complete session; keep an explicit compatibility escape hatch.
+    let mut session_viewport_guard =
+        if !std::env::var_os("CODENESS_SESSION_VIEWPORT").is_some_and(|v| v == "0") {
+            Some(with_band_output(|out| {
+                session_viewport::Guard::enter(out, width, height)
+            })?)
+        } else {
+            None
+        };
     let mut stdout = io::stdout();
     let _ = queue!(stdout, EnableBracketedPaste);
     // Mouse capture is gated, bracketed paste is not. Legacy enables SGR tracking
@@ -23597,7 +24200,11 @@ fn run_tui(
     // `USER_TYPE === 'ant'` default (`src/utils/fullscreen.ts:128`), must not have
     // their terminal's native copy-on-select taken away. See the gate's own comment
     // block above [`env_truthy`] for the full reasoning.
-    let mouse_capture = mouse_capture_enabled(interactive_terminal_available());
+    let mouse_capture = if session_viewport::active() {
+        !env_truthy(std::env::var("CLAUDE_CODE_DISABLE_MOUSE").ok().as_deref())
+    } else {
+        mouse_capture_enabled(interactive_terminal_available())
+    };
     // `maybeGetTmuxMouseHint` fires once from REPL startup (`REPL.tsx:5056-5059`).
     // Stderr keeps it out of the frame the loop is about to paint.
     if let Some(hint) = maybe_get_tmux_mouse_hint() {
@@ -23977,6 +24584,19 @@ fn run_tui(
                     if event == InputEvent::CycleMode && key.kind != KeyEventKind::Press {
                         continue;
                     }
+                    if session_viewport::active()
+                        && state.screen == Screen::Prompt
+                        && matches!(event, InputEvent::PageUp | InputEvent::PageDown)
+                    {
+                        let direction = if event == InputEvent::PageUp { -1 } else { 1 };
+                        if !ui::scroll_dialog(&mut state, direction, true) {
+                            let delta =
+                                (state.size.1.saturating_sub(2).max(1) as isize) * -direction;
+                            with_band_output(|out| session_viewport::page(out, delta))?;
+                        }
+                        continue;
+                    }
+                    follow_session_input(&event)?;
                     let outcome = state.apply(event, Instant::now());
                     let local_bypass = matches!(&outcome, InteractiveOutcome::LocalBypass(_));
                     match outcome {
@@ -24027,16 +24647,20 @@ fn run_tui(
                             renderer.clear()?;
                             if !welcome_rows.is_empty() {
                                 let mut stdout = io::stdout();
-                                for row in &welcome_rows {
-                                    writeln!(stdout, "{row}")?;
+                                if session_viewport::active() {
+                                    let rows = welcome_rows.iter().cloned().map(Line::raw).collect();
+                                    with_band_output(|out| session_viewport::append(out, rows, colour::level()))?;
+                                } else {
+                                    for row in &welcome_rows { writeln!(stdout, "{row}")?; }
                                 }
                                 stdout.flush()?;
                             }
                             if !text.trim().is_empty() {
-                                write_submitted_prompt(
-                                    &text, state.size.0, &state.theme, colour::level(), &mut io::stdout(),
-                                )?;
-                                if starts_turn { io::stdout().write_all(b"\r\n")?; }
+                                with_band_output(|out| {
+                                    write_submitted_prompt(&text, state.size.0, &state.theme, colour::level(), out)?;
+                                    if starts_turn { write_output_spacer(out)?; }
+                                    Ok::<(), io::Error>(())
+                                })?;
                             }
                             let action = if !local_bypass {
                                 dispatch_for(text.as_str(), session_id)
@@ -24229,11 +24853,7 @@ fn run_tui(
                                     InteractiveRequest::RecordLocalCommand { command, output },
                                 )
                             {
-                                writeln!(
-                                    errors,
-                                    "codeness: {}",
-                                    crate::render_run_error(&error)
-                                )?;
+                                write_tui_error(&mut errors, &crate::render_run_error(&error))?;
                             }
                             let mut handled = if matches!(&action, Ok(Action::Context)) {
                                 let reply = handle(InteractiveRequest::LoadContext)?;
@@ -24244,11 +24864,7 @@ fn run_tui(
                                             output: Some(text.clone()),
                                         },
                                     ) {
-                                        writeln!(
-                                            errors,
-                                            "codeness: {}",
-                                            crate::render_run_error(&error)
-                                        )?;
+                                        write_tui_error(&mut errors, &crate::render_run_error(&error))?;
                                     }
                                     record_transcript(TranscriptEntry::system(
                                         strip_ansi_sequences(&text),
@@ -24275,11 +24891,7 @@ fn run_tui(
                                     handle,
                                     ModelPickerOrigin::SlashCommand,
                                 ) {
-                                    writeln!(
-                                        errors,
-                                        "codeness: {}",
-                                        crate::render_run_error(&error)
-                                    )?;
+                                    write_tui_error(&mut errors, &crate::render_run_error(&error))?;
                                 }
                                 Ok(())
                             } else if mounted_picker
@@ -24427,6 +25039,7 @@ fn run_tui(
                         // slate, the same recovery path as `forceRedraw()`.
                         InteractiveOutcome::RedrawScreen => {
                             renderer.clear()?;
+                            session_viewport::invalidate();
                             let mut stdout = io::stdout();
                             queue!(
                                 stdout,
@@ -24437,7 +25050,12 @@ fn run_tui(
                         }
                         // Scrolling moves the viewport, never the caret: the
                         // prompt viewport follows the caret on its own.
-                        InteractiveOutcome::ScrollUp | InteractiveOutcome::ScrollDown => {}
+                        InteractiveOutcome::ScrollUp | InteractiveOutcome::ScrollDown => {
+                            if session_viewport::active() && state.screen == Screen::Prompt {
+                                let delta = if outcome == InteractiveOutcome::ScrollUp { 3 } else { -3 };
+                                with_band_output(|out| session_viewport::page(out, delta))?;
+                            }
+                        }
                         event @ (InteractiveOutcome::ThinkingToggle | InteractiveOutcome::ReloadThinking) => {
                             let toggle = event == InteractiveOutcome::ThinkingToggle;
                             match handle(InteractiveRequest::ThinkingMode { toggle }).and_then(|reply| apply_mode_reply(&mut state, reply)) {
@@ -24758,40 +25376,50 @@ fn run_tui(
                         // buffer. The restore re-applies exactly what the
                         // capture gate took, like `TerminalEffect::Capture`.
                         InteractiveOutcome::OpenTranscriptInEditor => {
-                            renderer.clear()?;
-                            // Same gate as `Capture(false)`: crossterm's
-                            // Windows `DisableMouseCapture` errors when the
-                            // capture was never enabled, and the host default
-                            // is no capture. Bracketed paste still drops.
-                            if _mouse_capture_guard.enabled {
-                                queue!(
-                                    renderer.out,
-                                    DisableMouseCapture,
-                                    DisableBracketedPaste
-                                )?;
-                            } else {
-                                queue!(renderer.out, DisableBracketedPaste)?;
-                            }
-                            renderer.out.flush()?;
-                            disable_raw_mode()?;
+                            // Resolve the same current command/classifier as
+                            // commands::open_file_in_external_editor: detached
+                            // GUI editors never take the session's screen.
+                            let configured = |name| {
+                                std::env::var(name)
+                                    .ok()
+                                    .map(|value| value.trim().to_owned())
+                                    .filter(|value| !value.is_empty())
+                            };
+                            let editor = configured("VISUAL")
+                                .or_else(|| configured("EDITOR"))
+                                .or_else(|| {
+                                    cfg!(windows).then(|| "start /wait notepad".to_owned())
+                                });
+                            let terminal_editor = editor.as_deref().is_some_and(|command| {
+                                crate::commands::classify_gui_editor(command).is_none()
+                            });
+                            let mut terminal_restore = Ok(());
                             open_transcript_in_editor_at(
                                 &mut state,
                                 &prompt_editor::legacy_temp_dir(),
                                 |path| {
-                                    crate::commands::open_file_in_external_editor(path, None)
+                                    match prompt_editor::with_terminal_handoff(
+                                        &mut PromptEditorTerminal {
+                                            renderer: &mut renderer,
+                                            mouse_capture: _mouse_capture_guard.enabled,
+                                        },
+                                        terminal_editor,
+                                        || {
+                                            crate::commands::open_file_in_external_editor(path, None)
+                                        },
+                                    ) {
+                                        Ok(opened) => opened,
+                                        Err(error) => {
+                                            terminal_restore = Err(error);
+                                            false
+                                        }
+                                    }
                                 },
                             );
-                            enable_raw_mode()?;
-                            if _mouse_capture_guard.enabled {
-                                queue!(
-                                    renderer.out,
-                                    EnableBracketedPaste,
-                                    EnableMouseCapture
-                                )?;
-                            } else {
-                                queue!(renderer.out, EnableBracketedPaste)?;
+                            terminal_restore?;
+                            if let Ok((width, height)) = crossterm::terminal::size() {
+                                state.apply(InputEvent::Resize(width, height), Instant::now());
                             }
-                            renderer.out.flush()?;
                         }
                         // The idle state machine answers this only while
                         // `state.busy`, and in this synchronous loop that
@@ -24858,11 +25486,16 @@ fn run_tui(
                     }
                 }
                 Event::Resize(width, height) => {
+                    // The host may have reflowed through an intermediate size
+                    // even when the final dimensions match the last paint.
+                    session_viewport::invalidate();
                     state.apply(InputEvent::Resize(width, height), Instant::now());
                 }
                 Event::Paste(text) => {
+                    let event = InputEvent::Paste(text);
+                    follow_session_input(&event)?;
                     if let InteractiveOutcome::SelectModel(selection) =
-                        state.apply(InputEvent::Paste(text), Instant::now())
+                        state.apply(event, Instant::now())
                     {
                         renderer.clear()?;
                         disable_raw_mode()?;
@@ -24896,7 +25529,13 @@ fn run_tui(
                                 _ => 0,
                             };
                             if direction != 0 && !ui::scroll_dialog(&mut state, direction, false) {
-                                state.scroll_wheel(direction as i32, now_ms);
+                                if session_viewport::active() && state.screen == Screen::Prompt {
+                                    with_band_output(|out| {
+                                        session_viewport::page(out, -3 * direction)
+                                    })?;
+                                } else {
+                                    state.scroll_wheel(direction as i32, now_ms);
+                                }
                             }
                         }
                     }
@@ -24956,6 +25595,9 @@ fn run_tui(
     _mouse_capture_guard.release();
     let _ = queue!(io::stdout(), DisableBracketedPaste);
     let _ = renderer.clear();
+    if let Some(viewport) = session_viewport_guard.as_mut() {
+        with_band_output(|out| viewport.finish(out))?;
+    }
     drop(_raw);
     // Orderly teardown wrote the disables; a later panic must not write a stale
     // restore sequence onto a terminal this process no longer owns.
@@ -25404,24 +26046,34 @@ fn open_memory_folder(path: &std::path::Path) -> anyhow::Result<()> {
     }
 }
 
-fn print_tui_system_message(message: &str) {
-    use std::io::Write as _;
+fn write_tui_error(errors: &mut dyn Write, message: &str) -> io::Result<()> {
+    if session_viewport::diagnostics().owned {
+        with_band_output(|out| {
+            append_session_rows(
+                out,
+                vec![Line::raw(format!(
+                    "codeness: {}",
+                    clean_multiline_text(message)
+                ))],
+                colour::level(),
+            )
+        })
+        .map(|_| ())
+    } else {
+        writeln!(errors, "codeness: {message}")
+    }
+}
 
-    let mut stdout = io::stdout();
+fn print_tui_system_message(message: &str) {
     let mut lines = message.lines();
     match lines.next() {
-        Some(first) if !first.is_empty() => {
-            let _ = writeln!(stdout, "  \u{23bf}  {first}");
-        }
-        _ => {
-            let _ = writeln!(stdout, "  \u{23bf}  (no content)");
-        }
+        Some(first) if !first.is_empty() => println!("  \u{23bf}  {first}"),
+        _ => println!("  \u{23bf}  (no content)"),
     }
     for line in lines {
-        let _ = writeln!(stdout, "     {line}");
+        println!("     {line}");
     }
-    let _ = writeln!(stdout);
-    let _ = stdout.flush();
+    println!();
 }
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -30066,8 +30718,7 @@ mod interactive_tests {
                 "the compact model-and-effort label must survive every usable width: {rows:?}"
             );
             assert!(
-                rows.iter()
-                    .any(|row| row.trim_start().starts_with("—% ~200k")),
+                rows.iter().any(|row| row.contains("—% ~200k")),
                 "the compact context indicator must survive every usable width: {rows:?}"
             );
             let identity_row = &rows[effort.unwrap()];
@@ -30085,8 +30736,8 @@ mod interactive_tests {
                     .position(|row| row.contains("? for shortcuts"))
                     .unwrap();
                 assert!(
-                    effort.unwrap() > hint,
-                    "model and effort are below the shortcut row: {rows:?}"
+                    effort.unwrap() == hint,
+                    "status and model share a row when the full groups fit: {rows:?}"
                 );
             }
         }
@@ -40415,10 +41066,51 @@ mod mouse_capture_wiring_tests {
             "InteractiveOutcome::OpenTranscriptInEditor =>",
             "InteractiveOutcome::CancelRequest =>",
         );
+        let handoff = transcript
+            .find("prompt_editor::with_terminal_handoff(")
+            .expect("the `v` handoff must release and restore terminal ownership through RAII");
+        let adapter = transcript[handoff..]
+            .find("&mut PromptEditorTerminal {")
+            .map(|at| handoff + at)
+            .expect("the transcript handoff must use the same gated terminal adapter");
+        let launch = transcript
+            .find("crate::commands::open_file_in_external_editor(path, None)")
+            .expect("the handoff must still launch the transcript editor");
         assert!(
-            transcript.contains("if _mouse_capture_guard.enabled {")
-                && transcript.contains("DisableMouseCapture"),
-            "the `v` handoff disables mouse capture without consulting the guard"
+            adapter < launch
+                && transcript[adapter..launch].contains("mouse_capture: _mouse_capture_guard.enabled")
+                && transcript[adapter..launch].contains("terminal_editor,"),
+            "the `v` handoff must pass the loop's capture decision and editor kind to RAII before launching"
+        );
+        assert!(
+            !transcript.contains("DisableMouseCapture") && !transcript.contains("EnableMouseCapture"),
+            "transcript mouse transitions must use the gated adapter, not bypass it"
+        );
+        const EDITOR: &str = include_str!("tty/prompt_editor.rs");
+        let lease = EDITOR
+            .split_once("pub(super) fn with_terminal_handoff<")
+            .unwrap()
+            .1
+            .split_once("#[derive(Debug, Default, PartialEq, Eq)]")
+            .unwrap()
+            .0;
+        let enter = lease.find("Handoff::enter(").unwrap();
+        let run = lease.find("let outcome = run();").unwrap();
+        let restore = lease.find(".restore()").unwrap();
+        assert!(
+            enter < run && run < restore,
+            "the transcript editor must run only while the terminal lease is held and return after restoration"
+        );
+        let drop = EDITOR
+            .split_once("impl<T: EditorTerminal> Drop for Handoff<'_, T>")
+            .unwrap()
+            .1
+            .split_once("pub(super) fn with_terminal_handoff<")
+            .unwrap()
+            .0;
+        assert!(
+            drop.contains("fn drop(&mut self)") && drop.contains("self.restore()"),
+            "the transcript handoff must restore capture on unwind as well as ordinary return"
         );
     }
 

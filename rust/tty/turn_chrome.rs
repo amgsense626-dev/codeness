@@ -195,6 +195,7 @@ impl LiveBand {
         self.erase(out)?;
         self.printed = None;
         self.text.clear();
+        self.session_text.clear();
         self.wrapped_rows.take();
         self.kind = BandKind::Assistant;
         let text = truncate_to_width(
@@ -204,6 +205,17 @@ impl LiveBand {
             ),
             usize::from(self.width),
         );
+        if super::session_viewport::diagnostics().owned {
+            return super::append_session_rows(
+                out,
+                vec![
+                    Line::styled(text, self.theme.style("inactive").unwrap_or_default()),
+                    Line::default(),
+                ],
+                colour::level(),
+            )
+            .map(|_| ());
+        }
         write_styled_line(
             &Line::styled(text, self.theme.style("inactive").unwrap_or_default()),
             colour::level(),

@@ -339,7 +339,10 @@ impl BusyKeyboard {
                 self.map_key(&key)
             }
             Event::Paste(text) => InputEvent::Paste(text),
-            Event::Resize(width, height) => InputEvent::Resize(width, height),
+            Event::Resize(width, height) => {
+                super::session_viewport::invalidate();
+                InputEvent::Resize(width, height)
+            }
             // Only wheel ticks carry an intent the band can serve. Motion,
             // presses and drags are the selection path's business, and the
             // pump has no viewport to hand them to, so they stay unread here
@@ -979,24 +982,49 @@ fn resume_reader() {
 /// the guard is alive the busy keyboard is frozen - the dialog owns the
 /// terminal, and its own Esc/`n` is the abort path for the tool it guards.
 pub(crate) struct DialogPause {
-    was_running: bool,
+    _session_paint: super::SessionModalPaintGuard,
+    resume_pending: &'static Mutex<bool>,
 }
 
 impl DialogPause {
     pub(crate) fn new() -> Result<Self, HandoffError> {
+        static RESUME_PENDING: Mutex<bool> = Mutex::new(false);
+        // Serialize acquisition with the final release/resume, so a new
+        // dialog cannot acquire a lease between that release and pump start.
+        let mut resume_pending = RESUME_PENDING
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Take the paint lease first: a final pump tick racing the join must
+        // not replace the modal's frame. A failed handoff releases this local
+        // lease without allowing the dialog to take the keyboard.
+        let session_paint = super::SessionModalPaintGuard::new();
         if HANDOFF_FAILED.load(Ordering::SeqCst) {
             return Err(HandoffError::TimedOut);
         }
         let was_running = pump_is_running();
         if was_running {
             stop_and_join()?;
+            *resume_pending = true;
         }
-        Ok(Self { was_running })
+        Ok(Self {
+            _session_paint: session_paint,
+            resume_pending: &RESUME_PENDING,
+        })
     }
 }
 
 impl Drop for DialogPause {
     fn drop(&mut self) {
+        let mut resume_pending = self
+            .resume_pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Fields drop after this method. Explicitly release the paint lease
+        // before restarting the pump, and let only the last modal resume it.
+        // Share the resume request so overlapping dialogs can close in either
+        // order without losing the original reader's restart.
+        let last_modal = self._session_paint.release();
+        let resume = last_modal && std::mem::take(&mut *resume_pending);
         // A dialog can outlive the turn that opened it: the tool result and
         // the final assistant message may both land before `ask()` returns.
         // `fold()` has then already cleared the interrupt token, and
@@ -1004,7 +1032,7 @@ impl Drop for DialogPause {
         // `/exit` and the double Ctrl-C would be swallowed as draft text.
         // Resume only while the turn is still live; otherwise the main loop
         // owns stdin again.
-        if self.was_running && turn_is_live() {
+        if resume && turn_is_live() {
             resume_reader();
         }
     }
@@ -1041,7 +1069,46 @@ fn pump_loop() {
             return;
         };
         let live = turn_is_live();
-        if let Some(action) = with_keyboard(|kb| kb.pump_event(ev, live)).flatten() {
+        let handled = with_keyboard(|kb| {
+            // Keep the same binding/multiline mapping as pump_event. Only
+            // actual user input follows the tail: resize/focus and key-up
+            // events must leave an older review page where the user put it.
+            let input = match &ev {
+                Event::Key(key)
+                    if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+                {
+                    Some(kb.map_key(key))
+                }
+                Event::Paste(text) => Some(InputEvent::Paste(text.clone())),
+                Event::Mouse(mouse)
+                    if matches!(
+                        mouse.kind,
+                        crossterm::event::MouseEventKind::ScrollUp
+                            | crossterm::event::MouseEventKind::ScrollDown
+                    ) =>
+                {
+                    Some(kb.map_wheel(mouse))
+                }
+                _ => None,
+            };
+            (kb.pump_event(ev, live), input)
+        });
+        if let Some((Some(action), input)) = handled {
+            // The follow paint can acquire the band lock; release the busy
+            // keyboard first. Paging keeps review active across repeated
+            // PgUp/PgDn or wheel events instead of jumping to the tail first.
+            if let Some(input) = input
+                && !matches!(
+                    input,
+                    InputEvent::PageUp
+                        | InputEvent::PageDown
+                        | InputEvent::ScrollUp
+                        | InputEvent::ScrollDown
+                )
+                && super::follow_session_input(&input).is_err()
+            {
+                return;
+            }
             match action {
                 BusyKeyAction::ModeChanged(mode) => super::publish_busy_mode(mode),
                 BusyKeyAction::PageStreamPreview(direction) => {

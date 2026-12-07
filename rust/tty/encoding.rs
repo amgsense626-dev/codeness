@@ -33,11 +33,71 @@ pub(crate) fn take_utf16_chunk(pending: &mut Vec<u8>, buf: &[u8]) -> Vec<u16> {
     units
 }
 
+/// Bytes accepted by `Write` and their remaining native UTF-16 output.
+///
+/// Accepting UTF-8 and delivering console code units are separate commits.
+/// Once bytes are accepted, a native error must retain their unwritten suffix
+/// here instead of asking the caller to replay bytes already partly displayed.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct ConsoleWriteBuffer {
+    pending_utf8: Vec<u8>,
+    units: Vec<u16>,
+    offset: usize,
+}
+
+#[cfg(any(windows, test))]
+impl ConsoleWriteBuffer {
+    fn drain_with(
+        &mut self,
+        mut write: impl FnMut(&[u16]) -> (usize, std::io::Result<()>),
+    ) -> std::io::Result<()> {
+        while self.offset < self.units.len() {
+            let remaining = &self.units[self.offset..];
+            let (written, result) = write(remaining);
+            if written > remaining.len() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "WriteConsoleW reported too many UTF-16 code units",
+                ));
+            }
+            // A native call can report accepted units alongside an error.
+            // Account for that progress before propagating the failure.
+            self.offset += written;
+            result?;
+            if written == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "WriteConsoleW wrote no UTF-16 code units",
+                ));
+            }
+        }
+        self.units.clear();
+        self.offset = 0;
+        Ok(())
+    }
+
+    fn write_with(
+        &mut self,
+        buf: &[u8],
+        mut write: impl FnMut(&[u16]) -> (usize, std::io::Result<()>),
+    ) -> std::io::Result<usize> {
+        // Do not accept new bytes until the old accepted suffix has drained.
+        // An error here means the caller still owns all of `buf` for retry.
+        self.drain_with(&mut write)?;
+        self.units = take_utf16_chunk(&mut self.pending_utf8, buf);
+        // These bytes now belong to this buffer, even if native delivery is
+        // temporarily blocked. `flush` retries only the stored UTF-16 debt.
+        let _ = self.drain_with(write);
+        Ok(buf.len())
+    }
+}
+
 #[cfg(windows)]
 mod windows {
     use std::io::{self, Write};
 
-    use super::take_utf16_chunk;
+    use super::ConsoleWriteBuffer;
 
     #[link(name = "kernel32")]
     #[allow(clashing_extern_declarations)]
@@ -65,15 +125,18 @@ mod windows {
     /// An independently opened console screen buffer, written as UTF-16.
     pub(crate) struct ConsoleHandleWriter {
         handle: *mut core::ffi::c_void,
-        pending: Vec<u8>,
+        buffer: ConsoleWriteBuffer,
     }
 
     // A Windows console handle is valid across threads. The tty owner protects
-    // the writer with a mutex, so neither the handle nor pending is concurrent.
+    // the writer with a mutex, so neither the handle nor buffer is concurrent.
     unsafe impl Send for ConsoleHandleWriter {}
 
     impl Drop for ConsoleHandleWriter {
         fn drop(&mut self) {
+            // Buffered bytes were accepted already; make one last best-effort
+            // delivery attempt before closing the independent console handle.
+            let _ = self.flush();
             unsafe {
                 CloseHandle(self.handle);
             }
@@ -111,42 +174,49 @@ mod windows {
             }
             Some(Self {
                 handle,
-                pending: Vec::new(),
+                buffer: ConsoleWriteBuffer::default(),
             })
         }
     }
 
+    fn write_console(handle: *mut core::ffi::c_void, units: &[u16]) -> (usize, io::Result<()>) {
+        let mut written = 0;
+        let requested = u32::try_from(units.len()).unwrap_or(u32::MAX);
+        let ok = unsafe {
+            WriteConsoleW(
+                handle,
+                units.as_ptr(),
+                requested,
+                &mut written,
+                std::ptr::null_mut(),
+            )
+        };
+        let result = if ok == 0 {
+            Err(io::Error::last_os_error())
+        } else if written > requested {
+            return (
+                0,
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "WriteConsoleW exceeded the requested UTF-16 count",
+                )),
+            );
+        } else {
+            Ok(())
+        };
+        (written as usize, result)
+    }
+
     impl Write for ConsoleHandleWriter {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            let units = take_utf16_chunk(&mut self.pending, buf);
-            let mut written_total = 0;
-            while written_total < units.len() {
-                let mut written = 0;
-                let ok = unsafe {
-                    WriteConsoleW(
-                        self.handle,
-                        units[written_total..].as_ptr(),
-                        u32::try_from(units.len() - written_total).unwrap_or(u32::MAX),
-                        &mut written,
-                        std::ptr::null_mut(),
-                    )
-                };
-                if ok == 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                if written == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "WriteConsoleW wrote no UTF-16 code units",
-                    ));
-                }
-                written_total += written as usize;
-            }
-            Ok(buf.len())
+            let handle = self.handle;
+            self.buffer
+                .write_with(buf, |units| write_console(handle, units))
         }
 
         fn flush(&mut self) -> io::Result<()> {
-            Ok(())
+            let handle = self.handle;
+            self.buffer.drain_with(|units| write_console(handle, units))
         }
     }
 }
@@ -156,7 +226,187 @@ pub(crate) use windows::ConsoleHandleWriter;
 
 #[cfg(test)]
 mod tests {
-    use super::take_utf16_chunk;
+    use super::{ConsoleWriteBuffer, take_utf16_chunk};
+    use std::{collections::VecDeque, io};
+
+    #[derive(Default)]
+    struct MockConsole {
+        steps: VecDeque<(usize, Option<io::ErrorKind>)>,
+        accepted: Vec<u16>,
+        attempts: Vec<Vec<u16>>,
+    }
+
+    impl MockConsole {
+        fn send(&mut self, units: &[u16]) -> (usize, io::Result<()>) {
+            self.attempts.push(units.to_vec());
+            let (written, error) = self.steps.pop_front().unwrap_or((units.len(), None));
+            if written <= units.len() {
+                self.accepted.extend_from_slice(&units[..written]);
+            }
+            (
+                written,
+                error.map_or(Ok(()), |kind| {
+                    Err(io::Error::new(kind, "fixture native error"))
+                }),
+            )
+        }
+    }
+
+    #[test]
+    fn accepted_utf8_retries_only_native_suffix_after_short_write_and_error() {
+        let text = "A中🐱Z";
+        let expected: Vec<u16> = text.encode_utf16().collect();
+        let mut buffer = ConsoleWriteBuffer::default();
+        let mut console = MockConsole {
+            // The failed call explicitly accepted the high surrogate too.
+            steps: [(2, None), (1, Some(io::ErrorKind::Other))].into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            buffer
+                .write_with(text.as_bytes(), |units| console.send(units))
+                .unwrap(),
+            text.len()
+        );
+        assert_eq!(buffer.offset, 3);
+        assert_eq!(console.accepted, expected[..3]);
+        assert_eq!(console.attempts[1], expected[2..]);
+
+        console
+            .steps
+            .push_back((0, Some(io::ErrorKind::Interrupted)));
+        assert_eq!(
+            buffer
+                .drain_with(|units| console.send(units))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert_eq!(buffer.offset, 3);
+        buffer.drain_with(|units| console.send(units)).unwrap();
+        assert_eq!(console.attempts.last().unwrap(), &expected[3..]);
+        assert_eq!(console.accepted, expected);
+        assert!(buffer.units.is_empty());
+        let calls = console.attempts.len();
+        buffer.drain_with(|units| console.send(units)).unwrap();
+        assert_eq!(
+            console.attempts.len(),
+            calls,
+            "an empty flush must not replay output"
+        );
+    }
+
+    #[test]
+    fn failed_old_debt_drain_does_not_consume_new_utf8_or_its_split_tail() {
+        let mut buffer = ConsoleWriteBuffer::default();
+        let mut console = MockConsole {
+            steps: [(0, Some(io::ErrorKind::Other))].into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            buffer
+                .write_with(&[b'A', 0xe4], |units| console.send(units))
+                .unwrap(),
+            2
+        );
+        assert_eq!(buffer.pending_utf8, [0xe4]);
+        let continuation = [0xb8, 0xad, b'Z'];
+        console.steps.push_back((0, Some(io::ErrorKind::Other)));
+        assert!(
+            buffer
+                .write_with(&continuation, |units| console.send(units))
+                .is_err()
+        );
+        assert_eq!(
+            buffer.pending_utf8,
+            [0xe4],
+            "new bytes still belong to the caller"
+        );
+        assert_eq!(buffer.units, [u16::from(b'A')]);
+        assert_eq!(buffer.offset, 0);
+
+        assert_eq!(
+            buffer
+                .write_with(&continuation, |units| console.send(units))
+                .unwrap(),
+            3
+        );
+        assert!(buffer.pending_utf8.is_empty());
+        assert_eq!(String::from_utf16(&console.accepted).unwrap(), "A中Z");
+    }
+
+    #[test]
+    fn zero_native_write_retains_accepted_units_until_flush_recovers() {
+        let mut buffer = ConsoleWriteBuffer::default();
+        let mut console = MockConsole {
+            steps: [(0, None), (0, None)].into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            buffer
+                .write_with(b"abc", |units| console.send(units))
+                .unwrap(),
+            3
+        );
+        assert_eq!(
+            buffer
+                .drain_with(|units| console.send(units))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WriteZero
+        );
+        assert_eq!(buffer.offset, 0);
+        buffer.drain_with(|units| console.send(units)).unwrap();
+        assert_eq!(String::from_utf16(&console.accepted).unwrap(), "abc");
+    }
+
+    #[test]
+    fn flush_keeps_incomplete_utf8_until_later_input_completes_it() {
+        let mut buffer = ConsoleWriteBuffer::default();
+        let mut console = MockConsole::default();
+        let cat = "🐱".as_bytes();
+        assert_eq!(
+            buffer
+                .write_with(&cat[..3], |units| console.send(units))
+                .unwrap(),
+            3
+        );
+        buffer.drain_with(|units| console.send(units)).unwrap();
+        assert!(console.attempts.is_empty());
+        assert_eq!(buffer.pending_utf8, cat[..3]);
+        assert_eq!(
+            buffer
+                .write_with(&cat[3..], |units| console.send(units))
+                .unwrap(),
+            1
+        );
+        assert_eq!(String::from_utf16(&console.accepted).unwrap(), "🐱");
+    }
+
+    #[test]
+    fn untrusted_native_count_cannot_skip_the_accepted_suffix() {
+        let mut buffer = ConsoleWriteBuffer::default();
+        let mut console = MockConsole {
+            steps: [(usize::MAX, None), (usize::MAX, None)].into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            buffer
+                .write_with(b"x", |units| console.send(units))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            buffer
+                .drain_with(|units| console.send(units))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(buffer.offset, 0);
+        buffer.drain_with(|units| console.send(units)).unwrap();
+        assert_eq!(console.accepted, [u16::from(b'x')]);
+    }
 
     #[test]
     fn console_bytes_preserve_braille_ellipsis_cjk_and_non_bmp() {

@@ -1,6 +1,16 @@
 #[cfg(not(target_os = "windows"))]
 compile_error!("CodeNess is Windows-only; macOS/Linux builds are unsupported.");
 
+// Evaluate formatting expressions once, and journal interactive host notices.
+macro_rules! println {
+    () => { crate::tty::print_host_line(format_args!(""), false) };
+    ($($arg:tt)*) => { crate::tty::print_host_line(format_args!($($arg)*), false) };
+}
+macro_rules! eprintln {
+    () => { crate::tty::print_host_line(format_args!(""), true) };
+    ($($arg:tt)*) => { crate::tty::print_host_line(format_args!($($arg)*), true) };
+}
+
 mod agent_diagnostics;
 mod agent_execution;
 mod agent_health;

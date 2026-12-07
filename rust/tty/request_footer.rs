@@ -471,6 +471,27 @@ mod tests {
     }
 
     #[test]
+    fn compact_footer_keeps_context_and_identity_together_at_the_right_edge() {
+        let now = Instant::now();
+        let theme = Theme::from_name("dark");
+        let footer = RequestFooter::new("部署[1m]", ProviderKind::OpenAiChat);
+        let effort = EffortReport::Requested("max".into());
+        let group = "—% 1M  部署[1m] max";
+        for width in [125, 80, 40, 24, 40, 125] {
+            let rows = footer.rows(&effort, now, width, 2, &theme);
+            assert_eq!(rows.len(), 1, "{width}: {rows:?}");
+            let text = rows[0].to_string();
+            assert_eq!(text.trim_start(), group, "{width}: {text:?}");
+            assert_eq!(rows[0].width(), usize::from(width));
+            assert_eq!(
+                band_width(text.split_once('—').unwrap().0),
+                usize::from(width) - band_width(group),
+                "capacity must move with the right-hand group"
+            );
+        }
+    }
+
+    #[test]
     fn capacity_compacts_millions_and_thousands_readably() {
         for (raw, expected) in [
             ("1000000", "1M"),
@@ -752,16 +773,13 @@ impl RequestFooter {
                 " ".repeat(room.saturating_sub(band_width(&text)))
             )
         };
-        let rail = |right: String| {
-            let gap = room.saturating_sub(band_width(&context) + band_width(&right));
-            format!("{context}{}{right}", " ".repeat(gap))
-        };
+        let rail = |right: String| right_aligned(format!("{context}  {right}"));
         let full_identity = format!("{model} {effort}");
         let rows = if band_width(&context) + 2 + band_width(&full_identity) <= room {
             vec![rail(full_identity)]
         } else if budget >= 2 {
             vec![
-                truncate_to_width(&context, room),
+                right_aligned(truncate_to_width(&context, room)),
                 right_aligned(identity(room)),
             ]
         } else {
@@ -769,7 +787,7 @@ impl RequestFooter {
             if available > 0 && available >= band_width(&effort) {
                 vec![rail(identity(available))]
             } else {
-                vec![truncate_to_width(&context, room)]
+                vec![right_aligned(truncate_to_width(&context, room))]
             }
         };
         rows.into_iter()

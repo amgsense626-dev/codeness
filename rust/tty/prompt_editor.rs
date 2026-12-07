@@ -130,6 +130,9 @@ pub enum TerminalEffect {
     Clear,
     Capture(bool),
     Raw(bool),
+    /// Give the child its screen, then restore the caller's screen. An owned
+    /// session viewport suspends/resumes its alternate screen here; a caller
+    /// without a viewport enters/leaves a temporary child alternate screen.
     Alternate(bool),
 }
 
@@ -145,7 +148,7 @@ struct Handoff<'a, T: EditorTerminal> {
     terminal: &'a mut T,
     raw_released: bool,
     capture_released: bool,
-    alternate_entered: bool,
+    child_screen_owned: bool,
 }
 
 impl<'a, T: EditorTerminal> Handoff<'a, T> {
@@ -154,7 +157,7 @@ impl<'a, T: EditorTerminal> Handoff<'a, T> {
             terminal,
             raw_released: false,
             capture_released: false,
-            alternate_entered: false,
+            child_screen_owned: false,
         };
         handoff.terminal.apply(TerminalEffect::Clear)?;
         // Mark each transition before applying it: a partial terminal write
@@ -164,7 +167,7 @@ impl<'a, T: EditorTerminal> Handoff<'a, T> {
         handoff.raw_released = true;
         handoff.terminal.apply(TerminalEffect::Raw(false))?;
         if alternate_screen {
-            handoff.alternate_entered = true;
+            handoff.child_screen_owned = true;
             handoff.terminal.apply(TerminalEffect::Alternate(true))?;
         }
         Ok(handoff)
@@ -174,7 +177,7 @@ impl<'a, T: EditorTerminal> Handoff<'a, T> {
         let mut failure = None;
         for (needed, effect) in [
             (
-                &mut self.alternate_entered,
+                &mut self.child_screen_owned,
                 TerminalEffect::Alternate(false),
             ),
             (&mut self.raw_released, TerminalEffect::Raw(true)),
@@ -197,6 +200,25 @@ impl<T: EditorTerminal> Drop for Handoff<'_, T> {
     fn drop(&mut self) {
         let _ = self.restore();
     }
+}
+
+/// Keep terminal ownership limited to the external operation. Restoring here
+/// also covers a spawn error and unwinding, before callers inspect its output
+/// or read the edited file. Other external editor paths can share this lease.
+pub(super) fn with_terminal_handoff<T: EditorTerminal, R>(
+    terminal: &mut T,
+    terminal_editor: bool,
+    run: impl FnOnce() -> R,
+) -> Result<R> {
+    let mut handoff =
+        Handoff::enter(terminal, terminal_editor).context("could not hand terminal to editor")?;
+    let outcome = run();
+    // A failed restore is fatal to the TUI; an editor exit or spawn error is
+    // returned to the caller only after the terminal has been reclaimed.
+    handoff
+        .restore()
+        .context("could not restore terminal after editor")?;
+    Ok(outcome)
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -380,9 +402,8 @@ pub fn edit_prompt_in(
             });
         }
     };
-    let mut handoff = Handoff::enter(terminal, editor.alternate_screen)
-        .context("could not hand terminal to editor")?;
-    let outcome = match editor.run(&path) {
+    let exit = with_terminal_handoff(terminal, editor.alternate_screen, || editor.run(&path))?;
+    let outcome = match exit {
         Ok(status) if status.success() => match std::fs::read(&path) {
             Ok(content) => EditorResult {
                 content: Some(finish_content(
@@ -404,10 +425,6 @@ pub fn edit_prompt_in(
         },
         Err(_) => EditorResult::default(),
     };
-    // A failed restore is fatal to the TUI; an editor exit is not.
-    handoff
-        .restore()
-        .context("could not restore terminal after editor")?;
     Ok(outcome)
 }
 
@@ -1333,11 +1350,62 @@ mod tests {
     }
 
     #[test]
+    fn external_operation_reclaims_terminal_before_returning_a_spawn_error() {
+        let mut terminal = RecordingTerminal::default();
+        let result = with_terminal_handoff(&mut terminal, true, || {
+            Err::<(), _>(io::Error::new(
+                io::ErrorKind::NotFound,
+                "fixture spawn error",
+            ))
+        })
+        .unwrap();
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(
+            terminal.effects,
+            [
+                TerminalEffect::Clear,
+                TerminalEffect::Capture(false),
+                TerminalEffect::Raw(false),
+                TerminalEffect::Alternate(true),
+                TerminalEffect::Alternate(false),
+                TerminalEffect::Raw(true),
+                TerminalEffect::Capture(true),
+            ]
+        );
+    }
+
+    #[test]
+    fn failed_handoff_never_enters_external_operation() {
+        for transition in [
+            TerminalEffect::Clear,
+            TerminalEffect::Capture(false),
+            TerminalEffect::Raw(false),
+            TerminalEffect::Alternate(true),
+        ] {
+            let mut terminal = RecordingTerminal {
+                fail_once: Some(transition),
+                ..RecordingTerminal::default()
+            };
+            let mut ran = false;
+            let result = with_terminal_handoff(&mut terminal, true, || ran = true);
+            assert!(result.is_err(), "{transition:?}");
+            assert!(!ran, "{transition:?}");
+            if transition != TerminalEffect::Clear {
+                assert_eq!(
+                    terminal.effects.last(),
+                    Some(&TerminalEffect::Capture(true))
+                );
+            }
+        }
+    }
+
+    #[test]
     fn handoff_restores_on_unwind_and_retries_failed_restore() {
         let mut terminal = RecordingTerminal::default();
         let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _handoff = Handoff::enter(&mut terminal, true).unwrap();
-            panic!("fixture panic");
+            let _: Result<()> = with_terminal_handoff(&mut terminal, true, || {
+                panic!("fixture panic");
+            });
         }));
         assert!(panic.is_err());
         assert_eq!(
