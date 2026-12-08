@@ -2235,13 +2235,15 @@ fn build_child_with_environment(
         // hosted PowerShell can refuse to set the console encoding, and a
         // read-only console must not fail an otherwise valid command.
         let encoding = "try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}; try { $OutputEncoding = [Text.Encoding]::UTF8 } catch {}";
+        // Capture the user's status before successful encoding helpers can
+        // overwrite `$?`; otherwise a failing cmdlet is reported as success.
         let trailer = if let Some(path) = cwd_tracking_path {
             let output = path.to_string_lossy().replace('\'', "''");
             format!(
-                "\n; {encoding}\n; {status}\n; (Get-Location).Path | Out-File -FilePath '{output}' -Encoding utf8 -NoNewline\n; exit $_ec"
+                "\n; {status}\n; {encoding}\n; (Get-Location).Path | Out-File -FilePath '{output}' -Encoding utf8 -NoNewline\n; exit $_ec"
             )
         } else {
-            format!("\n; {encoding}\n; {status}\n; exit $_ec")
+            format!("\n; {status}\n; {encoding}\n; exit $_ec")
         };
         let prepared = format!("{command}{trailer}");
         return build_child(name, &prepared, sandboxed, wrapper);

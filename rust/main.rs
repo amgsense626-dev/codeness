@@ -21055,6 +21055,43 @@ fn rich_conversation_transcript(messages: &[RichMessage]) -> Result<String> {
     Ok(compact::project_rich_compact_transcript(messages)?.text)
 }
 
+/// Replace only the non-system prefix, after a summary succeeds. The callback
+/// keeps range selection, typed-message retention and boundary mapping testable
+/// without a provider request.
+fn compact_in_memory_prefix(
+    conversation: &mut Vec<RichMessage>,
+    prior_history_len: &mut usize,
+    summarize: impl FnOnce(&[RichMessage]) -> Result<String>,
+) -> Result<bool> {
+    let system_count = conversation
+        .iter()
+        .take_while(|message| message.role == "system")
+        .count();
+    let Some(prefix_end) = compact::rich_compact_prefix_end(conversation) else {
+        return Ok(false);
+    };
+    if prefix_end <= system_count {
+        return Ok(false);
+    }
+    let summary = summarize(&conversation[system_count..prefix_end])?;
+    let summary_msg = RichMessage::user(session::compact_user_summary_message(
+        &summary, true, None, false,
+    ));
+    // This is a boundary, not a message index: keep boundaries before/at the
+    // replacement start; map interior boundaries to the summary's end; shift
+    // later boundaries by the number removed minus one. Clamp to the original
+    // length so failed-turn recovery can safely slice at the mapped boundary.
+    let prior = (*prior_history_len).min(conversation.len());
+    let updated_prior = if prior <= system_count {
+        prior
+    } else {
+        system_count + 1 + prior.saturating_sub(prefix_end)
+    };
+    conversation.splice(system_count..prefix_end, std::iter::once(summary_msg));
+    *prior_history_len = updated_prior;
+    Ok(true)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_auto_compact_in_turn(
     client: &ApiClient,
@@ -21140,19 +21177,10 @@ fn try_auto_compact_in_turn(
             return Ok(true);
         }
     }
-    if let Some(prefix_end) = compact::rich_compact_prefix_end(conversation) {
-        if prefix_end > 0 && prefix_end < conversation.len() {
-            let transcript = rich_conversation_transcript(&conversation[..prefix_end])?;
-            let summary = request_compact_summary(client, &transcript, "", cancel)?;
-            let summary_msg = RichMessage::user(session::compact_user_summary_message(
-                &summary, true, None, false,
-            ));
-            conversation.splice(0..prefix_end, std::iter::once(summary_msg));
-            *prior_history_len = (*prior_history_len).min(1);
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    compact_in_memory_prefix(conversation, prior_history_len, |prefix| {
+        let transcript = rich_conversation_transcript(prefix)?;
+        request_compact_summary(client, &transcript, "", cancel)
+    })
 }
 
 /// The [`attachments::PromptTurnState`] for the one producer this call site can

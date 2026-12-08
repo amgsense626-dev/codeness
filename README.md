@@ -14,3 +14,9 @@ Runtime configuration and credentials belong in the user's config directory.
 The CLI display version follows package.json legacyVersion when present; the
 release version is Cargo.toml package.version. SOURCE-MANIFEST.json records the
 exported files and their SHA256 hashes. It excludes its own hash.
+
+This production-only checkout disables library/binary unit tests and library
+doctests because development fixtures belong to the development checkout.
+A zero-test Cargo invocation is not acceptance evidence. CI verifies the
+committed file set and SHA-256 hashes, builds the CLI, and checks nonempty
+help output and its exact display version.

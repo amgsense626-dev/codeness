@@ -34,10 +34,13 @@ missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 
 [lib]
+test = false
+doctest = false
 name = "codeness"
 path = "rust/lib.rs"
 
 [[bin]]
+test = false
 name = "codeness"
 path = "rust/main.rs"
 
