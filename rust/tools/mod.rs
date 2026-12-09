@@ -3747,6 +3747,27 @@ impl LocalTools {
             .unwrap_or_default()
     }
 
+    /// `(agent_type, memory_scope)` pairs for relevant-memory directory
+    /// routing: an @-mentioned agent with a memory scope narrows recall to
+    /// that agent's memory directory. Scope strings are
+    /// [`crate::agents::AgentMemoryScope::as_str`] values.
+    pub fn agent_memory_defs(&self) -> Vec<(String, Option<String>)> {
+        self.agent_roster
+            .as_ref()
+            .map(|roster| {
+                roster
+                    .iter()
+                    .map(|agent| {
+                        (
+                            agent.agent_type.clone(),
+                            agent.memory.map(|scope| scope.as_str().to_owned()),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// The session's tool names — built-ins *plus* MCP — which is what legacy
     /// resolves an agent's `tools:` list against and mines for
     /// `requiredMcpServers`. Unset, the executor falls back to its own

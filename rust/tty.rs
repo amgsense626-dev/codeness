@@ -28226,8 +28226,33 @@ fn run_tui(
                             };
                             if direction != 0 && !ui::scroll_dialog(&mut state, direction, false) {
                                 if session_viewport::active() && state.screen == Screen::Prompt {
+                                    // Same accelerator as the transcript path
+                                    // (one tick = unit of intent, bursts step
+                                    // further) instead of a fixed 3 rows, and
+                                    // the same selection clear: rows move.
+                                    if selection::has_selection(&state.selection) {
+                                        selection::clear_selection(&mut state.selection);
+                                    }
+                                    let accel = state.wheel_accel.get_or_insert_with(|| {
+                                        wheel::init_wheel_accel(
+                                            false,
+                                            wheel::read_scroll_speed_base(
+                                                std::env::var("CLAUDE_CODE_SCROLL_SPEED")
+                                                    .ok()
+                                                    .as_deref(),
+                                            ),
+                                        )
+                                    });
+                                    let steps = wheel::compute_wheel_step(
+                                        accel,
+                                        direction as i32,
+                                        now_ms,
+                                    );
                                     with_band_output(|out| {
-                                        session_viewport::page(out, -3 * direction)
+                                        session_viewport::page(
+                                            out,
+                                            -(steps as isize) * (direction as isize),
+                                        )
                                     })?;
                                 } else {
                                     state.scroll_wheel(direction as i32, now_ms);

@@ -8706,6 +8706,28 @@ fn drop_oldest_transcript(transcript: &str, token_gap: u64) -> String {
     out
 }
 
+/// Production [`extract_memories::MemorySelector`]: the ranking model call
+/// behind relevant-memory recall, on the same aux transport the compact
+/// summarizer uses (one system turn, one user turn, thinking disabled).
+/// Legacy calls `sideQuery` with a JSON schema; this seam returns the raw
+/// response text and the local selector logic validates it.
+struct ClientMemorySelector<'a> {
+    client: &'a ApiClient,
+    cancel: api::CancellationToken,
+}
+
+impl extract_memories::MemorySelector for ClientMemorySelector<'_> {
+    fn select_memories(&self, system: &str, user: &str) -> Result<String, String> {
+        let messages = vec![
+            Message::system(system.to_owned()),
+            Message::user(user),
+        ];
+        self.client
+            .send_complete_cancelable_aux(&messages, &self.cancel, api::AuxThinking::Disabled)
+            .map_err(|error| error.to_string())
+    }
+}
+
 /// The shared provider call both compact prompts use: one system turn,
 /// one prompt turn, the token-limit retry, and the empty-response guard.
 fn request_summary_text(
@@ -15126,6 +15148,11 @@ fn ask_with_cancel_and_sdk_permission(
 
 struct ToolRegistry {
     live_controls: Option<tty::LiveControls>,
+    /// Memory files already surfaced by relevant-memory recall this
+    /// session, and their total surfaced bytes (the recall session budget
+    /// the prefetch gate checks). Paths, matching `SurfacedMemory.path`.
+    surfaced_memories: HashSet<String>,
+    surfaced_memory_bytes: usize,
     definitions: Vec<ToolDefinition>,
     /// Tools that `--tools` denied as preset members left unnamed
     /// (`permissionSetup.ts:902-909`). Kept so `tool_permissions` can put them
@@ -17305,6 +17332,8 @@ impl ToolRegistry {
             command_history: None,
             private_agent_files: None,
             live_controls: None,
+            surfaced_memories: HashSet::new(),
+            surfaced_memory_bytes: 0,
             approvals: Arc::new(std::sync::Mutex::new(SessionApprovals::default())),
             history: Vec::new(),
             schema: options.json_schema.clone(),
@@ -24365,6 +24394,8 @@ fn ask_rich(
         let ToolRegistry {
             read_file_state,
             local,
+            surfaced_memories,
+            surfaced_memory_bytes,
             ..
         } = registry;
         // Fold in what the file tools read since the last turn. One-directional
@@ -24428,6 +24459,118 @@ fn ask_rich(
                 &turn_state,
             );
             let _injected = outcome.attachment_count;
+            // Relevant-memory recall (`getRelevantMemoryAttachments`): rank
+            // this session's memory files against the prompt and surface
+            // the best matches into this turn. Built and tested long ago
+            // but never wired — the producer chain (gate, routing, ranker
+            // seam, surfacing filter) all existed with no caller. Gates
+            // mirror the extract lane: auto-memory enabled plus the
+            // `tengu_moth_copse` cached-GB flag (default false in this
+            // build), the session byte budget, and the single-word skip
+            // all live in `relevant_memories_prefetch_dirs`. Any failure
+            // (settings resolution, selector call) surfaces nothing,
+            // exactly like legacy's catch-to-empty selection.
+            {
+                let input_text: &str = &prompt.content;
+                if let Ok(paths) = config::SettingsPaths::resolve_with_settings(None) {
+                    let environment = capture_memory_environment();
+                    let policy = config::local_policy_sources(&paths);
+                    let merged = config::load_settings_with_errors(
+                        &paths,
+                        &config::enabled_setting_sources(),
+                        &policy,
+                        None,
+                    )
+                    .settings;
+                    let auto_enabled =
+                        prompt_memory::is_auto_memory_enabled(&environment, &merged);
+                    let gate_on = merged
+                        .get("cachedGrowthBookFeatures")
+                        .and_then(|features| features.get("tengu_moth_copse"))
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    let memory = prompt_memory::resolve_memory_directories(
+                        &paths,
+                        &environment,
+                        Some(&home),
+                        &policy,
+                    );
+                    let auto_mem_path = memory.source.to_string_lossy().into_owned();
+                    let agent_defs = local.agent_memory_defs();
+                    let workspace_root = local.workspace().root().to_path_buf();
+                    let agent_memory_dir = |agent_type: &str, scope: &str| -> String {
+                        let base = match scope {
+                            "project" => workspace_root.join(".claude/agent-memory"),
+                            "local" => workspace_root.join(".claude/agent-memory.local"),
+                            _ => home.join(".claude/agent-memory"),
+                        };
+                        base.join(agent_type).to_string_lossy().into_owned()
+                    };
+                    if let Ok(dirs) = attachments::relevant_memories_prefetch_dirs(
+                        Some(input_text),
+                        auto_enabled,
+                        gate_on,
+                        *surfaced_memory_bytes,
+                        &agent_defs,
+                        &auto_mem_path,
+                        &agent_memory_dir,
+                    ) {
+                        let mut recent_tools: Vec<String> = Vec::new();
+                        for block in conversation.iter().rev().flat_map(|m| m.content.iter()) {
+                            if let api::ContentBlock::ToolUse(call) = block {
+                                let name = tools::canonical_tool_name(&call.name).to_owned();
+                                if !recent_tools.contains(&name) {
+                                    recent_tools.push(name);
+                                }
+                                if recent_tools.len() >= 10 {
+                                    break;
+                                }
+                            }
+                        }
+                        let selector = ClientMemorySelector {
+                            client,
+                            cancel: cancel.clone(),
+                        };
+                        let mut selected: Vec<(String, f64)> = Vec::new();
+                        for dir in &dirs {
+                            for (path, mtime) in extract_memories::find_relevant_memories(
+                                input_text,
+                                std::path::Path::new(dir),
+                                &recent_tools,
+                                surfaced_memories,
+                                &selector,
+                            ) {
+                                selected.push((path, mtime as f64));
+                            }
+                        }
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|elapsed| elapsed.as_millis() as f64)
+                            .unwrap_or(0.0);
+                        let recall = attachments::relevant_memories_turn_attachments(
+                            &selected,
+                            read_file_state,
+                            surfaced_memories,
+                            now_ms,
+                        );
+                        for attachment in &recall {
+                            if let attachments::Attachment::RelevantMemories { memories } =
+                                attachment
+                            {
+                                for memory in memories {
+                                    surfaced_memories.insert(memory.path.clone());
+                                    *surfaced_memory_bytes += memory.content.len();
+                                }
+                            }
+                            let blocks =
+                                attachments::attachment_content_blocks(attachment, &env);
+                            if !blocks.is_empty() {
+                                conversation.push(RichMessage::meta_blocks(blocks));
+                            }
+                        }
+                    }
+                }
+            }
             // Store the date the producer recorded, even when it emitted nothing:
             // `setLastEmittedDate(currentDate)` runs on the first turn and on the
             // unchanged-date arm alike (`attachments.ts:1416-1418`, `:1420-1422`),
@@ -27017,6 +27160,8 @@ mod command_queue_turn_tests {
             command_history: None,
             private_agent_files: None,
             live_controls: None,
+            surfaced_memories: HashSet::new(),
+            surfaced_memory_bytes: 0,
             approvals: Arc::new(std::sync::Mutex::new(SessionApprovals::default())),
             history: Vec::new(),
             schema: None,
