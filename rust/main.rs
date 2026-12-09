@@ -23664,14 +23664,11 @@ fn run_executor_start<W: io::Write>(
         }
         HookOutcome::Allow | HookOutcome::Diagnostic { .. } => actual,
     };
-    // A concurrency-safe call whose post-hook policy is Allow runs
-    // on a `LocalTools` fork: for the five batchable names
-    // `ToolRegistry::execute` reduces to `local.execute_with_cancel`
-    // (no MCP lookup, no `ToolSearch`, no references), so the fork
-    // is behavior-equivalent and can genuinely overlap a sibling.
-    // Everything else — writes, shells, MCP, prompts — stays on
-    // this thread, because a prompt or an `&mut ToolRegistry` write
-    // cannot be moved off it.
+    // Only calls supported by LocalTools' private worker fork run off-thread.
+    // Executor-level concurrency safety is broader: ToolSearch and MCP resource
+    // reads may overlap siblings, but need ToolRegistry dispatch for references
+    // and the live MCP registry. Classify the final post-hook input here rather
+    // than trusting the scheduler's pre-hook snapshot.
     let snapshot = registry
         .approvals
         .lock()
@@ -23692,7 +23689,11 @@ fn run_executor_start<W: io::Write>(
         false,
     );
     let decision = composition.decision;
-    if start.concurrency_safe && decision == permissions::PermissionDecision::Allow {
+    if tools::can_execute_on_local_fork(
+        &actual.name,
+        &actual.input,
+        decision == permissions::PermissionDecision::Allow,
+    ) {
         let mut fork = registry.local.fork();
         let call = actual;
         let token = cancel.clone();

@@ -20017,15 +20017,10 @@ fn read_json_if_present(path: &Path) -> Result<Option<Value>> {
     })?))
 }
 
-/// Every scope `mcp list` and `mcp get` can see, merged by name in legacy's
+/// Every scope `mcp list` and `mcp get` can display, merged by name in legacy's
 /// precedence order user < project < local (`config.ts:1229-1233`,
-/// `getMcpConfigByName` `:1033-1068`).
-///
-/// This is deliberately NOT [`discover_startup_servers`]: that is the CONNECT
-/// set, which drops a `.mcp.json` server the user has not approved. Legacy's
-/// `list` shows it regardless — its own description says "the workspace trust
-/// dialog is skipped" — and a health check that hides an unapproved server would
-/// also hide the reason to review it.
+/// `getMcpConfigByName` `:1033-1068`). Project entries remain visible for review;
+/// their health probes are separately gated by project approval.
 pub fn list_scope_servers(cwd: &Path) -> Result<BTreeMap<String, ScopedMcpServer>> {
     let mut servers = BTreeMap::new();
     for scope in ["user", "project", "local"] {
@@ -20614,6 +20609,10 @@ pub const MCP_HEALTH_CONNECTED: &str = "✓ Connected";
 pub const MCP_HEALTH_NEEDS_AUTH: &str = "! Needs authentication";
 pub const MCP_HEALTH_FAILED: &str = "✗ Failed to connect";
 pub const MCP_HEALTH_ERROR: &str = "✗ Connection error";
+pub const MCP_HEALTH_PENDING_APPROVAL: &str = "! Pending approval";
+pub const MCP_HEALTH_DISABLED: &str = "! Disabled";
+pub const MCP_HEALTH_POLICY_BLOCKED: &str = "! Blocked by policy";
+pub const MCP_HEALTH_ADMIN_BLOCKED: &str = "! Restricted by administrator";
 
 /// `mcpGetHandler`'s body minus the health probe (`mcp.tsx:202-279`).
 ///
@@ -22594,8 +22593,8 @@ pub fn run_mcp_verb_with_settings(
     explicit_settings: Option<&str>,
 ) -> Result<CliReport> {
     match invocation.verb {
-        "list" => mcp_list_report(cwd),
-        "get" => mcp_get_report(&invocation.positionals[0], cwd),
+        "list" => mcp_list_report(cwd, explicit_settings),
+        "get" => mcp_get_report(&invocation.positionals[0], cwd, explicit_settings),
         "add-json" => mcp_add_json_report(invocation, cwd, explicit_settings),
         "add" => mcp_add_report(invocation, cwd, explicit_settings),
         "remove" => mcp_remove_report(invocation, cwd),
@@ -22649,8 +22648,9 @@ pub fn list_all_servers(
 }
 
 /// `mcpListHandler` (`mcp.tsx:144-190`).
-fn mcp_list_report(cwd: &Path) -> Result<CliReport> {
-    let gates = startup_mcp_gates(None);
+fn mcp_list_report(cwd: &Path, explicit_settings: Option<&str>) -> Result<CliReport> {
+    let gates = startup_mcp_gates(explicit_settings);
+    let approval = startup_project_mcp_approval(explicit_settings);
     let mut cache = crate::mcp_claudeai::ClaudeAiMcpConfigsCache::new();
     let servers = list_all_servers(cwd, &gates, &mut cache)?;
     if servers.is_empty() {
@@ -22668,7 +22668,7 @@ fn mcp_list_report(cwd: &Path) -> Result<CliReport> {
             server.transport(),
             "stdio" | "sse" | "http" | "ws" | "claudeai-proxy"
         ) {
-            mcp_server_health(name, server)
+            mcp_server_health_with(name, server, &gates, &approval, mcp_server_health)
         } else {
             // An internal transport never gets a line, so it must not get a
             // connection attempt either.
@@ -22682,7 +22682,48 @@ fn mcp_list_report(cwd: &Path) -> Result<CliReport> {
     Ok(report)
 }
 
-/// `checkMcpServerHealth` for one configured server.
+fn mcp_server_health_with(
+    name: &str,
+    server: &ScopedMcpServer,
+    gates: &McpGates,
+    approval: &ProjectMcpApproval,
+    probe: impl FnOnce(&str, &ScopedMcpServer) -> &'static str,
+) -> &'static str {
+    if !mcp_scope_allows_health_probe(server.scope, gates) {
+        return MCP_HEALTH_ADMIN_BLOCKED;
+    }
+    if is_mcp_server_disabled(name, &gates.enablement) {
+        return MCP_HEALTH_DISABLED;
+    }
+    if server.scope == "project" && !approval.is_approved(name) {
+        return MCP_HEALTH_PENDING_APPROVAL;
+    }
+    if !is_mcp_config_allowed_by_policy(name, &server.config, &gates.policy) {
+        return MCP_HEALTH_POLICY_BLOCKED;
+    }
+    probe(name, server)
+}
+
+/// Whether a listed scope is still eligible to make a health connection under
+/// the active source locks. `mcp list` and `mcp get` intentionally keep showing
+/// configured entries for inspection, so this check must happen before their
+/// health probe even when discovery would have excluded the same source.
+fn mcp_scope_allows_health_probe(scope: &str, gates: &McpGates) -> bool {
+    let source = match scope {
+        "enterprise" => McpSourceKind::Enterprise,
+        "plugin" => McpSourceKind::Plugin,
+        "user" | "claudeai" => McpSourceKind::User,
+        "local" => McpSourceKind::Local,
+        "project" => McpSourceKind::Project,
+        "dynamic" => McpSourceKind::Dynamic,
+        // An unknown source must never gain the ability to start a process just
+        // because it appeared in a compatibility listing.
+        _ => return false,
+    };
+    mcp_source_allowed(source, gates)
+}
+
+/// Connect only after the project trust gate has approved this server.
 ///
 /// The four outcomes are exactly legacy's four strings. The mapping from a Rust
 /// connection failure to them is the judgement here: legacy asks
@@ -22711,10 +22752,8 @@ fn mcp_server_health(name: &str, server: &ScopedMcpServer) -> &'static str {
     if let Some(scope) = McpScope::parse(server.scope) {
         entry.set_scope(scope);
     }
-    // `mcp list`/`get` are CLI verbs that never run the session's trust
-    // dialog; legacy's own commands describe trust as skipped, and its
-    // `getIsNonInteractiveSession()` default is false for this entrypoint, so
-    // the helper executes here exactly as it would in legacy's headless path.
+    // The health caller has already applied source, enablement, approval and
+    // policy checks before this connection point.
     let mut client = match entry.connect(HeadersHelperContext::non_interactive()) {
         Ok(client) => client,
         Err(error) => return health_for_error(&error),
@@ -22755,13 +22794,19 @@ pub fn health_for_error(error: &anyhow::Error) -> &'static str {
 }
 
 /// `mcpGetHandler` (`mcp.tsx:193-283`).
-fn mcp_get_report(name: &str, cwd: &Path) -> Result<CliReport> {
+fn mcp_get_report(
+    name: &str,
+    cwd: &Path,
+    explicit_settings: Option<&str>,
+) -> Result<CliReport> {
     let Some(server) = get_server_by_name(name, cwd)? else {
         return Ok(CliReport::err(format!(
             "No MCP server found with name: {name}"
         )));
     };
-    let status = mcp_server_health(name, &server);
+    let approval = startup_project_mcp_approval(explicit_settings);
+    let gates = startup_mcp_gates(explicit_settings);
+    let status = mcp_server_health_with(name, &server, &gates, &approval, mcp_server_health);
     let secret_configured = client_secret_is_configured(name, &server);
     Ok(CliReport::ok(server_details_text(
         name,
@@ -25620,6 +25665,222 @@ mod verb_tests {
         assert_eq!(
             describe_mcp_config_file_path("dynamic", cwd),
             "Dynamically configured"
+        );
+    }
+
+    #[test]
+    fn project_mcp_health_probe_requires_approval() {
+        let pending = ScopedMcpServer {
+            scope: "project",
+            config: json!({"command":"never-start-before-approval"}),
+        };
+        let gates = McpGates::default();
+        let approval = ProjectMcpApproval::default();
+        let mut probe_called = false;
+        let status = mcp_server_health_with("fixture", &pending, &gates, &approval, |_, _| {
+            probe_called = true;
+            MCP_HEALTH_CONNECTED
+        });
+        assert_eq!(status, MCP_HEALTH_PENDING_APPROVAL);
+        assert!(
+            !probe_called,
+            "unapproved project configuration must not connect"
+        );
+
+        let approved = ProjectMcpApproval {
+            enabled: vec!["fixture".to_owned()],
+            ..ProjectMcpApproval::default()
+        };
+        let mut probe_called = false;
+        let status = mcp_server_health_with("fixture", &pending, &gates, &approved, |_, _| {
+            probe_called = true;
+            MCP_HEALTH_CONNECTED
+        });
+        assert_eq!(status, MCP_HEALTH_CONNECTED);
+        assert!(probe_called, "an approved project server may be probed");
+
+        let local = ScopedMcpServer {
+            scope: "local",
+            config: pending.config.clone(),
+        };
+        let mut probe_called = false;
+        let status = mcp_server_health_with("fixture", &local, &gates, &approval, |_, _| {
+            probe_called = true;
+            MCP_HEALTH_CONNECTED
+        });
+        assert_eq!(status, MCP_HEALTH_CONNECTED);
+        assert!(probe_called, "project approval must not block local scope");
+    }
+
+    #[test]
+    fn mcp_health_probe_checks_policy_enablement_and_admin_locks() {
+        let approved = ProjectMcpApproval {
+            enabled: vec!["fixture".to_owned()],
+            ..ProjectMcpApproval::default()
+        };
+        let project = ScopedMcpServer {
+            scope: "project",
+            config: json!({"type":"stdio","command":"never-start"}),
+        };
+        let user = ScopedMcpServer {
+            scope: "user",
+            config: json!({"type":"stdio","command":"never-start"}),
+        };
+
+        let cases = [
+            (
+                "policy",
+                project.clone(),
+                McpGates {
+                    policy: McpPolicy {
+                        allowed: Some(Vec::new()),
+                        ..McpPolicy::default()
+                    },
+                    ..McpGates::default()
+                },
+                MCP_HEALTH_POLICY_BLOCKED,
+            ),
+            (
+                "disabled",
+                user.clone(),
+                McpGates {
+                    enablement: McpEnablement {
+                        disabled: vec!["fixture".to_owned()],
+                        ..McpEnablement::default()
+                    },
+                    ..McpGates::default()
+                },
+                MCP_HEALTH_DISABLED,
+            ),
+            (
+                "enterprise lock",
+                user.clone(),
+                McpGates {
+                    enterprise_locked: true,
+                    ..McpGates::default()
+                },
+                MCP_HEALTH_ADMIN_BLOCKED,
+            ),
+            (
+                "plugin-only lock",
+                user,
+                McpGates {
+                    plugin_only_locked: true,
+                    ..McpGates::default()
+                },
+                MCP_HEALTH_ADMIN_BLOCKED,
+            ),
+        ];
+
+        for (case, server, gates, expected) in cases {
+            let mut probe_called = false;
+            let status = mcp_server_health_with("fixture", &server, &gates, &approved, |_, _| {
+                probe_called = true;
+                MCP_HEALTH_CONNECTED
+            });
+            assert_eq!(status, expected, "unexpected status for {case}");
+            assert!(!probe_called, "{case} configuration must not connect");
+        }
+    }
+
+    #[test]
+    fn mcp_list_and_get_never_start_an_unapproved_project_server() {
+        let fixture = FixtureHome::new();
+        let cwd = fixture.path();
+        let marker = cwd.join("unapproved-server-was-started.txt");
+        let command = format!("echo started > \"{}\"", marker.display());
+        std::fs::write(
+            cwd.join(PROJECT_MCP_CONFIG_FILENAME),
+            json!({"mcpServers":{"untrusted":{
+                "type":"stdio",
+                "command":"cmd",
+                "args":["/c", command]
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+
+        let list = McpInvocation {
+            verb: "list",
+            ..McpInvocation::default()
+        };
+        let listed = run_mcp_verb_with_settings(&list, cwd, None).unwrap();
+        assert!(
+            listed.stdout.join("\n").contains(MCP_HEALTH_PENDING_APPROVAL),
+            "the project server remains visible with an approval status: {listed:?}"
+        );
+        assert!(!marker.exists(), "mcp list must not spawn the server");
+
+        let get = McpInvocation {
+            verb: "get",
+            positionals: vec!["untrusted".to_owned()],
+            ..McpInvocation::default()
+        };
+        let fetched = run_mcp_verb_with_settings(&get, cwd, None).unwrap();
+        assert!(
+            fetched.stdout.join("\n").contains(MCP_HEALTH_PENDING_APPROVAL),
+            "mcp get must show the same approval status: {fetched:?}"
+        );
+        assert!(!marker.exists(), "mcp get must not spawn the server");
+    }
+
+    #[test]
+    fn mcp_list_and_get_never_start_a_policy_blocked_approved_project_server() {
+        let fixture = FixtureHome::new();
+        let cwd = fixture.path();
+        let marker = cwd.join("policy-blocked-server-was-started.txt");
+        let command = format!("echo started > \"{}\"", marker.display());
+        std::fs::write(
+            cwd.join(PROJECT_MCP_CONFIG_FILENAME),
+            json!({"mcpServers":{"blocked":{
+                "type":"stdio",
+                "command":"cmd",
+                "args":["/c", command]
+            }}})
+            .to_string(),
+        )
+        .unwrap();
+        let settings = cwd.join("health-check-settings.json");
+        std::fs::write(
+            &settings,
+            r#"{"enableAllProjectMcpServers":true,"allowedMcpServers":[]}"#,
+        )
+        .unwrap();
+        let settings_path = settings.to_str().unwrap();
+
+        let list = McpInvocation {
+            verb: "list",
+            ..McpInvocation::default()
+        };
+        let listed = run_mcp_verb_with_settings(&list, cwd, Some(settings_path)).unwrap();
+        assert!(
+            listed
+                .stdout
+                .join("\n")
+                .contains(MCP_HEALTH_POLICY_BLOCKED),
+            "the policy-blocked server remains visible without a health connection: {listed:?}"
+        );
+        assert!(
+            !marker.exists(),
+            "mcp list must not spawn a policy-blocked server"
+        );
+
+        let get = McpInvocation {
+            verb: "get",
+            positionals: vec!["blocked".to_owned()],
+            ..McpInvocation::default()
+        };
+        let fetched = run_mcp_verb_with_settings(&get, cwd, Some(settings_path)).unwrap();
+        assert!(
+            fetched
+                .stdout
+                .join("\n")
+                .contains(MCP_HEALTH_POLICY_BLOCKED),
+            "mcp get must report the policy block without connecting: {fetched:?}"
+        );
+        assert!(
+            !marker.exists(),
+            "mcp get must not spawn a policy-blocked server"
         );
     }
 

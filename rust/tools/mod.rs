@@ -669,6 +669,17 @@ pub fn is_parallel_batchable(name: &str) -> bool {
     matches!(name, "Read" | "Glob" | "Grep" | "WebFetch" | "WebSearch")
 }
 
+/// Whether an allowed call can be executed on a private `LocalTools` worker
+/// fork. This is deliberately narrower than [`is_concurrency_safe_call`]: a
+/// tool can overlap in the streaming scheduler while still requiring the owner
+/// `ToolRegistry` for dispatch (for example ToolSearch and MCP resource reads).
+/// `input` is the final post-hook input so a permission-affecting hook rewrite
+/// cannot reuse the safety classification of the original model call.
+pub fn can_execute_on_local_fork(name: &str, input: &Value, allowed: bool) -> bool {
+    let name = canonical_tool_name(name);
+    allowed && is_parallel_batchable(name) && is_concurrency_safe_call(name, input)
+}
+
 /// Tools the legacy tools report as read-only (`isReadOnly()`), extended with
 /// the migrated wave's share: the task-list readers, a `Config` GET, and
 /// `TaskOutput`/`SendMessage`'s plain-text send.
@@ -9279,6 +9290,41 @@ mod tests {
         ] {
             assert!(!is_parallel_batchable(name), "{name}");
         }
+    }
+
+    #[test]
+    fn local_forks_exclude_tools_that_require_owner_registry_dispatch() {
+        for name in [
+            tool_search::TOOL_SEARCH_TOOL_NAME,
+            crate::mcp::LIST_MCP_RESOURCES_TOOL_NAME,
+            crate::mcp::READ_MCP_RESOURCE_TOOL_NAME,
+            "Config",
+        ] {
+            assert!(
+                is_concurrency_safe_call(name, &json!({})),
+                "{name} remains overlap-safe in the streaming scheduler"
+            );
+            assert!(
+                !can_execute_on_local_fork(name, &json!({}), true),
+                "{name} needs owner-thread ToolRegistry dispatch"
+            );
+        }
+
+        for name in ["Read", "Glob", "Grep", "WebFetch", "WebSearch"] {
+            assert!(can_execute_on_local_fork(name, &json!({}), true), "{name}");
+            assert!(
+                !can_execute_on_local_fork(name, &json!({}), false),
+                "a denied call must never be sent to a fork: {name}"
+            );
+        }
+
+        // The original GET is scheduler-safe; a PreToolUse rewrite to a SET
+        // stays non-forkable when the final input is classified.
+        let get = json!({"key":"model"});
+        let set = json!({"key":"model","value":"updated"});
+        assert!(is_concurrency_safe_call("Config", &get));
+        assert!(!is_concurrency_safe_call("Config", &set));
+        assert!(!can_execute_on_local_fork("Config", &set, true));
     }
 
     #[test]
