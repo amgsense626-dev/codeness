@@ -119,7 +119,7 @@
     "rust/list_sessions.rs": "4cecaecdbc3d5a3295ce7286ac8f3c0d91b97e499c85da85b875229bdb95e0ba",
     "rust/logging.rs": "c373901ab6171073da54f8dd1ddf659b3d0a91cc38fd1adaada727487202f719",
     "rust/lsp_diagnostics.rs": "42f71447227471cb0f33da33f958221f6e59bd4be9c878316b9502b7af25c6ca",
-    "rust/main.rs": "fe4028181ee199cf6520abe36e6f3d889664673aecf260f50d206a6f1b9a4657",
+    "rust/main.rs": "fc2def538e3b57547ceee3ca924f78e4952fbb91ccd3fbb518c3436648524bb7",
     "rust/markdown_config.rs": "dba194771fd66f262b241481105033ae0ab577094ed7e73f08cb811e0ddef6bd",
     "rust/mcp/legacy.rs": "f174c5ffde745900fa7eae7b664eb843d1d3033f01f0e16d9fcf97b0e7a5ac08",
     "rust/mcp/mod.rs": "16918236528af4a241138c757263242ee04474b80eb16cf51a370a763b1b63f9",

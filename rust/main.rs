@@ -2974,6 +2974,15 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     }
     registry.fallback_policy = models.fallback_policy(&options);
     registry.effort = models.request_effort();
+    // Seed an explicit `--effort auto` (or a resumed `auto`, already applied
+    // onto `options`) into the session metadata so the first save keeps the
+    // auto intent instead of collapsing it to unset; the save-side
+    // `persisted_effort_level` then carries it forward stickily.
+    if options.effort.as_deref().and_then(cli_args::cli_effort_level) == Some("auto")
+        && let Some(session) = session_state.session.as_mut()
+    {
+        session.metadata.effort_level = Some("auto".to_owned());
+    }
     // The resumed session's saved thinking mode/budget was seeded onto
     // `options` by `apply_resumed_runtime_configuration`; the registry was
     // built before the session existed, so re-derive it here with the same
@@ -11530,6 +11539,31 @@ fn apply_restored_session_state(registry: &mut ToolRegistry, session: Option<&Se
 /// Called before the `ApiClient`/`ModelRuntime` are built (see the
 /// `SessionState::open` call in `run_with_argv`), and a no-op when the resumed
 /// session predates the fields or never set them.
+/// The effort intent to persist on the session at save time. The resolved
+/// wire effort (`registry.effort`) collapses an explicit `auto` to `None`
+/// (provider default, nothing sent), indistinguishable from "never set" on
+/// resume — the resumed session would re-resolve from settings and unmask
+/// a level the user explicitly opted out of. Persist `auto` whenever the
+/// effective intent is auto: the env mask, or an auto intent already
+/// recorded on the session (seeded at startup from `--effort auto` /
+/// resume, and sticky across saves until a concrete level replaces it).
+fn persisted_effort_level(
+    registry_effort: &Option<String>,
+    previously_persisted: Option<&str>,
+) -> Option<String> {
+    if matches!(
+        crate::model_runtime::EffortEnv::from_env(),
+        Some(crate::model_runtime::EffortEnv::Auto)
+    ) {
+        return Some("auto".to_owned());
+    }
+    match registry_effort {
+        Some(level) => Some(level.clone()),
+        None if previously_persisted == Some("auto") => Some("auto".to_owned()),
+        None => None,
+    }
+}
+
 fn apply_resumed_runtime_configuration(options: &mut Options, session: Option<&Session>) {
     let Some(session) = session else {
         return;
@@ -11541,13 +11575,16 @@ fn apply_resumed_runtime_configuration(options: &mut Options, session: Option<&S
     {
         options.model = Some(model.to_owned());
     }
-    // The saved value went through the CLI parser once, so `auto` was already
-    // normalized away; re-validate the domain anyway before putting it back on
-    // `options.effort`, which `ModelRuntime` trusts as a parseable level.
+    // The saved value went through the CLI parser once. `auto` is a real
+    // saved intent (explicit provider-default masking, persisted by
+    // `persisted_effort_level`), distinct from an unset effort, so it
+    // restores like any level: downstream it parses back to no wire
+    // effort while still masking settings. Re-validate the domain anyway
+    // before putting it back on `options.effort`, which `ModelRuntime`
+    // trusts as a parseable level.
     if options.effort.is_none()
         && let Some(effort) = metadata.effort_level.as_deref().map(str::trim)
         && let Some(level) = cli_args::cli_effort_level(effort)
-        && level != "auto"
     {
         options.effort = Some(level.to_owned());
     }
@@ -24592,7 +24629,7 @@ fn ask_rich(
             // copy. See [`apply_resumed_runtime_configuration`].
             if let Some(session) = state.session.as_mut() {
                 session.metadata.model = Some(client.model());
-                session.metadata.effort_level = registry.effort.clone();
+                session.metadata.effort_level = persisted_effort_level(&registry.effort, session.metadata.effort_level.as_deref());
                 session.metadata.thinking_mode = registry.thinking_mode.clone();
                 session.metadata.thinking_budget_tokens = registry.thinking_budget_tokens;
             }
@@ -25082,7 +25119,7 @@ fn ask_rich(
             // restore.
             if let Some(session) = state.session.as_mut() {
                 session.metadata.model = Some(client.model());
-                session.metadata.effort_level = registry.effort.clone();
+                session.metadata.effort_level = persisted_effort_level(&registry.effort, session.metadata.effort_level.as_deref());
                 session.metadata.thinking_mode = registry.thinking_mode.clone();
                 session.metadata.thinking_budget_tokens = registry.thinking_budget_tokens;
             }
@@ -30738,6 +30775,54 @@ mod coststatus_lane_r132_tests {
         let mut options = parse_options(&["codeness", "-p", "go"]);
         apply_resumed_runtime_configuration(&mut options, None);
         assert!(options.model.is_none());
+    }
+
+    /// Regression (AQ-08): an explicit `auto` effort must survive save +
+    /// resume as an intent, not collapse into "unset" (which would
+    /// re-resolve from settings and unmask a level). The wire effort stays
+    /// `None` for auto; only the persisted form differs.
+    #[test]
+    fn explicit_auto_effort_persists_and_restores_as_auto() {
+        let mut session = session_with("generating", 1, 0, None);
+        session.metadata.effort_level = Some("auto".into());
+
+        let mut options = parse_options(&["codeness", "-p", "go"]);
+        apply_resumed_runtime_configuration(&mut options, Some(&session));
+        assert_eq!(options.effort.as_deref(), Some("auto"));
+
+        // An explicit CLI level still wins over the saved auto.
+        let mut options = parse_options(&["codeness", "-p", "go", "--effort", "low"]);
+        apply_resumed_runtime_configuration(&mut options, Some(&session));
+        assert_eq!(options.effort.as_deref(), Some("low"));
+
+        // Save side: a previously persisted auto is sticky, the env mask
+        // forces auto, and a concrete resolved level always wins.
+        assert_eq!(
+            persisted_effort_level(&None, Some("auto")).as_deref(),
+            Some("auto")
+        );
+        assert_eq!(
+            persisted_effort_level(&Some("high".into()), Some("auto")).as_deref(),
+            Some("high")
+        );
+        let _env = crate::env_guard::EnvGuard::set_multiple(&[(
+            "CLAUDE_CODE_EFFORT_LEVEL",
+            "auto",
+        )]);
+        assert_eq!(
+            persisted_effort_level(&None, None).as_deref(),
+            Some("auto")
+        );
+        drop(_env);
+        let _env = crate::env_guard::EnvGuard::set_multiple(&[(
+            "CLAUDE_CODE_EFFORT_LEVEL",
+            "",
+        )]);
+        assert_eq!(
+            persisted_effort_level(&Some("high".into()), None).as_deref(),
+            Some("high")
+        );
+        assert_eq!(persisted_effort_level(&None, Some("high")), None);
     }
 
     #[test]
