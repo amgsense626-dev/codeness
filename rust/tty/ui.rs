@@ -985,15 +985,37 @@ pub(super) fn join_footer_status(
     if text.is_empty() {
         return None;
     }
-    let group_width = Span::raw(text).width();
+    // RequestFooter keeps the capacity and identity together as
+    // `"<used> <window>  <model> <effort>"`.  The status rail has a
+    // different job: controls and the capacity belong on the left, while the
+    // model/effort identity stays pinned to the right edge.  Appending the
+    // whole pre-aligned footer (the old implementation) made the capacity
+    // jump to the right and left a large blank gap after the bypass control.
+    let Some((context, identity)) = text.split_once("  ") else {
+        return None;
+    };
+    let context = context.trim_end();
+    let identity = identity.trim();
+    if context.is_empty() || identity.is_empty() {
+        return None;
+    }
+    let context_width = Span::raw(context).width();
+    let identity_width = Span::raw(identity).width();
     let width = usize::from(width);
-    let minimum = left.width() + 2 + group_width;
+    // Keep two cells between controls/capacity and capacity/identity.  The
+    // second gap is elastic so the identity remains flush with the right edge
+    // at every terminal width.
+    let minimum = left.width() + 2 + context_width + 2 + identity_width;
     if minimum > width {
         return None;
     }
-    let gap = width - left.width() - group_width;
-    left.spans.push(Span::raw(" ".repeat(gap)));
-    left.spans.push(Span::styled(text.to_owned(), right.style));
+    let elastic = width - minimum;
+    left.spans.push(Span::raw("  "));
+    left.spans
+        .push(Span::styled(context.to_owned(), right.style));
+    left.spans.push(Span::raw(" ".repeat(2 + elastic)));
+    left.spans
+        .push(Span::styled(identity.to_owned(), right.style));
     Some(left)
 }
 
@@ -4181,13 +4203,22 @@ mod composer_frame_tests {
                 let text = joined.to_string();
                 proptest::prop_assert_eq!(joined.width(), usize::from(width));
                 proptest::prop_assert!(text.starts_with(&controls));
-                proptest::prop_assert!(text.ends_with(group));
-                proptest::prop_assert_eq!(text.matches(group).count(), 1);
+                proptest::prop_assert!(text.contains("—% 1M"));
+                proptest::prop_assert!(text.ends_with("部署[1m] max"));
+                proptest::prop_assert_eq!(text.matches("—% 1M").count(), 1);
+                proptest::prop_assert_eq!(text.matches("部署[1m] max").count(), 1);
                 proptest::prop_assert_eq!(text.matches(&controls).count(), 1);
             } else {
                 proptest::prop_assert!(joined.is_none());
             }
         }
+    }
+
+    #[test]
+    fn footer_status_without_double_space_separator_never_joins() {
+        let left = Line::raw("controls");
+        let right = Line::raw("—% 1M 部署[1m] max");
+        assert!(join_footer_status(left, &right, 100).is_none());
     }
 
     #[test]
@@ -4401,7 +4432,7 @@ mod composer_frame_tests {
             .position(|s| s.contains("Ready · ? for shortcuts"))
             .unwrap_or_else(|| panic!("the status row is missing: {rows:?}"));
         assert!(
-            rows[status].ends_with("—% ~200k  Balance auto"),
+            rows[status].contains("—% ~200k") && rows[status].ends_with("Balance auto"),
             "request metadata must share the status row as one right-aligned group: {rows:?}"
         );
         assert_eq!(Span::raw(&rows[status]).width(), usize::from(state.size.0));
@@ -4922,7 +4953,8 @@ mod first_run_tests {
             .unwrap();
         assert!(
             footer.trim_start().starts_with("Ready · ? for shortcuts")
-                && footer.ends_with("—% ~200k  Balance auto"),
+                && footer.contains("—% ~200k")
+                && footer.ends_with("Balance auto"),
             "status and compact request metadata must share the footer row: {text}"
         );
         assert_eq!(
