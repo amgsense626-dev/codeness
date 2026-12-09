@@ -5,7 +5,9 @@
 
 .DESCRIPTION
   The canonical layout keeps every lane's build artifacts in ONE place,
-  E:\claudex\cargo-target-codeness (see .cargo/config.toml), instead of a
+  E:\claudex\cargo-target-codeness (via the CARGO_TARGET_DIR user env var;
+  kept machine-local so the repository itself stays a plain source tree),
+  instead of a
   private target\ per checkout. This script reports what that cache costs,
   removes superseded repo-local target\ directories and stale temp dirs,
   and can register a weekly scheduled prune.

@@ -1,6 +1,5 @@
 {
   "files": {
-    ".cargo/config.toml": "e680e18c592fe80a70336c2e27569d5a94bec69d6bebad12e73767e803486349",
     ".gitattributes": "a79691a93b46e49ce460c26ef22afcc03d6eca1e63bf2edbc20e96159510f6c9",
     ".github/workflows/source.yml": "38982208b694d79c8af0d4163cf6d5483b7b072959b84a684362e8eb49630cd9",
     ".gitignore": "0a278a7b1ae05f67ea1f540ee80b6f0a2ff1640e12e618af2eff8cd74677e09b",
@@ -383,7 +382,7 @@
     "rust/workspaces.rs": "2ba51ff3164b914e70f1a475a9fa25733bbbd568ac315fd0442d8b90bb1b403a",
     "scripts/ab_prompt_experiment.py": "11cfcb700428534d502c1fca8e776734baf4a5e503f182cd303ce120463ca621",
     "scripts/archive-source.py": "c6894c48575dde7eadccd91a4427cf01f88a75f6a7a7a85524af3b6806c90bc5",
-    "scripts/disk.ps1": "ba3e89d4e37f84766dd3b83c42576eee066c7f3d31af7442429a20d72d1edcd0",
+    "scripts/disk.ps1": "142db535d6f1dbcfd132ea9684fbe5fef638f3ff923d1f38b11b0ef4d37eab2a",
     "scripts/export-source.py": "7fc04fd3548babef7b42bc0103f99ff0850092bdae04928cb1f1ccf86bd43767"
   },
   "schema_version": 1,
