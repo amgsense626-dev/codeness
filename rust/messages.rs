@@ -83,15 +83,19 @@ pub fn build_classifier_unavailable_message(tool_name: &str, classifier_model: &
 /// last message is also a user message, merge them") and the later
 /// `mergeAdjacentUserMessages` pass (`:2337`) share this rule: a user turn is
 /// folded into the immediately preceding user turn; every other role is a
-/// boundary and starts a new turn. The input is never mutated.
-pub fn merge_adjacent_user_messages(history: &[RichMessage]) -> Vec<RichMessage> {
+/// boundary and starts a new turn. Consumes the owned history so request
+/// paths pay no defensive deep copy; callers that still need the input
+/// clone it themselves.
+pub fn merge_adjacent_user_messages(history: Vec<RichMessage>) -> Vec<RichMessage> {
     let mut merged: Vec<RichMessage> = Vec::with_capacity(history.len());
     for message in history {
-        match merged.last_mut() {
-            Some(previous) if previous.role == "user" && message.role == "user" => {
-                *previous = merge_user_messages(previous, message);
-            }
-            _ => merged.push(message.clone()),
+        let mergeable = message.role == "user"
+            && merged.last().is_some_and(|previous| previous.role == "user");
+        if mergeable {
+            let previous = merged.pop().expect("checked by mergeable");
+            merged.push(merge_user_messages(previous, message));
+        } else {
+            merged.push(message);
         }
     }
     merged
@@ -104,10 +108,10 @@ pub fn merge_adjacent_user_messages(history: &[RichMessage]) -> Vec<RichMessage>
 /// `HISTORY_SNIP` branch at `:2414-2438` is the only one that recomputes
 /// `isMeta`, and that feature is OFF in this build, so its rule does not
 /// apply. `uuid` itself is not carried by [`RichMessage`].
-fn merge_user_messages(a: &RichMessage, b: &RichMessage) -> RichMessage {
+fn merge_user_messages(a: RichMessage, b: RichMessage) -> RichMessage {
     RichMessage {
-        role: a.role.clone(),
-        content: hoist_tool_results(join_text_at_seam(&a.content, &b.content)),
+        role: a.role,
+        content: hoist_tool_results(join_text_at_seam(a.content, b.content)),
         is_meta: a.is_meta,
     }
 }
@@ -121,16 +125,16 @@ fn merge_user_messages(a: &RichMessage, b: &RichMessage) -> RichMessage {
 /// first block keeps its `startsWith` classification (the
 /// `<system-reminder>` sibling logic depends on it). A non-text block on either
 /// side of the seam gets no separator.
-fn join_text_at_seam(a: &[ContentBlock], b: &[ContentBlock]) -> Vec<ContentBlock> {
-    let mut content = a.to_vec();
+fn join_text_at_seam(a: Vec<ContentBlock>, b: Vec<ContentBlock>) -> Vec<ContentBlock> {
+    let mut content = a;
     if matches!(
-        (a.last(), b.first()),
+        (content.last(), b.first()),
         (Some(ContentBlock::Text(_)), Some(ContentBlock::Text(_)))
     ) && let Some(ContentBlock::Text(text)) = content.last_mut()
     {
         text.push('\n');
     }
-    content.extend_from_slice(b);
+    content.extend(b);
     content
 }
 
@@ -190,26 +194,27 @@ fn has_only_whitespace_text_content(content: &[ContentBlock]) -> bool {
 /// the shape a cancelled or resumed prefill leaves behind. When every block is
 /// thinking, legacy substitutes `[No message content]`; otherwise it keeps the
 /// prefix up to the last non-thinking block.
-fn filter_trailing_thinking_from_last_assistant(history: &[RichMessage]) -> Vec<RichMessage> {
-    let mut messages = history.to_vec();
-    let Some(last) = messages.last_mut() else {
-        return messages;
+fn filter_trailing_thinking_from_last_assistant(
+    mut history: Vec<RichMessage>,
+) -> Vec<RichMessage> {
+    let Some(last) = history.last_mut() else {
+        return history;
     };
     if last.role != "assistant"
         || last.content.is_empty()
         || !is_thinking_block(last.content.last().expect("content is nonempty"))
     {
-        return messages;
+        return history;
     }
     let last_valid = last
         .content
         .iter()
         .rposition(|block| !is_thinking_block(block));
-    last.content = match last_valid {
-        Some(index) => last.content[..=index].to_vec(),
-        None => vec![ContentBlock::Text("[No message content]".into())],
-    };
-    messages
+    match last_valid {
+        Some(index) => last.content.truncate(index + 1),
+        None => last.content = vec![ContentBlock::Text("[No message content]".into())],
+    }
+    history
 }
 
 /// `filterWhitespaceOnlyAssistantMessages` (`src/utils/messages.ts:4874-4934`).
@@ -218,22 +223,20 @@ fn filter_trailing_thinking_from_last_assistant(history: &[RichMessage]) -> Vec<
 /// API rejects ("text content blocks must contain non-whitespace text"). Removing
 /// it can leave two user turns adjacent, which legacy re-merges in the same
 /// function; [`merge_adjacent_user_messages`] applies the identical rule here.
-fn filter_whitespace_only_assistant_messages(history: &[RichMessage]) -> Vec<RichMessage> {
+fn filter_whitespace_only_assistant_messages(
+    mut history: Vec<RichMessage>,
+) -> Vec<RichMessage> {
     let mut removed = false;
-    let filtered: Vec<RichMessage> = history
-        .iter()
-        .filter(|message| {
-            let whitespace_only =
-                message.role == "assistant" && has_only_whitespace_text_content(&message.content);
-            removed |= whitespace_only;
-            !whitespace_only
-        })
-        .cloned()
-        .collect();
+    history.retain(|message| {
+        let whitespace_only =
+            message.role == "assistant" && has_only_whitespace_text_content(&message.content);
+        removed |= whitespace_only;
+        !whitespace_only
+    });
     if removed {
-        merge_adjacent_user_messages(&filtered)
+        merge_adjacent_user_messages(history)
     } else {
-        filtered
+        history
     }
 }
 
@@ -243,26 +246,17 @@ fn filter_whitespace_only_assistant_messages(history: &[RichMessage]) -> Vec<Ric
 /// one earlier in the history. Legacy inserts `NO_CONTENT_MESSAGE`; the
 /// `citations: []` it also carries has no representation in this port's
 /// `Text` block and is not required by any provider wire.
-fn ensure_non_empty_assistant_content(history: &[RichMessage]) -> Vec<RichMessage> {
+fn ensure_non_empty_assistant_content(mut history: Vec<RichMessage>) -> Vec<RichMessage> {
     if history.is_empty() {
-        return Vec::new();
+        return history;
     }
     let last = history.len() - 1;
+    for (index, message) in history.iter_mut().enumerate() {
+        if index != last && message.role == "assistant" && message.content.is_empty() {
+            message.content = vec![ContentBlock::Text(NO_CONTENT_MESSAGE.into())];
+        }
+    }
     history
-        .iter()
-        .enumerate()
-        .map(|(index, message)| {
-            if index != last && message.role == "assistant" && message.content.is_empty() {
-                RichMessage {
-                    role: message.role.clone(),
-                    content: vec![ContentBlock::Text(NO_CONTENT_MESSAGE.into())],
-                    is_meta: message.is_meta,
-                }
-            } else {
-                message.clone()
-            }
-        })
-        .collect()
 }
 
 /// The request copy [`crate::api`] sends: the tail of `normalizeMessagesForAPI`
@@ -277,11 +271,11 @@ fn ensure_non_empty_assistant_content(history: &[RichMessage]) -> Vec<RichMessag
 ///   in this build (the same gates `tool_pairing.rs` documents).
 /// * `sanitizeErrorToolResultContent` (`:1884-1931`) is already applied at the
 ///   wire encoder for `is_error` results (`providers.rs:420-448`).
-pub fn normalize_history_for_api(history: &[RichMessage]) -> Vec<RichMessage> {
+pub fn normalize_history_for_api(history: Vec<RichMessage>) -> Vec<RichMessage> {
     let messages = filter_trailing_thinking_from_last_assistant(history);
-    let messages = filter_whitespace_only_assistant_messages(&messages);
-    let messages = ensure_non_empty_assistant_content(&messages);
-    merge_adjacent_user_messages(&messages)
+    let messages = filter_whitespace_only_assistant_messages(messages);
+    let messages = ensure_non_empty_assistant_content(messages);
+    merge_adjacent_user_messages(messages)
 }
 
 // ---------------------------------------------------------------------------
@@ -895,7 +889,7 @@ mod tests {
     #[test]
     fn text_text_merge_puts_the_legacy_seam_newline_on_the_first_block() {
         let history = vec![RichMessage::user("2 + 2"), RichMessage::user("3 + 3")];
-        let merged = merge_adjacent_user_messages(&history);
+        let merged = merge_adjacent_user_messages(history.clone());
         assert_eq!(merged.len(), 1, "two adjacent user turns become one");
         assert_eq!(merged[0].role, "user");
         assert_eq!(merged[0].content.len(), 2, "the blocks stay separate");
@@ -912,7 +906,7 @@ mod tests {
             RichMessage::user("run it"),
             RichMessage::tool_results([crate::tools::ToolResult::success("toolu_1", "ok")]),
         ];
-        let merged = merge_adjacent_user_messages(&history);
+        let merged = merge_adjacent_user_messages(history.clone());
         assert_eq!(merged.len(), 1);
         assert!(
             matches!(&merged[0].content[0], ContentBlock::ToolResult(result) if result.id == "toolu_1"),
@@ -936,7 +930,7 @@ mod tests {
             assistant,
             RichMessage::user("second"),
         ];
-        let merged = merge_adjacent_user_messages(&history);
+        let merged = merge_adjacent_user_messages(history.clone());
         assert_eq!(
             merged
                 .iter()
@@ -952,7 +946,7 @@ mod tests {
     #[test]
     fn a_single_message_is_returned_unchanged() {
         let history = vec![RichMessage::meta_user("only turn")];
-        let merged = merge_adjacent_user_messages(&history);
+        let merged = merge_adjacent_user_messages(history.clone());
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].role, "user");
         assert_eq!(merged[0].is_meta, Some(true), "isMeta survives untouched");
@@ -969,7 +963,7 @@ mod tests {
             RichMessage::user("b"),
             RichMessage::user("c"),
         ];
-        let merged = merge_adjacent_user_messages(&history);
+        let merged = merge_adjacent_user_messages(history.clone());
         assert_eq!(merged.len(), 1);
         let texts: Vec<_> = merged[0].content.iter().map(text_of).collect();
         assert_eq!(texts, vec!["a\n", "b\n", "c"]);
@@ -994,7 +988,7 @@ mod tests {
             assistant(vec![ContentBlock::Text(" \n\t\u{a0}\u{feff}".into())]),
             RichMessage::user("second prompt"),
         ];
-        let normalized = normalize_history_for_api(&history);
+        let normalized = normalize_history_for_api(history.clone());
         assert_eq!(
             normalized.len(),
             1,
@@ -1018,7 +1012,7 @@ mod tests {
                 input: json!({}),
             }),
         ]);
-        let normalized = normalize_history_for_api(&[RichMessage::user("q"), with_tool]);
+        let normalized = normalize_history_for_api(vec![RichMessage::user("q"), with_tool]);
         assert_eq!(
             normalized.len(),
             2,
@@ -1029,7 +1023,7 @@ mod tests {
         // Empty content is not whitespace-only either; it is handled by the
         // placeholder rule and only when it is not the final message.
         let normalized =
-            normalize_history_for_api(&[assistant(vec![]), RichMessage::user("after")]);
+            normalize_history_for_api(vec![assistant(vec![]), RichMessage::user("after")]);
         assert_eq!(
             text_of(&normalized[0].content[0]),
             NO_CONTENT_MESSAGE,
@@ -1039,7 +1033,7 @@ mod tests {
 
     #[test]
     fn only_a_non_final_empty_assistant_gets_the_placeholder() {
-        let normalized = normalize_history_for_api(&[
+        let normalized = normalize_history_for_api(vec![
             RichMessage::user("q"),
             assistant(vec![]),
             RichMessage::user("again"),
@@ -1060,7 +1054,7 @@ mod tests {
             signature: "sig".into(),
         };
         // A non-thinking block before the thinking block survives.
-        let normalized = normalize_history_for_api(&[
+        let normalized = normalize_history_for_api(vec![
             RichMessage::user("q"),
             assistant(vec![ContentBlock::Text("answer".into()), thinking.clone()]),
         ]);
@@ -1069,11 +1063,11 @@ mod tests {
 
         // All-thinking replaces the content rather than emptying it.
         let normalized =
-            normalize_history_for_api(&[RichMessage::user("q"), assistant(vec![thinking.clone()])]);
+            normalize_history_for_api(vec![RichMessage::user("q"), assistant(vec![thinking.clone()])]);
         assert_eq!(text_of(&normalized[1].content[0]), "[No message content]");
 
         // A last assistant that does not end on thinking is untouched.
-        let normalized = normalize_history_for_api(&[
+        let normalized = normalize_history_for_api(vec![
             RichMessage::user("q"),
             assistant(vec![thinking.clone(), ContentBlock::Text("answer".into())]),
         ]);
@@ -1082,7 +1076,7 @@ mod tests {
         // Only the LAST message is inspected: an earlier assistant keeps its
         // trailing thinking block (`messages.ts:4789-4794`).
         let normalized =
-            normalize_history_for_api(&[assistant(vec![thinking]), RichMessage::user("q")]);
+            normalize_history_for_api(vec![assistant(vec![thinking]), RichMessage::user("q")]);
         assert!(matches!(
             normalized[0].content.last(),
             Some(ContentBlock::Thinking { .. })
@@ -1099,8 +1093,8 @@ mod tests {
             RichMessage::user("third"),
             assistant(vec![]),
         ];
-        let once = normalize_history_for_api(&history);
-        let twice = normalize_history_for_api(&once);
+        let once = normalize_history_for_api(history.clone());
+        let twice = normalize_history_for_api(once.clone());
         assert_eq!(
             serde_json::to_value(&once).unwrap(),
             serde_json::to_value(&twice).unwrap()

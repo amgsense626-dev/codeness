@@ -995,7 +995,7 @@ mod tests {
         let mut attachment = reminder_block();
         attachment.content.extend(skills_block().content);
         let request = context.request_history(&[attachment, RichMessage::user("hi")]);
-        let merged = crate::messages::merge_adjacent_user_messages(&request);
+        let merged = crate::messages::merge_adjacent_user_messages(request);
         assert_eq!(
             merged.len(),
             1,

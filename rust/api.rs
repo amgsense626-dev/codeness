@@ -5999,7 +5999,7 @@ impl ApiClient {
         cancel: &CancellationToken,
     ) -> Result<ProviderTurn> {
         let messages = crate::instruction_context::request_history(messages)?;
-        let mut messages = crate::messages::normalize_history_for_api(&messages);
+        let mut messages = crate::messages::normalize_history_for_api(messages);
         normalize_tool_inputs_for_api(&mut messages);
         let messages = crate::tool_pairing::repair_history(&messages);
         let body = self.rich_request_body(&messages, options, false)?;
@@ -6096,7 +6096,7 @@ impl ApiClient {
         // trailing-thinking assistant turn that a cancel/resume left behind,
         // and re-merges the user turns that removal exposes (DEFECT
         // r123-e2e-1 is the fold; r140/messagestream is the rest).
-        let mut messages = crate::messages::normalize_history_for_api(&messages);
+        let mut messages = crate::messages::normalize_history_for_api(messages);
         // Legacy `normalizeToolInputForAPI` runs inside the `assistant` arm of
         // `normalizeMessagesForAPI` (`src/utils/messages.ts:2209-2228`), after
         // the history folding above and before `ensureToolResultPairing`
@@ -6460,7 +6460,7 @@ impl ApiClient {
         // Paired with the same calls in [`Self::send_rich`]; see the note there
         // for why request normalization and pairing repair belong inside
         // these request functions rather than at callers.
-        let mut messages = crate::messages::normalize_history_for_api(&messages);
+        let mut messages = crate::messages::normalize_history_for_api(messages);
         normalize_tool_inputs_for_api(&mut messages);
         let messages = crate::tool_pairing::repair_history(&messages);
         let body = self.rich_request_body(&messages, options, true)?;

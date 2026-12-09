@@ -8988,7 +8988,7 @@ mod tests {
         history.push(RichMessage::user(crate::bridge_init::INTERRUPT_MESSAGE));
         history.push(RichMessage::user("continue after interruption"));
 
-        let normalized = crate::messages::normalize_history_for_api(&history);
+        let normalized = crate::messages::normalize_history_for_api(history);
         let body = adapter(ApiFormat::Anthropic).rich_body(
             "claude-opus-4-6", 32_000, &normalized, &options, false,
         ).unwrap();
