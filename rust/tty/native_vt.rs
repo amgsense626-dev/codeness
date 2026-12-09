@@ -15,6 +15,49 @@ pub(super) const ESCAPE_DELAY: Duration = Duration::from_millis(30);
 const MAX_SEQUENCE: usize = 96;
 const PASTE_END: &str = "\x1b[201~";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Win32KeyRecord {
+    pub(super) virtual_key: u16,
+    pub(super) scan_code: u16,
+    pub(super) unicode_code_unit: u16,
+    pub(super) key_down: bool,
+    pub(super) control_key_state: u32,
+    pub(super) repeat_count: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InputMode {
+    BracketedPaste,
+    Win32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ModeStatus {
+    Unknown,
+    Set,
+    Reset,
+    PermanentlySet,
+    PermanentlyReset,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ProtocolReport {
+    Win32Key(Win32KeyRecord),
+    ModeResponse { mode: InputMode, status: ModeStatus },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProtocolReportError {
+    MalformedWin32Key,
+    MalformedModeResponse,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum DecoderOutput {
+    Event(Event),
+    Protocol(ProtocolReport),
+}
+
 #[derive(Default)]
 pub(super) struct Decoder {
     sequence: String,
@@ -22,7 +65,7 @@ pub(super) struct Decoder {
     paste: Option<String>,
     paste_end: String,
     high_surrogate: Option<u16>,
-    events: VecDeque<Event>,
+    events: VecDeque<DecoderOutput>,
 }
 
 impl Decoder {
@@ -30,7 +73,7 @@ impl Decoder {
         !self.sequence.is_empty() || self.paste.is_some() || self.high_surrogate.is_some()
     }
 
-    pub(super) fn pop(&mut self) -> Option<Event> {
+    pub(super) fn pop_output(&mut self) -> Option<DecoderOutput> {
         self.events.pop_front()
     }
 
@@ -45,7 +88,8 @@ impl Decoder {
         if self.escape_wait(now) == Some(Duration::ZERO) {
             self.sequence.clear();
             self.escape_started = None;
-            self.events.push_back(key(KeyCode::Esc, KeyModifiers::NONE));
+            self.events
+                .push_back(DecoderOutput::Event(key(KeyCode::Esc, KeyModifiers::NONE)));
         }
     }
 
@@ -53,7 +97,8 @@ impl Decoder {
         if self.sequence == "\x1b" {
             self.sequence.clear();
             self.escape_started = None;
-            self.events.push_back(key(KeyCode::Esc, KeyModifiers::NONE));
+            self.events
+                .push_back(DecoderOutput::Event(key(KeyCode::Esc, KeyModifiers::NONE)));
         }
     }
 
@@ -87,7 +132,8 @@ impl Decoder {
             if self.paste_end == PASTE_END {
                 self.paste_end.clear();
                 let text = self.paste.take().unwrap();
-                self.events.push_back(Event::Paste(text));
+                self.events
+                    .push_back(DecoderOutput::Event(Event::Paste(text)));
             }
             return;
         }
@@ -96,7 +142,8 @@ impl Decoder {
                 self.sequence.push(character);
                 self.escape_started = Some(now);
             } else {
-                self.events.push_back(character_key(character));
+                self.events
+                    .push_back(DecoderOutput::Event(character_key(character)));
             }
             return;
         }
@@ -104,7 +151,8 @@ impl Decoder {
             self.sequence.clear();
             self.escape_started = None;
             if character == '\x1b' {
-                self.events.push_back(key(KeyCode::Esc, KeyModifiers::NONE));
+                self.events
+                    .push_back(DecoderOutput::Event(key(KeyCode::Esc, KeyModifiers::NONE)));
                 self.sequence.push(character);
                 self.escape_started = Some(now);
             } else {
@@ -112,7 +160,8 @@ impl Decoder {
                     unreachable!()
                 };
                 event.modifiers |= KeyModifiers::ALT;
-                self.events.push_back(Event::Key(event));
+                self.events
+                    .push_back(DecoderOutput::Event(Event::Key(event)));
             }
             return;
         }
@@ -137,12 +186,107 @@ impl Decoder {
         self.escape_started = None;
         if sequence == "\x1b[200~" {
             self.paste = Some(String::new());
-        } else if let Some(event) = parse_sequence(&sequence) {
-            self.events.push_back(event);
+        } else {
+            match parse_protocol_report(&sequence) {
+                Ok(Some(report)) => self.events.push_back(DecoderOutput::Protocol(report)),
+                // A malformed recognized report is still control input. Never
+                // replay its numeric fields as text or a key event.
+                Err(_) => {}
+                Ok(None) => {
+                    if let Some(event) = parse_sequence(&sequence) {
+                        self.events.push_back(DecoderOutput::Event(event));
+                    }
+                }
+            }
         }
         // Unknown terminal reports are consumed as reports. Replaying their
         // digits or terminator as keys could confirm a non-text modal.
     }
+}
+
+/// Decode only the two ConHost/DEC control forms needed by a future typed
+/// input adapter. This parser has no terminal or keyboard side effects.
+fn parse_protocol_report(sequence: &str) -> Result<Option<ProtocolReport>, ProtocolReportError> {
+    if sequence.len() > MAX_SEQUENCE {
+        return Err(if sequence.starts_with("\x1b[?") {
+            ProtocolReportError::MalformedModeResponse
+        } else {
+            ProtocolReportError::MalformedWin32Key
+        });
+    }
+    if sequence.starts_with("\x1b[?9001") || sequence.starts_with("\x1b[?2004") {
+        return parse_mode_response(sequence).map(Some);
+    }
+    if sequence.starts_with("\x1b[") && sequence.ends_with('_') {
+        return parse_win32_key_report(sequence).map(Some);
+    }
+    Ok(None)
+}
+
+fn parse_win32_key_report(sequence: &str) -> Result<ProtocolReport, ProtocolReportError> {
+    let malformed = || ProtocolReportError::MalformedWin32Key;
+    let body = sequence
+        .strip_prefix("\x1b[")
+        .and_then(|body| body.strip_suffix('_'))
+        .ok_or_else(malformed)?;
+    let fields = body.split(';').collect::<Vec<_>>();
+    if fields.len() != 6 {
+        return Err(malformed());
+    }
+    let virtual_key = decimal::<u16>(fields[0]).ok_or_else(malformed)?;
+    let scan_code = decimal::<u16>(fields[1]).ok_or_else(malformed)?;
+    let unicode_code_unit = decimal::<u16>(fields[2]).ok_or_else(malformed)?;
+    let key_down = match fields[3] {
+        "0" => false,
+        "1" => true,
+        _ => return Err(malformed()),
+    };
+    let control_key_state = decimal::<u32>(fields[4]).ok_or_else(malformed)?;
+    let repeat_count = decimal::<u16>(fields[5]).ok_or_else(malformed)?;
+    if repeat_count == 0 {
+        return Err(malformed());
+    }
+    Ok(ProtocolReport::Win32Key(Win32KeyRecord {
+        virtual_key,
+        scan_code,
+        unicode_code_unit,
+        key_down,
+        control_key_state,
+        repeat_count,
+    }))
+}
+
+fn parse_mode_response(sequence: &str) -> Result<ProtocolReport, ProtocolReportError> {
+    let malformed = || ProtocolReportError::MalformedModeResponse;
+    let body = sequence
+        .strip_prefix("\x1b[?")
+        .and_then(|body| body.strip_suffix("$y"))
+        .ok_or_else(malformed)?;
+    let (mode, status) = body.split_once(';').ok_or_else(malformed)?;
+    if status.contains(';') {
+        return Err(malformed());
+    }
+    let mode = match mode {
+        "2004" => InputMode::BracketedPaste,
+        "9001" => InputMode::Win32,
+        _ => return Err(malformed()),
+    };
+    let status = match decimal::<u8>(status) {
+        Some(0) => ModeStatus::Unknown,
+        Some(1) => ModeStatus::Set,
+        Some(2) => ModeStatus::Reset,
+        Some(3) => ModeStatus::PermanentlySet,
+        Some(4) => ModeStatus::PermanentlyReset,
+        _ => return Err(malformed()),
+    };
+    Ok(ProtocolReport::ModeResponse { mode, status })
+}
+
+fn decimal<T: std::str::FromStr>(value: &str) -> Option<T> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
 }
 
 fn key(code: KeyCode, modifiers: KeyModifiers) -> Event {
@@ -332,6 +476,126 @@ fn mouse(button: u16, column: u16, row: u16, released: bool, sgr: bool) -> Optio
 mod tests {
     use super::*;
 
+    #[test]
+    fn win32_key_reports_round_trip_field_boundaries_without_losing_provenance() {
+        let virtual_keys = [0, 13, 27, u16::MAX];
+        let scan_codes = [0, 28, 75, u16::MAX];
+        let unicode_units = [0, 13, 0xd83d, 0xde80, u16::MAX];
+        let control_states = [0, 0x0010, 0x0108, 0x0001_ffff, u32::MAX];
+        let repeat_counts = [1, 2, u16::MAX];
+
+        for virtual_key in virtual_keys {
+            for scan_code in scan_codes {
+                for unicode_code_unit in unicode_units {
+                    for key_down in [false, true] {
+                        for control_key_state in control_states {
+                            for repeat_count in repeat_counts {
+                                let report = format!(
+                                    "\x1b[{virtual_key};{scan_code};{unicode_code_unit};{};{control_key_state};{repeat_count}_",
+                                    u8::from(key_down),
+                                );
+                                assert_eq!(
+                                    parse_protocol_report(&report),
+                                    Ok(Some(ProtocolReport::Win32Key(Win32KeyRecord {
+                                        virtual_key,
+                                        scan_code,
+                                        unicode_code_unit,
+                                        key_down,
+                                        control_key_state,
+                                        repeat_count,
+                                    }))),
+                                    "round-trip {report:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn typed_win32_reports_survive_every_utf16_input_split() {
+        let record = Win32KeyRecord {
+            virtual_key: 13,
+            scan_code: 28,
+            unicode_code_unit: 13,
+            key_down: true,
+            control_key_state: 0x0110,
+            repeat_count: 1,
+        };
+        let sequence = "\x1b[13;28;13;1;272;1_";
+        let units = sequence.encode_utf16().collect::<Vec<_>>();
+        let expected = DecoderOutput::Protocol(ProtocolReport::Win32Key(record));
+        for split in 0..=units.len() {
+            let mut decoder = Decoder::default();
+            let now = Instant::now();
+            for unit in &units[..split] {
+                decoder.push(*unit, now);
+            }
+            for unit in &units[split..] {
+                decoder.push(*unit, now);
+            }
+            assert_eq!(
+                decoder.pop_output(),
+                Some(expected.clone()),
+                "split {split}"
+            );
+            assert!(decoder.pop_output().is_none());
+        }
+    }
+
+    #[test]
+    fn malformed_win32_reports_are_rejected_as_control_input() {
+        for sequence in [
+            "\x1b[13;28;13;1;16_",           // missing repeat count
+            "\x1b[13;28;13;1;16;1;2_",       // extra field
+            "\x1b[13;28;13;2;16;1_",         // Kd must be exactly 0 or 1
+            "\x1b[13;28;13;-1;16;1_",        // signs are not decimal digits
+            "\x1b[+13;28;13;1;16;1_",        // no alternate integer spelling
+            "\x1b[65536;28;13;1;16;1_",      // u16 overflow
+            "\x1b[13;28;13;1;4294967296;1_", // u32 overflow
+            "\x1b[13;28;13;1;16;0_",         // zero repeat count
+        ] {
+            assert!(
+                parse_protocol_report(sequence).is_err(),
+                "accepted malformed Win32 report {sequence:?}"
+            );
+        }
+        assert_eq!(parse_protocol_report("\x1b[13;28;13;1;16;1x"), Ok(None));
+        let too_long = format!("\x1b[{};28;13;1;16;1_", "1".repeat(MAX_SEQUENCE));
+        assert!(parse_protocol_report(&too_long).is_err());
+    }
+
+    #[test]
+    fn dec_mode_responses_preserve_mode_and_all_five_statuses() {
+        let statuses = [
+            ModeStatus::Unknown,
+            ModeStatus::Set,
+            ModeStatus::Reset,
+            ModeStatus::PermanentlySet,
+            ModeStatus::PermanentlyReset,
+        ];
+        for mode in [InputMode::BracketedPaste, InputMode::Win32] {
+            let number = match mode {
+                InputMode::BracketedPaste => 2004,
+                InputMode::Win32 => 9001,
+            };
+            for (status_number, status) in statuses.into_iter().enumerate() {
+                let sequence = format!("\x1b[?{number};{status_number}$y");
+                assert_eq!(
+                    parse_protocol_report(&sequence),
+                    Ok(Some(ProtocolReport::ModeResponse { mode, status })),
+                    "{sequence:?}"
+                );
+            }
+        }
+        for sequence in ["\x1b[?9001;5$y", "\x1b[?9001;1;2$y", "\x1b[?9001;-1$y"] {
+            assert!(parse_protocol_report(sequence).is_err(), "{sequence:?}");
+        }
+        assert_eq!(parse_protocol_report("\x1b[?9002;1$y"), Ok(None));
+    }
+
     fn decode_parts(parts: &[&[u16]]) -> Vec<Event> {
         let mut decoder = Decoder::default();
         let now = Instant::now();
@@ -341,7 +605,13 @@ mod tests {
             }
         }
         decoder.expire_escape(now + ESCAPE_DELAY);
-        std::iter::from_fn(|| decoder.pop()).collect()
+        let mut events = Vec::new();
+        while let Some(output) = decoder.pop_output() {
+            if let DecoderOutput::Event(event) = output {
+                events.push(event);
+            }
+        }
+        events
     }
 
     #[test]
@@ -450,14 +720,20 @@ mod tests {
         }
         decoder.expire_escape(start + Duration::from_secs(3600));
         assert!(decoder.pending());
-        assert!(decoder.pop().is_none());
+        assert!(decoder.pop_output().is_none());
         for unit in "1~\x1b".encode_utf16() {
             decoder.push(unit, start);
         }
-        assert_eq!(decoder.pop(), Some(Event::Paste("\r\n".into())));
-        assert!(decoder.pop().is_none());
+        assert_eq!(
+            decoder.pop_output(),
+            Some(DecoderOutput::Event(Event::Paste("\r\n".into())))
+        );
+        assert!(decoder.pop_output().is_none());
         decoder.expire_escape(start + ESCAPE_DELAY);
-        assert_eq!(decoder.pop(), Some(key(KeyCode::Esc, KeyModifiers::NONE)));
+        assert_eq!(
+            decoder.pop_output(),
+            Some(DecoderOutput::Event(key(KeyCode::Esc, KeyModifiers::NONE)))
+        );
     }
 
     #[test]

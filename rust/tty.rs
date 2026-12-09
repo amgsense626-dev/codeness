@@ -1294,10 +1294,18 @@ mod native_clipboard_paste {
         let deadline = Instant::now().checked_add(timeout);
         loop {
             let vt_enabled = terminal_input_mode::vt_input_enabled(handle);
-            if let Some(event) = input.vt.pop() {
-                input.ready = Some(event);
-                input.notice = None;
-                return Ok(true);
+            if let Some(output) = input.vt.pop_output() {
+                match output {
+                    native_vt::DecoderOutput::Event(event) => {
+                        input.ready = Some(event);
+                        input.notice = None;
+                        return Ok(true);
+                    }
+                    native_vt::DecoderOutput::Protocol(_report) => {
+                        // Control reports never enter the composer inbox.
+                        continue;
+                    }
+                }
             }
             if vt_enabled && !input.vt.pending() && input.paste.is_some() {
                 let ComposerInput { paste, clipboard_retry, .. } = &mut *input;
@@ -1344,6 +1352,12 @@ mod native_clipboard_paste {
                     input.ready = Some(event);
                     input.notice = None;
                     return Ok(true);
+                }
+                VtRead::Protocol(_report) => {
+                    // DEC mode replies and Win32 key records stay on the
+                    // protocol/control path. No 9001 owner is active in this
+                    // adapter yet, so they must never become user key events.
+                    continue;
                 }
                 VtRead::Pending => true,
                 VtRead::Fallthrough => false,
@@ -1478,6 +1492,7 @@ mod native_clipboard_paste {
 
     enum VtRead {
         Ready(Event),
+        Protocol(native_vt::ProtocolReport),
         Pending,
         Fallthrough,
     }
@@ -1555,15 +1570,30 @@ mod native_clipboard_paste {
         enabled: bool,
         now: Instant,
     ) -> io::Result<VtRead> {
-        if let Some(event) = decoder.pop() { return Ok(VtRead::Ready(event)); }
+        if let Some(output) = decoder.pop_output() {
+            return Ok(match output {
+                native_vt::DecoderOutput::Event(event) => VtRead::Ready(event),
+                native_vt::DecoderOutput::Protocol(report) => VtRead::Protocol(report),
+            });
+        }
         let records = queue.peek(if decoder.pending() { 256 } else { 1 }).unwrap_or_default();
         if records.first().is_some_and(|record| record.kind == 1 && record.key.down != 0 && !vt_record(record, enabled)) {
             decoder.native_key_boundary();
-            if let Some(event) = decoder.pop() { return Ok(VtRead::Ready(event)); }
+            if let Some(output) = decoder.pop_output() {
+                return Ok(match output {
+                    native_vt::DecoderOutput::Event(event) => VtRead::Ready(event),
+                    native_vt::DecoderOutput::Protocol(report) => VtRead::Protocol(report),
+                });
+            }
         }
         if records.is_empty() {
             decoder.expire_escape(now);
-            if let Some(event) = decoder.pop() { return Ok(VtRead::Ready(event)); }
+            if let Some(output) = decoder.pop_output() {
+                return Ok(match output {
+                    native_vt::DecoderOutput::Event(event) => VtRead::Ready(event),
+                    native_vt::DecoderOutput::Protocol(report) => VtRead::Protocol(report),
+                });
+            }
         }
         let starts_frame = records.first().is_some_and(|record| vt_record(record, enabled)
             && record.key.down != 0 && record.key.character == 0x1b);
@@ -1571,14 +1601,17 @@ mod native_clipboard_paste {
             return Ok(VtRead::Fallthrough);
         }
         let mut length = 0;
-        let mut event = None;
+        let mut output = None;
         for record in records.iter().take_while(|record| vt_record(record, enabled)) {
             length += 1;
             if record.key.down != 0 {
                 for _ in 0..record.key.repeat.max(1) { decoder.push(record.key.character, now); }
             }
-            if let Some(decoded) = decoder.pop() {
-                event = Some(decoded);
+            if let Some(decoded) = decoder.pop_output() {
+                output = Some(match decoded {
+                    native_vt::DecoderOutput::Event(event) => VtRead::Ready(event),
+                    native_vt::DecoderOutput::Protocol(report) => VtRead::Protocol(report),
+                });
                 break;
             }
         }
@@ -1587,10 +1620,13 @@ mod native_clipboard_paste {
                 return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "VT console input changed while reading"));
             }
         }
-        Ok(event.map_or_else(
-            || if enabled || decoder.pending() || length != 0 { VtRead::Pending } else { VtRead::Fallthrough },
-            VtRead::Ready,
-        ))
+        Ok(output.unwrap_or_else(|| {
+            if enabled || decoder.pending() || length != 0 {
+                VtRead::Pending
+            } else {
+                VtRead::Fallthrough
+            }
+        }))
     }
 
     #[derive(Default)]
@@ -2372,11 +2408,99 @@ mod native_clipboard_paste {
                 let before = queue.records.len();
                 match queued_vt_input(decoder, queue, enabled, now).unwrap() {
                     VtRead::Ready(event) => events.push(event),
+                    VtRead::Protocol(_) if queue.records.len() < before => continue,
+                    VtRead::Protocol(_) => break,
                     VtRead::Pending if queue.records.len() < before => continue,
                     VtRead::Pending | VtRead::Fallthrough => break,
                 }
             }
             events
+        }
+
+        #[test]
+        fn native_vt_protocol_reports_stay_control_records_in_the_broker() {
+            let now = Instant::now();
+            let mut decoder = native_vt::Decoder::default();
+            let mut queue = FixtureQueue {
+                records: vt_records("\x1b[?9001;1$y"),
+            };
+            assert!(matches!(
+                queued_vt_input(&mut decoder, &mut queue, true, now).unwrap(),
+                VtRead::Protocol(native_vt::ProtocolReport::ModeResponse {
+                    mode: native_vt::InputMode::Win32,
+                    status: native_vt::ModeStatus::Set,
+                })
+            ));
+            assert!(queue.records.is_empty());
+
+            queue.records = vt_records("\x1b[13;28;13;1;272;1_");
+            assert!(matches!(
+                queued_vt_input(&mut decoder, &mut queue, true, now).unwrap(),
+                VtRead::Protocol(native_vt::ProtocolReport::Win32Key(
+                    native_vt::Win32KeyRecord {
+                        virtual_key: 13,
+                        scan_code: 28,
+                        unicode_code_unit: 13,
+                        key_down: true,
+                        control_key_state: 272,
+                        repeat_count: 1,
+                    }
+                ))
+            ));
+            assert!(queue.records.is_empty());
+            assert!(matches!(
+                queued_vt_input(&mut decoder, &mut queue, true, now).unwrap(),
+                VtRead::Pending
+            ));
+        }
+
+        #[test]
+        fn native_vt_protocol_reports_and_user_events_keep_stream_order() {
+            let now = Instant::now();
+            let mut decoder = native_vt::Decoder::default();
+            let mut queue = FixtureQueue {
+                records: vt_records("\x1b[?9001;1$yA\x1b[13;28;13;1;272;1_"),
+            };
+            let mut outputs = Vec::new();
+            loop {
+                let before = queue.records.len();
+                match queued_vt_input(&mut decoder, &mut queue, true, now).unwrap() {
+                    VtRead::Ready(event) => {
+                        outputs.push(native_vt::DecoderOutput::Event(event));
+                    }
+                    VtRead::Protocol(report) => {
+                        outputs.push(native_vt::DecoderOutput::Protocol(report));
+                    }
+                    VtRead::Pending if queue.records.len() < before => continue,
+                    VtRead::Pending | VtRead::Fallthrough => break,
+                }
+            }
+            assert_eq!(
+                outputs,
+                [
+                    native_vt::DecoderOutput::Protocol(
+                        native_vt::ProtocolReport::ModeResponse {
+                            mode: native_vt::InputMode::Win32,
+                            status: native_vt::ModeStatus::Set,
+                        }
+                    ),
+                    native_vt::DecoderOutput::Event(Event::Key(KeyEvent::new(
+                        KeyCode::Char('A'),
+                        KeyModifiers::SHIFT,
+                    ))),
+                    native_vt::DecoderOutput::Protocol(
+                        native_vt::ProtocolReport::Win32Key(native_vt::Win32KeyRecord {
+                            virtual_key: 13,
+                            scan_code: 28,
+                            unicode_code_unit: 13,
+                            key_down: true,
+                            control_key_state: 272,
+                            repeat_count: 1,
+                        })
+                    ),
+                ]
+            );
+            assert!(queue.records.is_empty());
         }
 
         #[test]
@@ -16175,7 +16299,7 @@ impl InputBuffer {
 /// Which surface currently owns keyboard input, derived from
 /// `InteractiveState`'s dialog fields by the same precedence ladder
 /// `apply_inner` dispatches in. Consumers that used to hand-enumerate the
-/// dialog fields (`right_click_text_focused`, `native_overlay_text_paste`)
+/// dialog fields (`right_click_text_focused`, `native_text_paste`)
 /// now ask this one question; adding a dialog means adding one rung here
 /// and one arm in `apply_inner`, in the same order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16548,10 +16672,11 @@ impl InteractiveState {
         outcome
     }
 
-    /// Windows console input cannot emit bracketed-paste events. Read native
-    /// text only when the user explicitly asks to paste into one of the supported
-    /// modal text fields; SSH sessions intentionally avoid the local clipboard.
-    fn native_overlay_text_paste(
+    /// Windows console input cannot always emit bracketed-paste events. Own
+    /// Ctrl+V in the active prompt or a supported modal text field and insert
+    /// the clipboard as a paste event, so embedded newlines stay draft text.
+    /// SSH sessions intentionally avoid the local clipboard.
+    fn native_text_paste(
         &mut self,
         key: &KeyEvent,
         remote: bool,
@@ -16572,7 +16697,8 @@ impl InteractiveState {
             TopSurface::AddDir => true,
             TopSurface::ProviderText(active) => active,
             TopSurface::SearchText => !self.chord_pending_within(now),
-            TopSurface::None | TopSurface::Modal => false,
+            TopSurface::None => self.right_click_text_focused(),
+            TopSurface::Modal => false,
         };
         if !focused {
             return None;
@@ -27245,7 +27371,7 @@ fn run_tui(
                         }
                         ComposerDispatch::Terminal(Event::Key(key)) => {
                             let event = state
-                                .native_overlay_text_paste(
+                                .native_text_paste(
                                     &key,
                                     right_click::remote_environment(),
                                     Instant::now(),
@@ -31641,7 +31767,40 @@ mod interactive_tests {
 
     #[cfg(windows)]
     #[test]
-    fn native_overlay_text_paste_routes_ctrl_v_only_to_the_focused_local_editor() {
+    fn native_ctrl_v_inserts_multiline_clipboard_as_draft_until_enter() {
+        use crate::image_paste::test_support::FakeClipboard;
+        use crossterm::event::KeyEventKind;
+
+        let now = Instant::now();
+        let mut state = state();
+        state.set_clipboard_reader(FakeClipboard {
+            text: Some("first\r\nsecond\n".into()),
+            image: None,
+            files: Vec::new(),
+        });
+        let ctrl_v = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL);
+        let paste = state
+            .native_text_paste(&ctrl_v, false, now)
+            .expect("the focused prompt owns Windows Ctrl+V");
+        assert!(matches!(paste, InputEvent::Paste(_)));
+        assert_eq!(state.apply(paste, now), InteractiveOutcome::Redraw);
+        assert_eq!(state.input.text(), "first\nsecond\n");
+        assert!(state.queue.is_empty(), "paste must remain a draft");
+
+        let enter = KeyEvent::new_with_kind(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            KeyEventKind::Press,
+        );
+        assert!(matches!(
+            state.apply(state.map_key(&enter), now),
+            InteractiveOutcome::Submit(text) if text == "first\nsecond"
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_ctrl_v_routes_only_to_a_focused_local_text_editor() {
         use crate::config::{
             ApiFormat, ProviderCatalog, ProviderCatalogBackend, ProviderCatalogEntry,
         };
@@ -31679,13 +31838,18 @@ mod interactive_tests {
             },
             reads.clone(),
         ));
-        assert_eq!(state.native_overlay_text_paste(&ctrl_v, false, now), None);
-        assert_eq!(state.native_overlay_text_paste(&alt_v, false, now), None);
+        assert_eq!(
+            state.native_text_paste(&ctrl_v, false, now),
+            Some(InputEvent::Paste("中文".into()))
+        );
+        assert_eq!(state.native_text_paste(&alt_v, false, now), None);
         assert_eq!(state.map_key(&alt_v), InputEvent::ImagePaste);
+        assert_eq!(reads.get(), 1);
+        reads.set(0);
 
         state.add_dir = Some(add_dir::AddDirState::new(""));
         assert_eq!(
-            state.native_overlay_text_paste(&ctrl_v, true, now),
+            state.native_text_paste(&ctrl_v, true, now),
             Some(InputEvent::Unhandled)
         );
         for key in [
@@ -31705,11 +31869,11 @@ mod interactive_tests {
                 KeyEventKind::Repeat,
             ),
         ] {
-            assert_eq!(state.native_overlay_text_paste(&key, false, now), None);
+            assert_eq!(state.native_text_paste(&key, false, now), None);
         }
         assert_eq!(reads.get(), 0);
         let event = state
-            .native_overlay_text_paste(&ctrl_v, false, now)
+            .native_text_paste(&ctrl_v, false, now)
             .unwrap();
         assert_eq!(state.apply(event, now), InteractiveOutcome::Redraw);
         assert_eq!(
@@ -31742,11 +31906,11 @@ mod interactive_tests {
         state.provider_manager = Some(manager);
         // The provider list/summary owns the keyboard, even if a search is
         // still open behind it.
-        assert_eq!(state.native_overlay_text_paste(&ctrl_v, false, now), None);
+        assert_eq!(state.native_text_paste(&ctrl_v, false, now), None);
         assert_eq!(reads.get(), 1);
         state.apply(InputEvent::Submit, now);
         let event = state
-            .native_overlay_text_paste(&ctrl_v, false, now)
+            .native_text_paste(&ctrl_v, false, now)
             .unwrap();
         assert_eq!(state.apply(event, now), InteractiveOutcome::Redraw);
         assert!(matches!(
@@ -31761,7 +31925,7 @@ mod interactive_tests {
 
         let upper_v = KeyEvent::new(KeyCode::Char('V'), KeyModifiers::CONTROL);
         let event = state
-            .native_overlay_text_paste(&upper_v, false, now)
+            .native_text_paste(&upper_v, false, now)
             .unwrap();
         state.apply(event, now);
         assert_eq!(state.search.as_ref().unwrap().query, "中文");
@@ -31775,7 +31939,7 @@ mod interactive_tests {
         dialog.cursor = 1;
         state.global_search = Some(dialog);
         let event = state
-            .native_overlay_text_paste(&ctrl_v, false, now)
+            .native_text_paste(&ctrl_v, false, now)
             .unwrap();
         assert_eq!(reads.get(), before_global_search + 1);
         assert_eq!(state.apply(event, now), InteractiveOutcome::Redraw);
