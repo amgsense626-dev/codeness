@@ -3658,6 +3658,10 @@ pub fn strip_resume_only_reminders(history: &mut Vec<RichMessage>) -> usize {
 /// Merge the assistant records of one provider response, which legacy groups by
 /// `message.message.id` (`normalizeMessagesForAPI`, `src/utils/messages.ts:2255-2278`).
 ///
+/// DISABLED (see the note in the body): without provider message ids the
+/// shape-based guess inverts causal order on resume. Returns `history`
+/// unchanged until ids are threaded through `RichMessage`.
+///
 /// `RichMessage` does not carry a message id, so this port identifies the shape
 /// legacy merges: a text-only assistant turn that follows a single tool-result
 /// user turn is appended to the preceding assistant turn, landing BEFORE the
@@ -3668,40 +3672,18 @@ pub fn strip_resume_only_reminders(history: &mut Vec<RichMessage>) -> usize {
 /// ids match, and without ids the conservative reading keeps distinct responses
 /// distinct.
 pub fn merge_assistant_siblings_for_resume(history: Vec<RichMessage>) -> Vec<RichMessage> {
-    if history.iter().any(|message| message.content.iter().any(|block| matches!(block, ContentBlock::ResponsesReasoning(_)))) {
-        return history;
-    }
-    let mut out: Vec<RichMessage> = Vec::with_capacity(history.len());
-    'turns: for message in history {
-        if message.role == "assistant"
-            && !message
-                .content
-                .iter()
-                .any(|block| matches!(block, ContentBlock::ToolUse(_)))
-        {
-            let mut index = out.len();
-            let mut tool_result_turns = 0usize;
-            while index > 0 {
-                let previous = &out[index - 1];
-                let is_tool_result_turn = previous.role == "user"
-                    && previous
-                        .content
-                        .iter()
-                        .any(|block| matches!(block, ContentBlock::ToolResult(_)));
-                if !is_tool_result_turn {
-                    break;
-                }
-                index -= 1;
-                tool_result_turns += 1;
-            }
-            if tool_result_turns == 1 && index > 0 && out[index - 1].role == "assistant" {
-                out[index - 1].content.extend(message.content);
-                continue 'turns;
-            }
-        }
-        out.push(message);
-    }
-    out
+    // DISABLED pending provider-message-id threading. The heuristic this
+    // replaced guessed "same response" from shape alone (a text-only
+    // assistant turn after exactly one tool-result turn), but that shape is
+    // indistinguishable from the normal causal sequence
+    // [A(tool_use), U(result), A(final answer)] — and merging it appended
+    // the final answer BEFORE the tool result that produced it, inverting
+    // causality in the resumed wire history. Legacy only merges when the
+    // provider message ids match; `RichMessage` carries no id, so the
+    // conservative reading (keep turns separate, in order) is the only
+    // correct one available. Re-enable only when merging can key on equal
+    // provider ids.
+    history
 }
 
 /// The history legacy hands `normalizeMessagesForAPI` after a resume.
@@ -14160,28 +14142,32 @@ mod p4c_resume_tests {
         }
     }
 
-    /// PROTO-017: legacy replays 3 turns. The assistant records merge to
-    /// `[tool_use, text]` (text BEFORE the tool result), and the new user turn
-    /// folds the skills reminder into the tool_result content.
+    /// PROTO-017 shape, deliberately NOT merged: legacy groups same-id
+    /// assistant records into `[tool_use, text]`, but this port's
+    /// `RichMessage` carries no provider message id, so the shape-based
+    /// guess also fired on the ordinary causal sequence and moved the
+    /// final answer BEFORE the tool result that produced it. Until ids are
+    /// threaded, turns stay separate and in causal order (5 messages), and
+    /// the new user turn keeps its reminders as its own turn.
     #[test]
-    fn resume_after_a_tool_round_matches_the_legacy_three_message_sequence() {
+    fn resume_after_a_tool_round_keeps_final_answer_after_its_tool_result() {
         let new_turn = legacy_resume_new_user_blocks(Some(SKILLS), "second");
         let wire = legacy_resume_wire(&tool_round_history(), new_turn);
-        assert_eq!(wire.len(), 3, "legacy yields 3 messages after a tool round");
+        assert_eq!(wire.len(), 5, "unmerged replay keeps every turn separate");
         // 0: the replayed first user turn, WITHOUT the skills reminder.
         assert_eq!(wire[0].role, "user");
         assert_eq!(wire[0].content.len(), 2, "context + hi, no skills");
         assert!(matches!(&wire[0].content[0], ContentBlock::Text(t) if t == CONTEXT));
         assert!(matches!(&wire[0].content[1], ContentBlock::Text(t) if t == "hi"));
-        // 1: assistant merged to [tool_use, text], before the tool result.
+        // 1: assistant tool_use turn, unmerged (no text appended).
         assert_eq!(wire[1].role, "assistant");
+        assert_eq!(wire[1].content.len(), 1);
         assert!(
             matches!(&wire[1].content[0], ContentBlock::ToolUse(call) if call.id == "tu_probe_0")
         );
-        assert!(matches!(&wire[1].content[1], ContentBlock::Text(t) if t == "probe done"));
-        // 2: tool_result carrying the reminders, then the human prompt.
+        // 2: the tool result it answers.
         assert_eq!(wire[2].role, "user");
-        assert_eq!(wire[2].content.len(), 2);
+        assert_eq!(wire[2].content.len(), 1);
         let ContentBlock::ToolResult(result) = &wire[2].content[0] else {
             panic!(
                 "expected the tool_result first, got {:?}",
@@ -14189,24 +14175,15 @@ mod p4c_resume_tests {
             );
         };
         assert_eq!(result.id, "tu_probe_0");
-        assert!(
-            result.content.starts_with("line1\nline2\nline3\n\n"),
-            "{}",
-            result.content
-        );
-        assert!(
-            !result.content.contains("# Companion"),
-            "{}",
-            result.content
-        );
-        assert!(
-            result
-                .content
-                .contains("The following skills are available"),
-            "{}",
-            result.content
-        );
-        assert!(matches!(&wire[2].content[1], ContentBlock::Text(t) if t == "second"));
+        assert_eq!(result.content, "line1\nline2\nline3");
+        // 3: the final answer stays AFTER the result that produced it.
+        assert_eq!(wire[3].role, "assistant");
+        assert!(matches!(&wire[3].content[0], ContentBlock::Text(t) if t == "probe done"));
+        // 4: the new user turn carries its own reminders, then the prompt.
+        assert_eq!(wire[4].role, "user");
+        assert_eq!(wire[4].content.len(), 2);
+        assert!(matches!(&wire[4].content[0], ContentBlock::Text(t) if t == SKILLS));
+        assert!(matches!(&wire[4].content[1], ContentBlock::Text(t) if t == "second"));
     }
 
     /// PROTO-016: no tool round -> 3 turns, first replayed turn keeps only

@@ -2806,14 +2806,29 @@ impl SubagentRunnerImpl {
             // Legacy's `getAttachmentMessages` runs after tool execution and
             // pushes into `toolResults` (`query.ts:1580-1590`); the merge into one
             // provider turn is this port's `instruction_context::request_history`.
-            if let Some(batch) = host
+            // A drain failure must NOT discard the batch: every tool call in
+            // this turn already has its real (or synthesized-placeholder)
+            // result in `results`, and returning here with `?` before the
+            // transcript append below would lose the completed work — the
+            // exact data loss the settlement path above was fixed to
+            // prevent. Fold the drain error into `settlement_error` (the
+            // FIRST failure wins) and let the append + return below run.
+            match host
                 .drain_lazy_instructions(&|| cancel.is_cancelled())
-                .context("could not load the subagent's nested instructions")?
+                .context("could not load the subagent's nested instructions")
             {
-                results.extend(batch.blocks());
-                // `batch.loaded` (InstructionsLoaded audit events) is not emitted
-                // from the child either — the parent records the same debt at its
-                // own drain site. Not silently dropped: mirrored as owed.
+                Ok(Some(batch)) => {
+                    results.extend(batch.blocks());
+                    // `batch.loaded` (InstructionsLoaded audit events) is not emitted
+                    // from the child either — the parent records the same debt at its
+                    // own drain site. Not silently dropped: mirrored as owed.
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    if settlement_error.is_none() {
+                        settlement_error = Some(error);
+                    }
+                }
             }
             // `critical_system_reminder` (`attachments.ts:917-919`, producer
             // `:1585-1593`, rendered by `messages.ts:3877-3881`). Legacy's child

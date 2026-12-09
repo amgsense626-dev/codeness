@@ -3598,7 +3598,13 @@ impl ProcessHooks {
                     Ok(address) => address,
                     Err(error) => return Ok(non_blocking_http_error(&error.to_string())),
                 };
-                let mut builder = reqwest::blocking::Client::builder().timeout(timeout);
+                // Only the configured URL passed the allowlist and SSRF guard.
+                // Following a redirect would open a second destination without
+                // validating or pinning its address (and 307/308 can forward the
+                // hook payload and headers). Surface 3xx as an HTTP hook error.
+                let mut builder = reqwest::blocking::Client::builder()
+                    .timeout(timeout)
+                    .redirect(reqwest::redirect::Policy::none());
                 // Pin the validated address so there is no rebinding window.
                 builder = builder.resolve(&host, (address, 0).into());
                 let client = match builder.build() {

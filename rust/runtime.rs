@@ -38,7 +38,16 @@ fn runtime() -> &'static Runtime {
 /// });
 /// ```
 pub fn block_on<F: Future>(future: F) -> F::Output {
-    runtime().block_on(future)
+    // Runtime::block_on panics when called from a thread already inside this
+    // runtime ("Cannot start a runtime from within a runtime"). Callers on
+    // the blocking path (count_tokens, json put/get) can be reached from
+    // worker threads a previous block_on spawned, so detect that context
+    // and run in place instead of panicking the whole turn.
+    if tokio::runtime::Handle::try_current().is_ok() {
+        tokio::task::block_in_place(|| runtime().block_on(future))
+    } else {
+        runtime().block_on(future)
+    }
 }
 
 #[cfg(test)]

@@ -198,43 +198,46 @@ fn synthetic_result(id: &str) -> ContentBlock {
 
 /// Port of `ensureToolResultPairing` for this port's message shape.
 ///
-/// Returns the repaired history plus what was repaired. The input is never
-/// mutated and never shortened below one message, so an empty request stays an
-/// empty request.
-pub fn ensure_tool_result_pairing(messages: &[RichMessage]) -> (Vec<RichMessage>, PairingRepair) {
+/// Returns the repaired history plus what was repaired. Consumes the
+/// owned history and never shortens below one message, so an empty
+/// request stays an empty request.
+pub fn ensure_tool_result_pairing(
+    messages: Vec<RichMessage>,
+) -> (Vec<RichMessage>, PairingRepair) {
     let mut repair = PairingRepair::default();
     let mut result: Vec<RichMessage> = Vec::with_capacity(messages.len());
     // Cross-message, not per-message: legacy's comment is explicit that a
     // duplicate living in a DIFFERENT assistant message is the case that
     // deadlocked sessions (CC-1212), and a per-message set cannot see it.
-    let mut seen_tool_use_ids: HashSet<&str> = HashSet::new();
+    let mut seen_tool_use_ids: HashSet<String> = HashSet::new();
+    // Owned queue: messages move through exactly once (the assistant arm
+    // also consumes the following user message), so the request path pays
+    // no defensive deep copy of the history to repair it.
+    let mut queue: std::collections::VecDeque<RichMessage> = messages.into();
 
-    let mut index = 0;
-    while index < messages.len() {
-        let message = &messages[index];
-
-        if !is_assistant(message) {
+    while let Some(message) = queue.pop_front() {
+        if !is_assistant(&message) {
             // Repair 1: a user message whose `tool_result` blocks have no
             // assistant before them in the OUTPUT. The assistant lookahead below
             // only validates assistant->user adjacency, so it never sees index 0
             // or a user following another user — which is what a transcript that
             // starts mid-turn (compaction dropped the assistant) looks like.
             let last_was_assistant = result.last().is_some_and(is_assistant);
-            if is_user(message) && has_tool_results(message) && !last_was_assistant {
+            if is_user(&message) && has_tool_results(&message) && !last_was_assistant {
+                let original_len = message.content.len();
                 let kept: Vec<ContentBlock> = message
                     .content
-                    .iter()
+                    .into_iter()
                     // A `ToolReferences` block answers a call on the wire too, so
                     // it must be stripped by this rule as well — see
                     // [`answered_tool_use_id`].
                     .filter(|block| answered_tool_use_id(block).is_none())
-                    .cloned()
                     .collect();
-                if kept.len() != message.content.len() {
-                    repair.stripped_orphan_results += message.content.len() - kept.len();
+                if kept.len() != original_len {
+                    repair.stripped_orphan_results += original_len - kept.len();
                     if !kept.is_empty() {
                         result.push(RichMessage {
-                            role: message.role.clone(),
+                            role: message.role,
                             content: kept,
                             is_meta: None,
                         });
@@ -245,7 +248,7 @@ pub fn ensure_tool_result_pairing(messages: &[RichMessage]) -> (Vec<RichMessage>
                         // 400 than the one being repaired.
                         repair.placeholder_messages += 1;
                         result.push(RichMessage {
-                            role: message.role.clone(),
+                            role: message.role,
                             content: vec![ContentBlock::Text(
                                 ORPHANED_TOOL_RESULT_NOTE.to_string(),
                             )],
@@ -254,31 +257,36 @@ pub fn ensure_tool_result_pairing(messages: &[RichMessage]) -> (Vec<RichMessage>
                     }
                     // When `kept` is empty and something HAS been pushed, legacy
                     // drops the message entirely (content === null). Match that.
-                    index += 1;
                     continue;
                 }
+                result.push(RichMessage {
+                    role: message.role,
+                    content: kept,
+                    is_meta: message.is_meta,
+                });
+                continue;
             }
-            result.push(message.clone());
-            index += 1;
+            result.push(message);
             continue;
         }
 
         // Repair 2: dedupe `tool_use` ids across the request. `per_message` is the
         // within-this-assistant view; the orphan/missing detection below needs it
         // rather than the cumulative set.
-        let mut per_message: Vec<&str> = Vec::new();
-        let mut kept: Vec<ContentBlock> = Vec::with_capacity(message.content.len());
-        for block in &message.content {
-            if let ContentBlock::ToolUse(call) = block {
-                if !seen_tool_use_ids.insert(call.id.as_str()) {
+        let original_len = message.content.len();
+        let mut per_message: Vec<String> = Vec::new();
+        let mut kept: Vec<ContentBlock> = Vec::with_capacity(original_len);
+        for block in message.content {
+            if let ContentBlock::ToolUse(call) = &block {
+                if !seen_tool_use_ids.insert(call.id.clone()) {
                     repair.deduped_tool_uses += 1;
                     continue;
                 }
-                per_message.push(call.id.as_str());
+                per_message.push(call.id.clone());
             }
-            kept.push(block.clone());
+            kept.push(block);
         }
-        if kept.is_empty() && kept.len() != message.content.len() {
+        if kept.is_empty() && kept.len() != original_len {
             // Legacy's placeholder applies only when stripping CHANGED the
             // content (`messages.ts:5252-5265`: the `push` mutates `finalContent`
             // but the rebuild at `:5262` is gated on `assistantContentChanged`,
@@ -291,19 +299,21 @@ pub fn ensure_tool_result_pairing(messages: &[RichMessage]) -> (Vec<RichMessage>
             ));
         }
         let assistant = RichMessage {
-            role: message.role.clone(),
+            role: message.role,
             content: kept,
             is_meta: None,
         };
         result.push(assistant);
 
         // The pair is this assistant and the user message IMMEDIATELY after it;
-        // legacy only ever looks one ahead (`messages[i + 1]`).
-        let next = messages.get(index + 1);
-        let next_is_user = next.is_some_and(|m| is_user(m));
+        // legacy only ever looks one ahead.
+        let next_is_user = queue.front().is_some_and(is_user);
 
-        let existing: Vec<&str> = if next_is_user {
-            tool_result_ids(next.expect("checked by next_is_user"))
+        let existing: Vec<String> = if next_is_user {
+            tool_result_ids(queue.front().expect("checked by next_is_user"))
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
         } else {
             Vec::new()
         };
@@ -312,32 +322,32 @@ pub fn ensure_tool_result_pairing(messages: &[RichMessage]) -> (Vec<RichMessage>
         // second occurrence because the dedupe above already stripped the second
         // `tool_use`, and leaving both yields a duplicate-tool_result 400
         // (messages.ts:5274-5281).
-        let mut unique_existing: Vec<&str> = Vec::with_capacity(existing.len());
-        let mut unique_existing_set: HashSet<&str> = HashSet::with_capacity(existing.len());
+        let mut unique_existing: Vec<String> = Vec::with_capacity(existing.len());
+        let mut unique_existing_set: HashSet<String> = HashSet::with_capacity(existing.len());
         let mut saw_duplicate_result = false;
         for id in &existing {
-            if !unique_existing_set.insert(*id) {
+            if !unique_existing_set.insert(id.clone()) {
                 saw_duplicate_result = true;
                 repair.stripped_orphan_results += 1;
                 continue;
             }
-            unique_existing.push(*id);
+            unique_existing.push(id.clone());
         }
 
-        let per_message_set: HashSet<&str> = per_message.iter().copied().collect();
-        let missing: Vec<&str> = per_message
+        let per_message_set: HashSet<&str> =
+            per_message.iter().map(String::as_str).collect();
+        let missing: Vec<String> = per_message
             .iter()
-            .copied()
-            .filter(|id| !unique_existing_set.contains(id))
+            .filter(|id| !unique_existing_set.contains(id.as_str()))
+            .cloned()
             .collect();
-        let orphaned: HashSet<&str> = unique_existing
+        let orphaned: HashSet<String> = unique_existing
             .iter()
-            .copied()
-            .filter(|id| !per_message_set.contains(id))
+            .filter(|id| !per_message_set.contains(id.as_str()))
+            .cloned()
             .collect();
 
         if missing.is_empty() && orphaned.is_empty() && !saw_duplicate_result {
-            index += 1;
             continue;
         }
 
@@ -349,32 +359,32 @@ pub fn ensure_tool_result_pairing(messages: &[RichMessage]) -> (Vec<RichMessage>
             })
             .collect();
 
-        if let Some(next_message) = next.filter(|m| is_user(m)) {
+        let next_message = if next_is_user { queue.pop_front() } else { None };
+        if let Some(next_message) = next_message {
             // Repair 3/4 land in the existing user message: synthetics go FIRST
             // (legacy's `[...syntheticBlocks, ...content]`, messages.ts:5365), then
             // orphans and duplicates are stripped from the rest.
             let mut patched: Vec<ContentBlock> = synthetic;
-            let mut seen_here: HashSet<&str> = HashSet::new();
-            for block in &next_message.content {
+            let mut seen_here: HashSet<String> = HashSet::new();
+            for block in next_message.content {
                 // `answered_tool_use_id`, not a `ToolResult` match: a
                 // `ToolReferences` block is this port's ToolSearch result and
                 // answers its call exactly as fully — matching on `ToolResult`
                 // here would strip the real answer and keep the synthetic
                 // substitute for it.
-                if let Some(id) = answered_tool_use_id(block) {
-                    if orphaned.contains(id) || !seen_here.insert(id) {
+                if let Some(id) = answered_tool_use_id(&block) {
+                    if orphaned.contains(id) || !seen_here.insert(id.to_owned()) {
                         if orphaned.contains(id) {
                             repair.stripped_orphan_results += 1;
                         }
                         continue;
                     }
                 }
-                patched.push(block.clone());
+                patched.push(block);
             }
-            index += 1;
             if !patched.is_empty() {
                 result.push(RichMessage {
-                    role: next_message.role.clone(),
+                    role: next_message.role,
                     content: patched,
                     is_meta: None,
                 });
@@ -399,7 +409,6 @@ pub fn ensure_tool_result_pairing(messages: &[RichMessage]) -> (Vec<RichMessage>
                 is_meta: None,
             });
         }
-        index += 1;
     }
 
     (result, repair)
@@ -407,7 +416,7 @@ pub fn ensure_tool_result_pairing(messages: &[RichMessage]) -> (Vec<RichMessage>
 
 /// The same repair, discarding the accounting — the shape a caller wires into a
 /// request path.
-pub fn repair_history(messages: &[RichMessage]) -> Vec<RichMessage> {
+pub fn repair_history(messages: Vec<RichMessage>) -> Vec<RichMessage> {
     ensure_tool_result_pairing(messages).0
 }
 

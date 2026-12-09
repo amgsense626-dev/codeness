@@ -6001,7 +6001,7 @@ impl ApiClient {
         let messages = crate::instruction_context::request_history(messages)?;
         let mut messages = crate::messages::normalize_history_for_api(messages);
         normalize_tool_inputs_for_api(&mut messages);
-        let messages = crate::tool_pairing::repair_history(&messages);
+        let messages = crate::tool_pairing::repair_history(messages);
         let body = self.rich_request_body(&messages, options, false)?;
         self.send_with_retries(
             &body,
@@ -6109,7 +6109,7 @@ impl ApiClient {
         // (`src/services/api/claude.ts:1307`) rather than at any call site — so
         // subagent runs and tool-use summaries are repaired exactly like the
         // main turn. See `rust/tool_pairing.rs` for what it repairs.
-        let messages = crate::tool_pairing::repair_history(&messages);
+        let messages = crate::tool_pairing::repair_history(messages);
         // Legacy never issues a non-streaming PRIMARY request: every
         // `queryModel` call goes through `client.messages.stream`, so the body
         // always carries `stream:true` and the response is SSE
@@ -6462,7 +6462,7 @@ impl ApiClient {
         // these request functions rather than at callers.
         let mut messages = crate::messages::normalize_history_for_api(messages);
         normalize_tool_inputs_for_api(&mut messages);
-        let messages = crate::tool_pairing::repair_history(&messages);
+        let messages = crate::tool_pairing::repair_history(messages);
         let body = self.rich_request_body(&messages, options, true)?;
         let mut started = false;
         let mut sse_iteration = false;

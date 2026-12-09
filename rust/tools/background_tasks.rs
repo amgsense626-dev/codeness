@@ -2007,7 +2007,10 @@ pub fn definitions() -> Vec<super::ToolDefinition> {
                     "block": {"type": "boolean", "default": true, "description": "Whether to wait for completion"},
                     "timeout": {"type": "number", "default": 30000, "minimum": 0, "maximum": 600000, "description": "Max wait time in ms"}
                 },
-                "required": ["task_id", "block", "timeout"],
+                // Only task_id is truly required: block/timeout carry defaults
+                // the handler applies, and strict providers reject calls that
+                // omit them when they are listed as required.
+                "required": ["task_id"],
                 "additionalProperties": false
             }),
         ),

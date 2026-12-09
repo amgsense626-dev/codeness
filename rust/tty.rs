@@ -21541,13 +21541,14 @@ impl<W: Write> InlineRenderer<W> {
             let rows = session_buffer_rows(&rendered.buffer);
             let caret = rendered.caret.map(|(x, y)| (x, usize::from(y)));
             with_band_output(|out| {
-                session_viewport::paint(
+                session_viewport::paint_with_links(
                     out,
                     rows,
                     caret,
                     viewport_width.max(1) as u16,
                     viewport_height.max(1) as u16,
                     level,
+                    links,
                 )
             })?;
             self.cursor_row = rendered.caret.map_or(0, |(_, y)| y);

@@ -694,6 +694,10 @@ fn run_single_with_events<W: Write>(
 ) -> io::Result<usize> {
     let mut focused = 0usize;
     let mut interrupt_pending = false;
+    // The 200ms poll loop rebuilds this frame every iteration; writing it
+    // unconditionally stacked a fresh copy of the dialog on screen every
+    // tick. Only repaint when the rendered frame actually changed.
+    let mut painted: Option<String> = None;
     loop {
         let mut frame = String::new();
         frame.push_str(&single_approval_title(server_name));
@@ -706,8 +710,11 @@ fn run_single_with_events<W: Write>(
         if interrupt_pending {
             frame.push_str("Press Ctrl-C again to reject all\r\n");
         }
-        out.write_all(frame.as_bytes())?;
-        out.flush()?;
+        if painted.as_deref() != Some(frame.as_str()) {
+            out.write_all(frame.as_bytes())?;
+            out.flush()?;
+            painted = Some(frame);
+        }
         if !poll(std::time::Duration::from_millis(200))? {
             continue;
         }

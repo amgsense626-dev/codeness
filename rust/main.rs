@@ -177,12 +177,9 @@ mod provider_types;
 // The reachable half of `src/utils/queryHelpers.ts` — the terminal-turn
 // success predicate shared by the query loop and the output gate.
 mod query_helpers;
-// The ported `src/utils/QueryGuard.ts` state machine. No production caller yet:
-// the React REPL's `useQueueProcessor` consumer is §8 and the TUI keeps its own
-// synchronous busy flag, so the transitions are compiled and pinned by their
-// unit tests rather than wired into a second busy marker.
-#[allow(dead_code)]
-mod query_guard;
+// (`src/utils/QueryGuard.ts` was deleted with its module: zero production
+// callers — the TUI keeps its own synchronous busy flag, and a second,
+// unwired busy marker only invited divergence.)
 // Controlled same-process ConPTY lifecycle (Windows only). Compiles and
 // type-checks its FFI; the acceptance harness that drives a real child through
 // it is `tests/tui_pty_acceptance.rs`.
@@ -25342,9 +25339,20 @@ fn ask_rich(
                 None
             };
             let mut ids = HashSet::new();
-            for call in &turn.tool_calls {
-                if call.id.is_empty() || !ids.insert(call.id.as_str()) || call.name.is_empty() {
+            for (index, call) in turn.tool_calls.iter_mut().enumerate() {
+                if call.name.is_empty() {
                     bail!("invalid or duplicate model tool call id/name");
+                }
+                if call.id.is_empty() || !ids.insert(call.id.clone()) {
+                    // Repair instead of aborting the turn: a duplicate or
+                    // empty id is a provider glitch the model can recover
+                    // from in the next round, while bailing here discards
+                    // every other tool call in the batch. The synthesized
+                    // id is unique within the turn (guarded by `ids`), and
+                    // pairing repair downstream still validates the result.
+                    let repaired = format!("repaired_{index}_{}", ids.len());
+                    call.id = repaired.clone();
+                    ids.insert(repaired);
                 }
                 // An unavailable tool name is NOT a run error: legacy emits the
                 // tool_result (the verbatim tool_use_error text) and continues
@@ -25741,6 +25749,39 @@ fn ask_rich(
                 // routing these through instructions_tracker is a separate verified
                 // increment (see .loop/handoff-lazy-wiring.md). Not silently dropped —
                 // recorded as owed.
+            }
+            // Within-turn edit feedback: drain changed-files + LSP
+            // diagnostics into THIS tool-result message so the model learns
+            // what its edits broke before its next call, instead of only
+            // finding out at the next user turn (or finishing the turn on
+            // broken code). The producers drain (snapshot refresh / registry
+            // delivery-delete), so the user-turn pass cannot re-report them.
+            if let Some(home) = crate::config::home_dir() {
+                let deny_read = |path: &str| {
+                    let subject = windows_unverbatim(path);
+                    permissions.denied_rule_matches(
+                        "Read",
+                        Some(&serde_json::json!({ "file_path": subject.as_ref() })),
+                        None,
+                    )
+                };
+                let env = attachments::prompt_attachment_env_for_process(
+                    registry.local.workspace().root(),
+                    &home,
+                    true,
+                );
+                let diagnostics_sink = registry.lsp_diagnostics.clone();
+                let feedback = attachments::drain_edit_feedback_attachments(
+                    &mut registry.read_file_state,
+                    diagnostics_sink.as_ref(),
+                    &env,
+                    Some(&deny_read as &dyn Fn(&str) -> bool),
+                );
+                for attachment in &feedback {
+                    conversation[result_message_index]
+                        .content
+                        .extend(attachments::attachment_content_blocks(attachment, &env));
+                }
             }
             // Between-rounds drain (`src/query.ts:1570-1645`): commands that
             // arrived while the model was answering or while the tools ran are

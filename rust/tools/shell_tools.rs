@@ -22,7 +22,7 @@ use crate::sandbox::SettingsView;
 use anyhow::{Context, Result, bail};
 use std::{
     env, fs,
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Arc,
@@ -3669,8 +3669,28 @@ fn persist_foreground_capture(
         inline_preview.to_owned()
     };
     let trimmed = trim_shell_output(&prefix);
-    let (preview, has_more) =
-        crate::mcp::generate_preview(&trimmed, crate::mcp::PREVIEW_SIZE_BYTES);
+    // Head+tail preview: `trimmed` is only the file's prefix, so when more
+    // was captured than the preview shows, append the file's true tail —
+    // a shell command's verdict ("FAIL", final counts) is at its end, and
+    // a head-only preview forced a re-read of the persisted file to see it.
+    let (head, head_more) =
+        crate::mcp::generate_preview(&trimmed, crate::mcp::PREVIEW_SIZE_BYTES / 2);
+    let has_more = head_more || saved_size as usize > max_output_length();
+    let preview = if has_more {
+        let tail = read_output_tail(&saved, 8192)
+            .map(|text| {
+                let trimmed_tail = trim_shell_output(&text);
+                crate::mcp::tail_utf16(&trimmed_tail, crate::mcp::PREVIEW_SIZE_BYTES / 2)
+            })
+            .unwrap_or_default();
+        if tail.is_empty() {
+            head
+        } else {
+            format!("{head}\n...[middle omitted; final output below]...\n{tail}")
+        }
+    } else {
+        head
+    };
     let mut content = if complete_capture && !persistence_capped {
         crate::mcp::build_large_tool_result_message(&crate::mcp::PersistedToolResult {
             filepath: saved.clone(),
@@ -3750,6 +3770,21 @@ fn persist_foreground_capture(
 /// The preview only needs [`max_output_length`].
 fn read_output_prefix(path: &Path, limit: usize) -> Option<String> {
     let file = fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(limit as u64).read_to_end(&mut bytes).ok()?;
+    Some(decode_shell_output(&bytes))
+}
+
+/// Read at most `limit` bytes from the END of a retained output file, so a
+/// persisted-output preview can show where the output actually finished
+/// (failures and summaries live at the tail) instead of only its head. A
+/// mid-character or mid-UTF-16 cut decodes lossily; the preview's omission
+/// marker sits next to it, so a replacement glyph at the seam is cosmetic.
+fn read_output_tail(path: &Path, limit: usize) -> Option<String> {
+    let mut file = fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(limit as u64);
+    file.seek(SeekFrom::Start(start)).ok()?;
     let mut bytes = Vec::new();
     file.take(limit as u64).read_to_end(&mut bytes).ok()?;
     Some(decode_shell_output(&bytes))

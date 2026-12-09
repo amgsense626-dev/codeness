@@ -467,7 +467,7 @@ mod tests {
             out.content
         );
         assert!(
-            out.content.contains("Preview (first 2KB):"),
+            out.content.contains("Preview (first and last 2KB):"),
             "{}",
             out.content
         );
@@ -478,7 +478,7 @@ mod tests {
         // The preview is exactly the 2000-unit window.
         let preview = out
             .content
-            .split("Preview (first 2KB):\n")
+            .split("Preview (first and last 2KB):\n")
             .nth(1)
             .expect("preview header")
             .split("\n...\n")
@@ -800,9 +800,9 @@ mod tests {
     fn subagent_resume_gap_fill_reapplies_parent_replacements_byte_identically() {
         let dir = fixture_dir("subagent-resume-reapply");
         let parent_replacement =
-            "<persisted-output>\nOutput too large (244.1KB). Full output saved to: parent.txt\n\nPreview (first 2KB):\nparent-preview\n...\n</persisted-output>".to_owned();
+            "<persisted-output>\nOutput too large (244.1KB). Full output saved to: parent.txt\n\nPreview (first and last 2KB):\nparent-preview\n...\n</persisted-output>".to_owned();
         let sidechain_replacement =
-            "<persisted-output>\nOutput too large (97.7KB). Full output saved to: sidechain.txt\n\nPreview (first 2KB):\nsidechain-preview\n...\n</persisted-output>".to_owned();
+            "<persisted-output>\nOutput too large (97.7KB). Full output saved to: sidechain.txt\n\nPreview (first and last 2KB):\nsidechain-preview\n...\n</persisted-output>".to_owned();
 
         let mut parent = crate::tools::tool_result_budget::ContentReplacementState::default();
         parent.seen_ids.insert("toolu_parent".into());

@@ -2,9 +2,9 @@
   "name": "@codeness/cli",
   "version": "0.2.0",
   "legacyVersion": "0.1.0-legacy",
-  "description": "Windows-only CodeNess Rust CLI distributed with a Node launcher.",
+  "description": "Windows-only CodeNess native Rust CLI source metadata.",
   "author": "CodeNess contributors",
-  "private": false,
+  "private": true,
   "repository": {
     "type": "git",
     "url": "https://github.com/amgsense626-dev/codeness.git"
@@ -12,35 +12,6 @@
   "bugs": {
     "url": "https://github.com/amgsense626-dev/codeness/issues"
   },
-  "files": [
-    "bin/codeness.cjs",
-    "target/release/codeness.exe",
-    "README.md",
-    "LICENSE"
-  ],
   "license": "SEE LICENSE IN LICENSE",
-  "publishConfig": {
-    "access": "public"
-  },
-  "type": "module",
-  "os": ["win32"],
-  "engines": {
-    "node": ">=24.0.0"
-  },
-  "scripts": {
-    "build": "cargo build --locked --bin codeness",
-    "build:release": "cargo build --locked --release --bin codeness",
-    "prepack": "node scripts/prepare-package.cjs",
-    "check": "cargo check --locked --bin codeness",
-    "test": "cargo test --locked",
-    "test:launcher": "node --test tests/package_launcher.test.cjs",
-    "test:package": "node scripts/prepare-package.cjs --verify-only",
-    "fmt:check": "cargo fmt --check",
-    "dev": "cargo run --bin codeness --",
-    "start": "cargo run --bin codeness --",
-    "version": "cargo run --bin codeness -- --version"
-  },
-  "bin": {
-    "codeness": "./bin/codeness.cjs"
-  }
+  "os": ["win32"]
 }

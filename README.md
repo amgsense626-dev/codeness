@@ -1,12 +1,15 @@
 # CodeNess native CLI source
 
 This directory contains the reviewed Windows native CLI source and its build
-inputs. Requires Rust 1.98+ and the Windows MSVC build tools.
+inputs. Builds use the pinned Rust 1.100.1 toolchain and the Windows MSVC build
+tools. Rust 1.98 is the declared minimum, but this CI verifies the pinned version.
 
 ```powershell
 cargo check --locked --all-features --bins
 cargo build --locked --release --all-features --bins
-.\target\release\codeness.exe --help
+$targetDir = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).target_directory
+& (Join-Path $targetDir 'release/codeness.exe') --help
+& (Join-Path $targetDir 'release/codeness.exe') --version
 ```
 
 Grep/Glob require ripgrep on PATH, or CODENESS_RIPGREP_PATH pointing to rg.exe.
@@ -14,3 +17,17 @@ Runtime configuration and credentials belong in the user's config directory.
 The CLI display version follows package.json legacyVersion when present; the
 release version is Cargo.toml package.version. SOURCE-MANIFEST.json records the
 exported files and their SHA256 hashes. It excludes its own hash.
+package.json contains embedded version metadata; this source payload has no npm
+launcher or npm publishing entry point, and it does not require Node.js to build.
+
+This production-only payload omits development fixtures and benchmark targets.
+Library/binary unit tests and library doctests are disabled; full regression
+tests belong to the development checkout. A zero-test Cargo invocation is not
+acceptance evidence. Development tests, property tests, and their fixtures must
+be run from the separate development checkout before publication.
+
+CI checks the committed file set and hashes, stages those exact files into an
+isolated source tree, checks and builds that tree with the pinned toolchain, and
+verifies help and the exact display version. This proves the source payload
+builds and starts; it does not replace behavioral, provider, or TUI testing.
+The workflow does not upload build caches, test materials, or executables.

@@ -4850,6 +4850,67 @@ pub fn get_lsp_diagnostic_attachments(
         .collect()
 }
 
+/// Within-turn edit feedback: the `changed_files` + `lsp_diagnostics`
+/// producers drained at the tool-result seam instead of waiting for the
+/// next user turn. Legacy runs `getAttachments` after every tool batch
+/// (`query.ts:1580-1590`), so diagnostics from an Edit reach the model in
+/// the very next model call; this port previously only ran them at real
+/// user-turn start, so a model could finish a turn on code it had just
+/// broken without ever seeing the diagnostics. Both producers are
+/// drain-shaped (`get_changed_files` refreshes the cached snapshot it
+/// emits; the LSP registry deletes what it delivers), so running them
+/// here cannot double-report at the next user turn. The deny rule is the
+/// caller's Read gate, threaded through unchanged; the Bash-availability
+/// guard legacy applies to the `lsp_diagnostics` label is not re-applied
+/// here — a session with a live diagnostics sink wants its diagnostics.
+pub fn drain_edit_feedback_attachments(
+    read_file_state: &mut FileStateCache,
+    diagnostics_sink: Option<&crate::tools::lsp_tool::DiagnosticSink>,
+    env: &PromptAttachmentEnv<'_>,
+    deny_read: Option<&dyn Fn(&str) -> bool>,
+) -> Vec<Attachment> {
+    let deny: &dyn Fn(&str) -> bool = match deny_read {
+        Some(rule) => rule,
+        None => &NEVER_DENIED,
+    };
+    let limits = env.limits;
+    let validate_input = |path: &str| -> bool {
+        let extension = extension_lowercase(path);
+        let extension = extension.strip_prefix('.').unwrap_or(&extension);
+        if has_binary_extension(path)
+            && !is_pdf_extension(extension)
+            && !matches!(extension, "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg")
+        {
+            return false;
+        }
+        true
+    };
+    let within_size_limit =
+        |path: &str| is_file_within_read_size_limit(Path::new(path), limits.max_size_bytes);
+    let read = |path: &str, offset: Option<usize>, limit: Option<usize>| -> ReadOutcome {
+        read_for_attachment(path, offset, limit, limits)
+    };
+    let file_env = FileReadEnv {
+        validate_input: &validate_input,
+        call: &read,
+        is_read_denied: deny,
+        within_read_size_limit: &within_size_limit,
+        pdf_page_count: &|_| None,
+        path_in_allowed_working_path: &NEVER_DENIED,
+        mtime_ms: &file_modification_time_ms,
+        cwd: env.cwd,
+        home: env.home,
+        is_windows: env.is_windows,
+    };
+    let mut out = get_changed_files(&file_env, read_file_state, &|path| {
+        !Path::new(path).exists()
+    });
+    if let Some(sink) = diagnostics_sink {
+        out.extend(get_lsp_diagnostic_attachments(sink));
+    }
+    out
+}
+
 /// `getMaxBudgetUsdAttachment` (attachments.ts:3844-3860). Only `--max-budget-usd`
 /// being present produces one; the remaining figure can go negative, and legacy
 /// does not clamp it.

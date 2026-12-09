@@ -2589,7 +2589,31 @@ pub(crate) fn execute_capturing_blocks(
                 _ => Workspace::read_utf8(&path, FILE_LIMIT_BYTES, "Read")?,
             };
             let mut output = read_lines(&content, offset, limit);
-            validate_content_tokens(&output, &extension)?;
+            if validate_content_tokens(&output, &extension).is_err() {
+                // Serve a bounded first window instead of hard-erroring: the
+                // model asked for this slice explicitly, and a refusal here
+                // costs a retry round while teaching it nothing about where
+                // the content it needs lives. The window is recorded as a
+                // PARTIAL view (like the oversized ranged arm above) so a
+                // later Edit is not authorized against content never shown.
+                let effective_max_tokens = image_read_max_tokens();
+                let total_tokens =
+                    crate::attachments::rough_token_count_for_file_type(&output, &extension);
+                let budget_chars = (effective_max_tokens as usize).saturating_mul(4);
+                let mut truncated: String = output.chars().take(budget_chars).collect();
+                if let Some(newline) = truncated.rfind('\n') {
+                    if newline > budget_chars / 2 {
+                        truncated.truncate(newline);
+                    }
+                }
+                truncated.push_str(&format!(
+                    "\n\n[...truncated: the selected slice is about {total_tokens} tokens; showing the first ~{effective_max_tokens}. Use Read with offset/limit for later portions, or search for specific content.]\n"
+                ));
+                if extension != "pdf" {
+                    workspace.record_instruction_attachment(path.clone(), truncated.clone(), true);
+                }
+                return Ok(truncated);
+            }
             if cancelled() {
                 bail!("tool execution cancelled");
             }

@@ -3188,6 +3188,13 @@ impl SubagentRequest {
     }
 }
 
+/// Keep the agent-owned identity first. The provider adapter recognizes only
+/// that controlled prefix, so quoted identities in project instructions must
+/// not be considered for replacement.
+fn append_subagent_instructions(system_prompt: &str, instructions: &str) -> String {
+    format!("{system_prompt}\n\n{instructions}")
+}
+
 /// The text block a subagent runner appends to its report when the loop stopped
 /// because it reached its `max_turns` cap rather than because the model
 /// finished.
@@ -3856,12 +3863,7 @@ fn start_subagent(
     if !definition.omit_claude_md
         && let Some(instructions) = crate::tools::child_instruction_block(definition, &request.cwd)
     {
-        request.system_prompt = format!(
-            "{instructions}
-
-{}",
-            request.system_prompt
-        );
+        request.system_prompt = append_subagent_instructions(&request.system_prompt, &instructions);
     }
 
     // SubagentStart hooks may add context before the agent's first turn.

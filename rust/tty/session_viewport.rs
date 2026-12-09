@@ -148,7 +148,13 @@ impl Guard {
             }
             let view = guard.as_mut().expect("the session id was checked");
             view.finishing = true;
-            self.export = Some(Export::with_leave(&view.permanent, !view.left_screen));
+            let mut export = Export::with_leave(&view.permanent, !view.left_screen);
+            if view.hyperlink_restore_pending {
+                let mut bytes = super::ink::hyperlink("").into_bytes();
+                bytes.append(&mut export.bytes);
+                export.bytes = bytes;
+            }
+            self.export = Some(export);
         }
         // Keep the core mutex until the last native byte/flush. A concurrent
         // append cannot paint an overlay between leaving and exporting.
@@ -262,12 +268,25 @@ pub(crate) fn paint(
     height: u16,
     level: i8,
 ) -> io::Result<bool> {
+    paint_with_links(out, rows, caret, width, height, level, &[])
+}
+
+/// Regions are already gated by the frame's terminal-support decision.
+pub(crate) fn paint_with_links(
+    out: &mut dyn Write,
+    rows: Vec<Line<'static>>,
+    caret: Option<(u16, usize)>,
+    width: u16,
+    height: u16,
+    level: i8,
+    links: &[super::ui::Hyperlink],
+) -> io::Result<bool> {
     let mut guard = lock_slot();
     let Some(view) = guard.as_mut() else {
         return Ok(false);
     };
     view.ensure_open()?;
-    view.set_overlay(rows, caret, width, height, level);
+    view.set_overlay_with_links(rows, caret, width, height, level, links);
     view.repaint(out)?;
     Ok(true)
 }
@@ -334,9 +353,13 @@ pub(crate) fn suspend(out: &mut dyn Write) -> io::Result<bool> {
     }
     view.suspended = true;
     view.painted = None;
+    if view.hyperlink_restore_pending {
+        out.write_all(super::ink::hyperlink("").as_bytes())?;
+    }
     out.write_all(LEAVE)?;
     view.left_screen = true;
     out.flush()?;
+    view.hyperlink_restore_pending = false;
     Ok(true)
 }
 
@@ -389,6 +412,14 @@ struct PhysicalRow {
     level: i8,
     source: SourcePosition,
     source_column: usize,
+    links: Vec<LinkRun>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LinkRun {
+    start: usize,
+    end: usize,
+    url: String,
 }
 
 #[derive(Default)]
@@ -401,6 +432,7 @@ struct WrapCache {
 #[derive(Default)]
 struct Overlay {
     rows: Vec<Line<'static>>,
+    links: Vec<super::ui::Hyperlink>,
     caret: Option<(u16, usize)>,
     level: i8,
     wrapped: WrapCache,
@@ -410,7 +442,7 @@ struct Overlay {
 /// bodies include their styles and erase command, so style-only changes and
 /// newly empty rows receive the same comparison as text changes.
 ///
-/// `source` mirrors `rows` with the `(level, line)` each body was encoded
+/// `source` mirrors `rows` with the `(level, line, links)` each body was encoded
 /// from, so a repaint can reuse the encoded body of any row whose source is
 /// unchanged instead of re-encoding every row on every frame (the streaming
 /// case: history rows are static while only the overlay tail moves).
@@ -418,7 +450,7 @@ struct PaintCache {
     width: u16,
     height: u16,
     rows: Vec<Vec<u8>>,
-    source: Vec<Option<(i8, Line<'static>)>>,
+    source: Vec<Option<(i8, Line<'static>, Vec<LinkRun>)>>,
     caret: Option<(u16, usize)>,
 }
 
@@ -430,6 +462,7 @@ struct Viewport {
     wrapped: WrapCache,
     overlay: Overlay,
     painted: Option<PaintCache>,
+    hyperlink_restore_pending: bool,
     review: Option<SourcePosition>,
     suspended: bool,
     left_screen: bool,
@@ -446,6 +479,7 @@ impl Viewport {
             wrapped: WrapCache::default(),
             overlay: Overlay::default(),
             painted: None,
+            hyperlink_restore_pending: false,
             review: None,
             suspended: false,
             left_screen: false,
@@ -472,6 +506,7 @@ impl Viewport {
             .extend(rows.into_iter().map(|line| PermanentRow { line, level }));
     }
 
+    #[cfg(test)]
     fn set_overlay(
         &mut self,
         rows: Vec<Line<'static>>,
@@ -480,8 +515,23 @@ impl Viewport {
         height: u16,
         level: i8,
     ) {
+        self.set_overlay_with_links(rows, caret, width, height, level, &[]);
+    }
+
+    fn set_overlay_with_links(
+        &mut self,
+        rows: Vec<Line<'static>>,
+        caret: Option<(u16, usize)>,
+        width: u16,
+        height: u16,
+        level: i8,
+        links: &[super::ui::Hyperlink],
+    ) {
         let width = width.max(1);
-        let shared_prefix = if self.overlay.level == level && self.overlay.wrapped.width == width {
+        let shared_prefix = if self.overlay.level == level
+            && self.overlay.wrapped.width == width
+            && self.overlay.links == links
+        {
             self.overlay
                 .rows
                 .iter()
@@ -508,6 +558,7 @@ impl Viewport {
         self.width = width;
         self.height = height.max(1);
         self.overlay.rows = rows;
+        links.clone_into(&mut self.overlay.links);
         self.overlay.caret = caret;
         self.overlay.level = level;
     }
@@ -550,6 +601,7 @@ impl Viewport {
             .enumerate()
             .skip(self.overlay.wrapped.source_rows)
         {
+            let first_row = self.overlay.wrapped.rows.len();
             wrap_line(
                 row,
                 index,
@@ -557,6 +609,25 @@ impl Viewport {
                 self.overlay.level,
                 &mut self.overlay.wrapped.rows,
             );
+            for physical in &mut self.overlay.wrapped.rows[first_row..] {
+                let start = physical.source_column;
+                let end = start + physical.line.width();
+                physical.links = self
+                    .overlay
+                    .links
+                    .iter()
+                    .filter(|link| usize::from(link.row) == physical.source.line)
+                    .filter_map(|link| {
+                        let from = usize::from(link.start).max(start);
+                        let to = usize::from(link.end).min(end);
+                        (from < to).then(|| LinkRun {
+                            start: from - start,
+                            end: to - start,
+                            url: link.url.clone(),
+                        })
+                    })
+                    .collect();
+            }
         }
         self.overlay.wrapped.source_rows = self.overlay.rows.len();
     }
@@ -707,7 +778,9 @@ impl Viewport {
                 };
                 let before = painted.source.get(index).and_then(|entry| entry.as_ref());
                 match (before, rows.get(index).and_then(|row| *row)) {
-                    (Some((level, line)), Some(row)) => *level == row.level && *line == row.line,
+                    (Some((level, line, links)), Some(row)) => {
+                        *level == row.level && *line == row.line && *links == row.links
+                    }
                     (None, None) => true,
                     _ => false,
                 }
@@ -716,14 +789,11 @@ impl Viewport {
         // Phase 2: encode only changed rows; reuse cached bodies verbatim
         // for the rest. Unchanged source snapshots are filled in phase 3.
         let mut encoded_rows = Vec::with_capacity(height);
-        let mut source_rows: Vec<Option<(i8, Line<'static>)>> = Vec::with_capacity(height);
+        let mut source_rows = Vec::with_capacity(height);
         for index in 0..height {
             if unchanged[index] {
                 encoded_rows.push(
-                    previous
-                        .expect("unchanged implies a previous cache")
-                        .rows[index]
-                        .clone(),
+                    previous.expect("unchanged implies a previous cache").rows[index].clone(),
                 );
                 source_rows.push(None);
                 continue;
@@ -735,9 +805,9 @@ impl Viewport {
                     body.write_all(style.as_bytes())?;
                 }
                 body.write_all(b"\x1b[2K")?;
-                super::write_styled_line(&row.line, row.level, &mut body)?;
+                write_linked_line(row, &mut body)?;
                 body.write_all(b"\x1b[0m")?;
-                source_rows.push(Some((row.level, row.line.clone())));
+                source_rows.push(Some((row.level, row.line.clone(), row.links.clone())));
             } else {
                 body.write_all(b"\x1b[2K")?;
                 source_rows.push(None);
@@ -772,6 +842,11 @@ impl Viewport {
         // Buffer everything before touching the native writer so styled cells
         // still reach it through one write_all and one flush.
         let mut frame = Vec::new();
+        if self.hyperlink_restore_pending {
+            // A previous short write may have stopped between an OSC 8 open
+            // and close. Reset before painting even a link-free replacement.
+            frame.write_all(super::ink::hyperlink("").as_bytes())?;
+        }
         if !changed.is_empty() {
             frame.write_all(b"\x1b[?25l\x1b[?7l")?;
             for (index, body) in changed {
@@ -785,12 +860,14 @@ impl Viewport {
         } else if frame.is_empty() {
             frame.write_all(b"\x1b[?25l")?;
         }
+        self.hyperlink_restore_pending |= !self.overlay.links.is_empty();
         if let Err(error) = out.write_all(&frame).and_then(|()| out.flush()) {
             // A short write or failed flush may have changed any native row.
             // Retain the model and force a complete repaint on the next try.
             self.painted = None;
             return Err(error);
         }
+        self.hyperlink_restore_pending = false;
         self.painted = Some(PaintCache {
             width: self.width,
             height: self.height,
@@ -800,6 +877,58 @@ impl Viewport {
         });
         Ok(())
     }
+}
+
+fn write_linked_line(row: &PhysicalRow, out: &mut dyn Write) -> io::Result<()> {
+    if row.links.is_empty() {
+        return super::write_styled_line(&row.line, row.level, out);
+    }
+    let mut column = 0;
+    let mut current_link = None;
+    let mut pending = String::new();
+    let mut pending_style = row.line.style;
+    let flush = |pending: &mut String, style, out: &mut dyn Write| {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        super::write_styled_line(
+            &Line::styled(std::mem::take(pending), style),
+            row.level,
+            out,
+        )
+    };
+    for glyph in row
+        .line
+        .spans
+        .iter()
+        .flat_map(|span| span.styled_graphemes(row.line.style))
+    {
+        let link = row
+            .links
+            .iter()
+            .find(|link| (link.start..link.end).contains(&column))
+            .map(|link| link.url.as_str());
+        if link != current_link || glyph.style != pending_style {
+            flush(&mut pending, pending_style, out)?;
+            if link != current_link {
+                if current_link.is_some() {
+                    out.write_all(super::ink::hyperlink("").as_bytes())?;
+                }
+                if let Some(url) = link {
+                    out.write_all(super::ink::hyperlink(url).as_bytes())?;
+                }
+                current_link = link;
+            }
+            pending_style = glyph.style;
+        }
+        pending.push_str(glyph.symbol);
+        column += super::band_width(glyph.symbol);
+    }
+    flush(&mut pending, pending_style, out)?;
+    if current_link.is_some() {
+        out.write_all(super::ink::hyperlink("").as_bytes())?;
+    }
+    Ok(())
 }
 
 /// Hard-wrap grapheme clusters, preserving their patched span/line styles.
@@ -832,6 +961,7 @@ fn wrap_printable_ascii(
             grapheme: source_column,
         },
         source_column,
+        links: Vec::new(),
     };
     rows.push(new_row(0));
     let mut cells = 0;
@@ -909,6 +1039,7 @@ fn wrap_line(
                     grapheme: start_grapheme,
                 },
                 source_column: start_column,
+                links: Vec::new(),
             });
             cells = 0;
             start_grapheme = glyph_index;
@@ -946,6 +1077,7 @@ fn wrap_line(
                 grapheme: start_grapheme,
             },
             source_column: start_column,
+            links: Vec::new(),
         });
     }
 }
@@ -1035,6 +1167,7 @@ mod tests {
                         grapheme: start_grapheme,
                     },
                     source_column: start_column,
+                    links: Vec::new(),
                 });
                 cells = 0;
                 start_grapheme = glyph_index;
@@ -1061,6 +1194,7 @@ mod tests {
                     grapheme: start_grapheme,
                 },
                 source_column: start_column,
+                links: Vec::new(),
             });
         }
         rows

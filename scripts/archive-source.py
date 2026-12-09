@@ -51,7 +51,7 @@ def read_manifest(source: Path) -> tuple[dict[str, str], bytes]:
         if not isinstance(name, str) or not isinstance(digest, str) or len(digest) != 64:
             raise ArchiveError("source manifest contains an invalid entry")
         relative = PurePosixPath(name)
-        if relative.is_absolute() or not relative.parts or any(part in {"", ".", ".."} for part in relative.parts):
+        if relative.is_absolute() or not relative.parts or "\\" in name or ":" in name or any(part in {"", ".", ".."} for part in relative.parts):
             raise ArchiveError("source manifest contains an unsafe path")
         if name != relative.as_posix() or name in normalized or name == MANIFEST_NAME:
             raise ArchiveError("source manifest contains a duplicate or non-normalized path")

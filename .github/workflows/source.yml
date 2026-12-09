@@ -8,7 +8,108 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo check --locked --all-features --bins
-      - run: cargo build --locked --release --all-features --bins
-      - run: ./target/release/codeness.exe --help
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify committed source inputs
+        shell: python
+        run: |
+          import hashlib
+          import json
+          import re
+          import stat
+          import subprocess
+          import tomllib
+          from pathlib import Path, PurePosixPath
+
+          root = Path.cwd()
+          manifest = json.loads((root / "SOURCE-MANIFEST.json").read_text(encoding="utf-8"))
+          if manifest.get("schema_version") != 1 or not isinstance(manifest.get("files"), dict) or not manifest["files"]:
+              raise SystemExit("invalid source manifest")
+          files = manifest["files"]
+          toolchain = tomllib.loads((root / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
+          if toolchain != "1.100.1":
+              raise SystemExit("source workflow and rust-toolchain.toml must pin Rust 1.100.1 together")
+          tracked = set(filter(None, subprocess.check_output(["git", "ls-files", "-z"]).decode("utf-8").split("\0")))
+          if tracked != set(files) | {"SOURCE-MANIFEST.json"}:
+              raise SystemExit("tracked source files differ from the manifest")
+          for name, digest in files.items():
+              if not isinstance(name, str) or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                  raise SystemExit("invalid source manifest entry")
+              relative = PurePosixPath(name)
+              if not relative.parts or relative.is_absolute() or relative.as_posix() != name or ".." in relative.parts or "\\" in name or ":" in name or name == "SOURCE-MANIFEST.json":
+                  raise SystemExit(f"unsafe source path: {name}")
+              path = root / name
+              linked = any(stat.S_ISLNK(p.lstat().st_mode) or getattr(p.lstat(), "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400) for p in (path, *path.parents))
+              if not path.resolve().is_relative_to(root.resolve()) or linked or not path.is_file():
+                  raise SystemExit(f"missing or linked source input: {name}")
+              if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+                  raise SystemExit(f"source hash mismatch: {name}")
+          print(f"Verified {len(files)} source inputs and their SHA-256 hashes")
+
+      - name: Stage an isolated verified source tree
+        shell: python
+        run: |
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          root = Path.cwd()
+          files = json.loads((root / "SOURCE-MANIFEST.json").read_text(encoding="utf-8"))["files"]
+          destination = Path(os.environ["RUNNER_TEMP"]) / "codeness-source"
+          destination.mkdir(exist_ok=False)
+          for name, digest in files.items():
+              data = (root / name).read_bytes()
+              if hashlib.sha256(data).hexdigest() != digest:
+                  raise SystemExit(f"source input changed before staging: {name}")
+              output = destination / name
+              output.parent.mkdir(parents=True, exist_ok=True)
+              output.write_bytes(data)
+          (destination / "SOURCE-MANIFEST.json").write_bytes((root / "SOURCE-MANIFEST.json").read_bytes())
+          actual = {path.relative_to(destination).as_posix() for path in destination.rglob("*") if path.is_file()}
+          if actual != set(files) | {"SOURCE-MANIFEST.json"}:
+              raise SystemExit("isolated source tree has unexpected files")
+          for name, digest in files.items():
+              if hashlib.sha256((destination / name).read_bytes()).hexdigest() != digest:
+                  raise SystemExit(f"staged source hash mismatch: {name}")
+          print(f"Staged and verified {len(files)} source inputs in {destination}")
+
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: Check isolated source tree
+        working-directory: ${{ runner.temp }}/codeness-source
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/codeness-source-target
+        run: cargo check --locked --all-features --bins
+      - name: Build isolated source tree
+        working-directory: ${{ runner.temp }}/codeness-source
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/codeness-source-target
+        run: cargo build --locked --release --all-features --bins
+      - name: Smoke-test the built source binary
+        working-directory: ${{ runner.temp }}/codeness-source
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/codeness-source-target
+        shell: python
+        run: |
+          import json
+          import subprocess
+          from pathlib import Path
+
+          root = Path.cwd()
+          package = json.loads((root / "package.json").read_text(encoding="utf-8"))
+          version = package.get("legacyVersion")
+          if version is None:
+              version = package.get("version")
+          if not isinstance(version, str) or not version.strip() or any(ord(char) < 32 or ord(char) == 127 for char in version):
+              raise SystemExit("invalid CLI display version in package.json")
+          metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"], text=True, encoding="utf-8"))
+          binary = Path(metadata["target_directory"]) / "release/codeness.exe"
+          help_result = subprocess.run([str(binary), "--help"], capture_output=True, text=True, encoding="utf-8", timeout=30, check=False)
+          if help_result.returncode != 0 or not help_result.stdout.strip():
+              raise SystemExit(f"source binary --help failed: {help_result.returncode}")
+          result = subprocess.run([str(binary), "--version"], capture_output=True, text=True, encoding="utf-8", timeout=30, check=False)
+          expected = f"{version} (CodeNess Legacy)"
+          if result.returncode != 0 or result.stdout.rstrip("\r\n") != expected:
+              raise SystemExit(f"source binary --version mismatch: expected {expected!r}, got {result.stdout!r}, exit {result.returncode}")
+          print(f"Verified source binary help and exact display version: {expected}")

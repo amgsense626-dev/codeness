@@ -466,7 +466,12 @@ impl ToolResult {
     pub fn failure(id: impl Into<String>, error: impl std::fmt::Display) -> Self {
         Self {
             id: id.into(),
-            content: error.to_string(),
+            // Alternate Display: for anyhow errors this renders the full
+            // context+cause chain instead of only the outermost context, so
+            // the model sees the root cause (e.g. the io error under a
+            // "could not read file" context). For plain Display types the
+            // alternate form is identical to the plain form.
+            content: format!("{error:#}"),
             content_blocks: None,
             data: None,
             is_error: true,
@@ -3107,7 +3112,11 @@ fn legacy_tool_error_content(name: &str, error: &anyhow::Error) -> String {
     if validation_error {
         format!("<tool_use_error>{message}</tool_use_error>")
     } else {
-        message
+        // Non-validation errors keep the anyhow cause chain ({:#}): the model
+        // debugging a failed tool call needs the root cause, not just the
+        // outermost context line. Validation matching above intentionally
+        // stays on the plain to_string() form.
+        format!("{error:#}")
     }
 }
 
@@ -4205,45 +4214,6 @@ impl LocalTools {
         (result, fork)
     }
 
-    /// Async batch executor for concurrency-safe tools.
-    ///
-    /// Uses tokio::spawn_blocking to run multiple read-only tools concurrently
-    /// while keeping the synchronous tool implementations unchanged.
-    pub async fn execute_batch_concurrent_async(
-        &self,
-        calls: Vec<ToolCall>,
-        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    ) -> Vec<(ToolResult, LocalTools)> {
-        let futures: Vec<_> = calls
-            .into_iter()
-            .filter(|call| is_parallel_batchable(&call.name))
-            .map(|call| {
-                let this = self.clone();
-                let cancelled = cancelled.clone();
-                tokio::task::spawn_blocking(move || {
-                    let mut fork = this;
-                    fork.workspace.set_cwd_updates_enabled(false);
-                    let result = fork.execute_with_cancel(&call, || {
-                        cancelled.load(std::sync::atomic::Ordering::Relaxed)
-                    });
-                    (result, fork)
-                })
-            })
-            .collect();
-
-        let mut results = Vec::new();
-        for handle in futures {
-            match handle.await {
-                Ok(result) => results.push(result),
-                Err(_) => {
-                    // Panicked during execution - this shouldn't happen
-                    // in normal operation, but we continue processing
-                }
-            }
-        }
-        results
-    }
-
     fn try_execute(
         &mut self,
         call: &ToolCall,
@@ -5242,7 +5212,7 @@ mod tests {
             result.content
         );
         assert!(
-            result.content.contains("Preview (first 2KB):"),
+            result.content.contains("Preview (first and last 2KB):"),
             "{}",
             result.content
         );

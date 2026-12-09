@@ -1016,6 +1016,10 @@ fn stop_and_join() -> Result<(), HandoffError> {
             return Err(error);
         }
     }
+    // A successful join clears a previously latched failure: without this,
+    // one transient timeout wedged every later turn ("reader did not stop")
+    // for the rest of the process even after the pump stopped cleanly.
+    HANDOFF_FAILED.store(false, Ordering::SeqCst);
     Ok(())
 }
 
@@ -1158,6 +1162,21 @@ fn join_before_modal_with(
 /// this safe: a tick and an answer paint serialize and can never interleave an
 /// erase-and-reprint pair.
 fn pump_loop() {
+    // RAII: PUMP_RUNNING must clear on EVERY exit path. The loop below has
+    // early returns (vanished console, lost event ownership) that previously
+    // left the flag set forever, so resume/spawn decisions believed a dead
+    // pump was still running and never respawned a reader.
+    struct PumpRunningGuard;
+    impl Drop for PumpRunningGuard {
+        fn drop(&mut self) {
+            PUMP_RUNNING.store(false, Ordering::SeqCst);
+        }
+    }
+    let _guard = PumpRunningGuard;
+    pump_loop_inner()
+}
+
+fn pump_loop_inner() {
     #[cfg(windows)]
     let clipboard = crate::image_paste::Win32Clipboard::new();
     while PUMP_RUNNING.load(Ordering::SeqCst) {

@@ -1669,8 +1669,9 @@ fn read_line_capped<R: BufRead>(
 /// Legacy caps raw transcript reads at 50 MiB for exactly this reason: an
 /// unbounded `fs::read` of a multi-GB session file is an OOM, and a crash here
 /// would take the whole CLI down rather than just this one resume candidate.
-/// The check happens on the stat size before any bytes are buffered, and the
-/// error text is a diagnostic the caller can surface, not a silent empty read.
+/// Check the opened file's size before buffering and cap the bytes actually
+/// read as well: an append after the metadata check must not bypass the limit.
+/// The error is a diagnostic the caller can surface, not a silent empty read.
 ///
 /// Decoding is lossy because legacy decodes each line with
 /// `Buffer.toString('utf8')` (`src/utils/json.ts:147-154`) and then skips a
@@ -1679,7 +1680,10 @@ fn read_line_capped<R: BufRead>(
 /// one skipped tail line; `read_to_string` would instead fail the whole
 /// transcript and make the session unrecoverable.
 pub fn read_transcript_bounded(path: &Path, max_bytes: u64) -> Result<String> {
-    let metadata = fs::metadata(path)
+    let file = fs::File::open(path)
+        .with_context(|| format!("could not read legacy JSONL transcript {}", path.display()))?;
+    let metadata = file
+        .metadata()
         .with_context(|| format!("could not read legacy JSONL transcript {}", path.display()))?;
     if metadata.len() > max_bytes {
         bail!(
@@ -1688,8 +1692,27 @@ pub fn read_transcript_bounded(path: &Path, max_bytes: u64) -> Result<String> {
             metadata.len()
         );
     }
-    let bytes = fs::read(path)
+    read_transcript_bytes_bounded(path, file, max_bytes)
+}
+
+fn read_transcript_bytes_bounded(
+    path: &Path,
+    source: impl Read,
+    max_bytes: u64,
+) -> Result<String> {
+    // The extra byte distinguishes exactly-at-limit EOF from a growing file.
+    // Do not trust a pre-read size for the read buffer's capacity.
+    let mut bytes = Vec::new();
+    source
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
         .with_context(|| format!("could not read legacy JSONL transcript {}", path.display()))?;
+    if bytes.len() as u64 > max_bytes {
+        bail!(
+            "legacy JSONL transcript {} grew past the {max_bytes}-byte read limit; reading stopped",
+            path.display()
+        );
+    }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 

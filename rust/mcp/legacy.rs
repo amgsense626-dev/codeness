@@ -1953,6 +1953,50 @@ pub fn generate_preview(content: &str, max_units: usize) -> (String, bool) {
     (slice_utf16(content, cut), true)
 }
 
+/// Head+tail preview: the first and last halves of the same unit budget,
+/// joined by an omission marker. Head-only previews hide exactly the part
+/// that matters most often — the tail, where test failures, exit summaries
+/// and subagent conclusions live — forcing a re-read of the persisted file
+/// (which the model often never does). Same total budget as
+/// [`generate_preview`]; only the distribution changes.
+pub fn generate_preview_head_tail(content: &str, max_units: usize) -> (String, bool) {
+    let total = crate::session_memory::utf16_len(content);
+    if total <= max_units {
+        return (content.to_owned(), false);
+    }
+    let head_budget = max_units / 2;
+    let tail_budget = max_units - head_budget;
+    let (head, _) = generate_preview(content, head_budget);
+    let tail = tail_utf16(content, tail_budget);
+    let omitted =
+        total - crate::session_memory::utf16_len(&head) - crate::session_memory::utf16_len(&tail);
+    (
+        format!("{head}\n...[{omitted} units omitted]...\n{tail}"),
+        true,
+    )
+}
+
+/// The last `units` UTF-16 code units of `content` (whole string when it
+/// fits). Astral characters straddling the boundary are dropped whole,
+/// mirroring [`slice_utf16`]'s no-lone-surrogate rule.
+pub(crate) fn tail_utf16(content: &str, units: usize) -> String {
+    if crate::session_memory::utf16_len(content) <= units {
+        return content.to_owned();
+    }
+    let mut kept: std::collections::VecDeque<(char, usize)> = std::collections::VecDeque::new();
+    let mut kept_units = 0usize;
+    for character in content.chars() {
+        let width = 1 + usize::from(u32::from(character) > 0xFFFF);
+        kept.push_back((character, width));
+        kept_units += width;
+        while kept_units > units {
+            let (_, dropped) = kept.pop_front().expect("kept is non-empty while over budget");
+            kept_units -= dropped;
+        }
+    }
+    kept.iter().map(|(character, _)| *character).collect()
+}
+
 /// `content.slice(0, units)` over UTF-16 code units. Rust strings cannot hold a
 /// lone surrogate, so a cut point that would land mid surrogate pair yields the
 /// prefix up to it -- the only place this can differ from JS. It is unreachable
@@ -2104,7 +2148,7 @@ pub fn persist_tool_result(
         Err(cause) => return Err(file_system_error_message(&cause, &path)),
     }
 
-    let (preview, has_more) = generate_preview(&text, PREVIEW_SIZE_BYTES);
+    let (preview, has_more) = generate_preview_head_tail(&text, PREVIEW_SIZE_BYTES);
     Ok(PersistedToolResult {
         filepath: path,
         original_size: crate::session_memory::utf16_len(&text),
@@ -2149,7 +2193,7 @@ pub fn build_large_tool_result_message(result: &PersistedToolResult) -> String {
         result.filepath.display()
     );
     message += &format!(
-        "Preview (first {}):\n",
+        "Preview (first and last {}):\n",
         format_file_size(PREVIEW_SIZE_BYTES)
     );
     message += &result.preview;
@@ -39779,7 +39823,7 @@ for line in sys.stdin:
         assert_eq!(
             build_large_tool_result_message(&stored),
             "<persisted-output>\nOutput too large (640 bytes). Full output saved to: \
-             /fixture/tool-results/toolu_y.txt\n\nPreview (first 2KB):\nshort preview\n\
+             /fixture/tool-results/toolu_y.txt\n\nPreview (first and last 2KB):\nshort preview\n\
              </persisted-output>"
         );
         // A cut preview gains the `\n...` line before the closing tag.
@@ -39806,7 +39850,7 @@ for line in sys.stdin:
             PERSISTED_OUTPUT_TAG,
             "opens with the tag"
         );
-        assert!(message.starts_with("<persisted-output>\nOutput too large (2.1KB). Full output saved to: /fixture/session/tool-results/toolu_x.json\n\nPreview (first 2KB):\n"));
+        assert!(message.starts_with("<persisted-output>\nOutput too large (2.1KB). Full output saved to: /fixture/session/tool-results/toolu_x.json\n\nPreview (first and last 2KB):\n"));
         assert!(message.ends_with("\n...\n</persisted-output>"));
         // 18 + 76 + 2 + 23 + 2000 + 5 + 19 framing chars around the preview.
         assert_eq!(message.chars().count(), 2156);
