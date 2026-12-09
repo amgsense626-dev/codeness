@@ -159,6 +159,7 @@ pub(crate) use background_tasks::EphemeralAgentSession;
 #[allow(unused_imports)]
 pub use background_tasks::{
     BackgroundTasks, RunningTask, TASK_OUTPUT_TOOL_NAME, TASK_STOP_TOOL_NAME,
+    TerminalTaskNotification, shell_task_notification_message,
 };
 pub use bash_prompt::set_session_model;
 #[allow(unused_imports)]
@@ -841,7 +842,6 @@ fn powershell_read_only_auto_allow_with_parsed(
 /// one turn. It is *not* in [`is_parallel_batchable`], because a run mutates
 /// this executor (the background-task registry, the roster memo) and a fork's
 /// child handle could not be reaped by the owner.
-#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_concurrency_safe(name: &str) -> bool {
     let name = canonical_tool_name(name);
     matches!(
@@ -870,6 +870,25 @@ pub fn is_concurrency_safe(name: &str) -> bool {
             | crate::mcp::LIST_MCP_RESOURCES_TOOL_NAME
             | crate::mcp::READ_MCP_RESOURCE_TOOL_NAME
     )
+}
+
+/// Input-aware concurrency safety for the streaming executor's scheduling:
+/// the legacy declaration ([`is_concurrency_safe`]) minus the mutating
+/// task-list writers this port keeps sequential (they allocate ids and
+/// rewrite shared on-disk state under caller-ordered locks, and a
+/// read-back must never observe a half-applied write), and minus a
+/// `Config` write (`value` present). This widens *scheduling* overlap
+/// (Agent fan-out, LSP, ToolSearch, task/MCP reads) without touching
+/// fork-execution safety, which stays gated by [`is_parallel_batchable`].
+pub fn is_concurrency_safe_call(name: &str, input: &Value) -> bool {
+    if !is_concurrency_safe(name) {
+        return false;
+    }
+    match canonical_tool_name(name) {
+        "TaskCreate" | "TaskUpdate" | "TaskStop" => false,
+        "Config" => input.get("value").is_none(),
+        _ => true,
+    }
 }
 
 // ============================================================================

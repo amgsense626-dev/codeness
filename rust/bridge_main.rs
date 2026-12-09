@@ -648,6 +648,34 @@ impl Sleeper for TokioSleeper {
     }
 }
 
+/// Sleep via `sleeper`, but wake early when `should_stop` fires.
+///
+/// The host loop polls `should_stop` once per iteration, which is useless
+/// while parked in the 600s at-capacity sleep: Ctrl-C (whose handler only
+/// sets the flag) was ignored for up to ten minutes. Racing the sleep
+/// against a 250ms stop poll keeps the injected `Sleeper` as the only
+/// recording of the requested duration (one call, full `ms`) while real
+/// time wakes within one poll slice of the flag being set. Dropping the
+/// losing sleep future cancels its timer.
+pub(crate) async fn sleep_unless_stopped<S, F>(sleeper: &S, ms: f64, should_stop: &F)
+where
+    S: Sleeper + ?Sized,
+    F: Fn() -> bool,
+{
+    if ms <= 0.0 {
+        return;
+    }
+    let stop_poll = Box::pin(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if should_stop() {
+                return;
+            }
+        }
+    });
+    let _ = futures_util::future::select(sleeper.sleep(ms), stop_poll).await;
+}
+
 /// Random-source seam for [`add_jitter`]. Tests use [`FixedJitter`].
 pub trait Jitter: Send + Sync {
     fn apply(&self, ms: f64) -> f64;
@@ -1675,9 +1703,12 @@ pub async fn run_bridge_host(
                     return Err(error);
                 }
                 logger.log_error(&format!("Poll failed: {}", error.message()));
-                sleeper
-                    .sleep(poll_config.multisession_poll_interval_ms_not_at_capacity as f64)
-                    .await;
+                sleep_unless_stopped(
+                    sleeper,
+                    poll_config.multisession_poll_interval_ms_not_at_capacity as f64,
+                    &should_stop,
+                )
+                .await;
                 continue;
             }
         };
@@ -1708,7 +1739,7 @@ pub async fn run_bridge_host(
                 .await?;
             }
             PollDecision::Sleep { ms } => {
-                sleeper.sleep(ms as f64).await;
+                sleep_unless_stopped(sleeper, ms as f64, &should_stop).await;
             }
             PollDecision::HeartbeatLoop {
                 heartbeat_interval_ms,
@@ -1723,7 +1754,7 @@ pub async fn run_bridge_host(
                         let _ = client.heartbeat_work(&environment_id, work_id, token).await;
                     }
                 }
-                sleeper.sleep(heartbeat_interval_ms as f64).await;
+                sleep_unless_stopped(sleeper, heartbeat_interval_ms as f64, &should_stop).await;
             }
             PollDecision::NoDelay => {}
         }

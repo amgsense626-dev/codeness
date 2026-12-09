@@ -16,8 +16,8 @@ use std::{
 
 use ratatui::text::{Line, Span};
 
-const ENTER: &[u8] = b"\x1b[?1049h";
-const LEAVE: &[u8] = b"\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l";
+const ENTER: &[u8] = b"\x1b[?1049h\x1b[?1004h";
+const LEAVE: &[u8] = b"\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1004l\x1b[?1049l";
 
 fn slot() -> &'static Mutex<Option<Viewport>> {
     static SLOT: OnceLock<Mutex<Option<Viewport>>> = OnceLock::new();
@@ -822,6 +822,26 @@ impl Viewport {
             })
             .collect();
         if changed.is_empty() && previous.is_some_and(|painted| painted.caret == caret) {
+            // Nothing to repaint, but the caret is re-asserted EVERY frame:
+            // other painters (LiveBand, modals, the inline renderer) and
+            // terminal focus changes can move or hide it behind this
+            // painter's back, and the previous early return assumed the
+            // terminal still showed exactly what this cache last wrote —
+            // the root of the duplicate/stale-caret reports. The sequence
+            // is a handful of bytes, so the tick cost is negligible.
+            let mut frame = Vec::new();
+            frame.write_all(b"\x1b[?2026h")?;
+            match caret {
+                Some((column, row)) => {
+                    write!(frame, "\x1b[{};{}H\x1b[?25h", row + 1, column + 1)?;
+                }
+                None => frame.write_all(b"\x1b[?25l")?,
+            }
+            frame.write_all(b"\x1b[?2026l")?;
+            if let Err(error) = out.write_all(&frame).and_then(|()| out.flush()) {
+                self.painted = None;
+                return Err(error);
+            }
             return Ok(());
         }
         // Phase 3: the frame will be written, so the previous cache can be
@@ -842,12 +862,19 @@ impl Viewport {
         // Buffer everything before touching the native writer so styled cells
         // still reach it through one write_all and one flush.
         let mut frame = Vec::new();
+        // Synchronized output (?2026): the terminal buffers the whole frame
+        // and presents it atomically, so a repaint never shows a half-old /
+        // half-new screen (or a caret mid-jump). The inline renderer
+        // already relies on this mode on this host; unsupported terminals
+        // ignore the unknown private mode.
+        frame.write_all(b"\x1b[?2026h")?;
         if self.hyperlink_restore_pending {
             // A previous short write may have stopped between an OSC 8 open
             // and close. Reset before painting even a link-free replacement.
             frame.write_all(super::ink::hyperlink("").as_bytes())?;
         }
-        if !changed.is_empty() {
+        let changed_empty = changed.is_empty();
+        if !changed_empty {
             frame.write_all(b"\x1b[?25l\x1b[?7l")?;
             for (index, body) in changed {
                 write!(frame, "\x1b[{};1H", index + 1)?;
@@ -857,9 +884,13 @@ impl Viewport {
         }
         if let Some((column, row)) = caret {
             write!(frame, "\x1b[{};{}H\x1b[?25h", row + 1, column + 1)?;
-        } else if frame.is_empty() {
+        } else if changed_empty {
+            // No caret this frame and nothing was painted (the ?25l above
+            // only rides along with row writes): hide explicitly so a
+            // caret from the previous frame cannot linger.
             frame.write_all(b"\x1b[?25l")?;
         }
+        frame.write_all(b"\x1b[?2026l")?;
         self.hyperlink_restore_pending |= !self.overlay.links.is_empty();
         if let Err(error) = out.write_all(&frame).and_then(|()| out.flush()) {
             // A short write or failed flush may have changed any native row.

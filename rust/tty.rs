@@ -28159,6 +28159,14 @@ fn run_tui(
                         | InteractiveOutcome::Ignore => {}
                     }
                 }
+                ComposerDispatch::Terminal(Event::FocusGained) => {
+                    // The terminal was unfocused while other painters (or the
+                    // shell prompt itself) may have moved the cursor or
+                    // repainted rows; drop the cached frame so the next
+                    // repaint re-asserts every row and the caret instead of
+                    // trusting a stale picture of the screen.
+                    session_viewport::invalidate();
+                }
                 ComposerDispatch::Terminal(Event::Resize(width, height)) => {
                     // The host may have reflowed through an intermediate size
                     // even when the final dimensions match the last paint.

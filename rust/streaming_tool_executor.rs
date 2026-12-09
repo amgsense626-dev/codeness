@@ -105,7 +105,7 @@
 //! * Legacy's context modifiers are carried by `getUpdatedContext()`. The Rust
 //!   tool loop applies the one producer (a skill's `allowed-tools` grant) after
 //!   the result is yielded, so no modifier vector is tracked here.
-use crate::tools::{ToolCall, ToolResult, is_parallel_batchable};
+use crate::tools::{ToolCall, ToolResult, is_concurrency_safe_call, is_parallel_batchable};
 use crate::tty::ToolProgressState;
 use std::{
     collections::{HashMap, VecDeque},
@@ -294,6 +294,22 @@ impl ToolSpec {
         Self {
             known: true,
             concurrency_safe: is_parallel_batchable(name),
+            interrupt_behavior: InterruptBehavior::Block,
+        }
+    }
+
+    /// Like [`Self::known_call`] but deriving concurrency safety from the
+    /// input-aware legacy declaration ([`is_concurrency_safe_call`]):
+    /// Agent fan-out, LSP, ToolSearch, task reads and MCP resource reads
+    /// may overlap in the executor's scheduling instead of serializing
+    /// behind the 5-tool fork-safety allowlist. Actual fork execution
+    /// stays gated by `is_parallel_batchable` at the runner, so widening
+    /// the *scheduling* declaration cannot fork a tool whose execution
+    /// mutates the owner executor.
+    pub fn known_call_with_input(name: &str, input: &serde_json::Value) -> Self {
+        Self {
+            known: true,
+            concurrency_safe: is_concurrency_safe_call(name, input),
             interrupt_behavior: InterruptBehavior::Block,
         }
     }

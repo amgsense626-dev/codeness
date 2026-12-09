@@ -1356,7 +1356,48 @@ impl BackgroundTasks {
         result
     }
 
-    /// `applyTaskOffsetsAndEvictions` (`src/utils/task/framework.ts:213-249`):
+    /// Drain one notification per newly-terminal shell task.
+    ///
+    /// The tool descriptions promise "you will be notified when it
+    /// finishes — do not poll", but until now no producer existed for
+    /// `local_bash` tasks: they settled lazily inside `refresh_task` reads
+    /// and the model was never told. Agent tasks already notify through
+    /// the subagent runner's sink; this is the shell half. Each drained
+    /// task is marked `notified` under the same lock (exactly once), and
+    /// the next `generate_task_attachments` scan then evicts the record —
+    /// the notification already carries the output-file path the model is
+    /// told to Read. Agent tasks are skipped: their sink owns them.
+    pub fn drain_shell_notifications(&self) -> Vec<TerminalTaskNotification> {
+        let Ok(mut tasks) = self.lock() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for task in tasks.iter_mut() {
+            if task.task_type != "local_bash" || task.resume_pending || task.notified {
+                continue;
+            }
+            refresh_task(task);
+            if matches!(task.status.as_str(), "completed" | "failed" | "killed") {
+                task.notified = true;
+                out.push(TerminalTaskNotification {
+                    task_id: task.id.clone(),
+                    description: task.description.clone(),
+                    command: task.command.clone(),
+                    status: task.status.clone(),
+                    output_file: task
+                        .output_file
+                        .clone()
+                        .map(|path| path.to_string_lossy().into_owned()),
+                    exit_code: task.exit_code,
+                    error: task.error.clone(),
+                });
+            }
+        }
+        out
+    }
+
+    
+/// `applyTaskOffsetsAndEvictions` (`src/utils/task/framework.ts:213-249`):
     /// merge both patches against fresh state. An offset whose task stopped
     /// running during the disk read is dropped; an eviction re-checks
     /// terminal+notified and the `evictAfter` grace deadline before removing.
@@ -1455,6 +1496,53 @@ impl BackgroundTasks {
     }
 }
 
+/// One newly-terminal shell task's notification payload (see
+/// [`BackgroundTasks::drain_shell_notifications`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalTaskNotification {
+    pub task_id: String,
+    pub description: String,
+    pub command: String,
+    pub status: String,
+    pub output_file: Option<String>,
+    pub exit_code: Option<i32>,
+    pub error: Option<String>,
+}
+
+/// `<task-notification>` bytes for a shell task, in the same layout the
+/// agent producer uses (`task_notification_message` in the subagent
+/// runner): task-id, output-file, status, summary. The summary carries
+/// the exit code / error so the model learns the verdict from the
+/// notification itself instead of polling TaskOutput.
+pub fn shell_task_notification_message(notification: &TerminalTaskNotification) -> String {
+    let summary = match notification.status.as_str() {
+        "completed" => match notification.exit_code {
+            Some(code) => format!(
+                "Shell \"{}\" completed (exit code {code})",
+                notification.description
+            ),
+            None => format!("Shell \"{}\" completed", notification.description),
+        },
+        "failed" => format!(
+            "Shell \"{}\" failed: {}",
+            notification.description,
+            notification
+                .error
+                .as_deref()
+                .filter(|text| !text.is_empty())
+                .unwrap_or("Unknown error")
+        ),
+        "killed" => format!("Shell \"{}\" was stopped", notification.description),
+        other => format!("Shell \"{}\" {other}", notification.description),
+    };
+    format!(
+        "<task-notification>\n<task-id>{}</task-id>\n<output-file>{}</output-file>\n<status>{}</status>\n<summary>{}</summary>\n</task-notification>",
+        notification.task_id,
+        notification.output_file.as_deref().unwrap_or_default(),
+        notification.status,
+        summary
+    )
+}
 /// `tailFile` plus legacy `getTaskOutput`'s omission marker
 /// (`src/utils/task/diskOutput.ts:344-351`): when the 8 MiB window cannot cover
 /// the file, say how much earlier output was dropped. An unreadable file is

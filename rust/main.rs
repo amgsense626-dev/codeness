@@ -24460,6 +24460,15 @@ fn ask_rich(
         // (default 5), so a model that never produces valid output cannot spin
         // forever here.
         let mut turn_index: usize = 0;
+        // Verification gate state (per submitted prompt): set when a tool
+        // batch edits a file, cleared when a later batch verifies (Bash /
+        // PowerShell / LSP) after the last edit. At a tool-free finish with
+        // edits still unverified, ONE reminder round is injected so the
+        // model verifies before reporting done — prompt text alone proved
+        // unreliable, and the loop otherwise ends at the first tool-free
+        // reply even when nothing was ever checked after the edits.
+        let mut unverified_edits = false;
+        let mut verification_reminded = false;
         loop {
             if let Some(limit) = registry.max_turns {
                 if turn_index >= limit {
@@ -24766,7 +24775,7 @@ fn ask_rich(
                                 name.as_str() == tools::canonical_tool_name(&call.name)
                             });
                             let spec = if known {
-                                streaming_tool_executor::ToolSpec::known_call(&call.name)
+                                streaming_tool_executor::ToolSpec::known_call_with_input(&call.name, &call.input)
                             } else {
                                 streaming_tool_executor::ToolSpec::unknown()
                             };
@@ -25285,6 +25294,22 @@ fn ask_rich(
             // `maybe_run_session_memory` owns the gate and never fails a turn.
             maybe_run_session_memory(registry, state, &conversation, &turn);
             if turn.tool_calls.is_empty() {
+                // Verification gate: never finish a prompt on unverified
+                // edits without one explicit reminder round. Bounded by
+                // `verification_reminded` (and the loop's max-turns guard):
+                // if the model still finishes without verifying after the
+                // reminder, its answer stands and the gate stays silent.
+                if unverified_edits && !verification_reminded {
+                    verification_reminded = true;
+                    if registry.stream {
+                        tx.emit_turn(&turn, metadata.clone())?;
+                    }
+                    conversation.push(turn.assistant_message());
+                    conversation.push(RichMessage::meta_user(
+                        "You edited files this turn but have not verified the edits since the last change (no test run, build, or LSP diagnostics check followed them). Before reporting completion, verify: run the relevant tests/build for the touched code, or check diagnostics. If verification is impossible here, say so explicitly in your final answer.",
+                    ));
+                    continue;
+                }
                 if turn.status == TurnStatus::Completed {
                     continuation.finish(&mut turn);
                 }
@@ -25507,7 +25532,7 @@ fn ask_rich(
                         == tools::canonical_tool_name(&call.name)
                 });
                 let spec = if known {
-                    streaming_tool_executor::ToolSpec::known_call(&call.name)
+                    streaming_tool_executor::ToolSpec::known_call_with_input(&call.name, &call.input)
                 } else {
                     streaming_tool_executor::ToolSpec::unknown()
                 };
@@ -25724,6 +25749,35 @@ fn ask_rich(
                 is_meta: None,
             });
             let result_message_index = conversation.len() - 1;
+            // Verification-gate bookkeeping over this batch's real results,
+            // in execution order: an edit arms the gate, a later verify
+            // tool in the same or a following batch disarms it. Failed
+            // results neither arm nor disarm (an errored Edit changed
+            // nothing; an errored test run proved nothing).
+            for block in &conversation[result_message_index].content {
+                let api::ContentBlock::ToolResult(result) = block else {
+                    continue;
+                };
+                if result.is_error {
+                    continue;
+                }
+                let Some(call) = turn
+                    .tool_calls
+                    .iter()
+                    .find(|call| call.id == result.id)
+                else {
+                    continue;
+                };
+                match tools::canonical_tool_name(&call.name) {
+                    "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => {
+                        unverified_edits = true;
+                    }
+                    "Bash" | "PowerShell" | "LSP" => {
+                        unverified_edits = false;
+                    }
+                    _ => {}
+                }
+            }
             // Pair every side effect with its result before fallible enrichment
             // (lazy instruction loading, queued attachments, or hooks) can
             // return. The outer recovery path persists this completed prefix.
@@ -25781,6 +25835,20 @@ fn ask_rich(
                     conversation[result_message_index]
                         .content
                         .extend(attachments::attachment_content_blocks(attachment, &env));
+                }
+            }
+            // Shell-task completion notifications: drain newly-terminal
+            // background shell tasks into the queue so the tool
+            // descriptions' "you will be notified when it completes — do
+            // not poll" promise is backed by a real producer (agent tasks
+            // already notify through the subagent runner's sink). The
+            // between-rounds drain below folds them into this same turn.
+            if let Ok(background) = registry.local.background_tasks() {
+                for notification in background.drain_shell_notifications() {
+                    queue.enqueue_task_notification(
+                        &tools::shell_task_notification_message(&notification),
+                        None,
+                    );
                 }
             }
             // Between-rounds drain (`src/query.ts:1570-1645`): commands that
