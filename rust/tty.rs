@@ -43846,6 +43846,41 @@ mod owned_right_click_wiring_tests {
         assert_eq!(reads.get(),1);
     }
 
+    /// `top_surface` is the single precedence ladder both paste consumers
+    /// consult; pin its rungs so a future dialog field cannot silently
+    /// drift from `apply_inner`'s dispatch order.
+    #[test]
+    fn top_surface_follows_the_apply_inner_precedence_ladder() {
+        let (mut state, _reads) = state(Some("draft"));
+        assert_eq!(state.top_surface(), TopSurface::None);
+        assert!(state.right_click_text_focused());
+
+        state.global_search = Some(global_search::GlobalSearchState::new(
+            global_search::GlobalSearchOrigin::Hotkey,
+        ));
+        assert_eq!(state.top_surface(), TopSurface::SearchText);
+        assert!(!state.right_click_text_focused());
+
+        state.provider_manager = Some(provider_manager::ProviderManagerState::new(
+            crate::config::ProviderCatalog {
+                backend: crate::config::ProviderCatalogBackend::Native,
+                current_provider_id: None,
+                providers: Vec::new(),
+            },
+        ));
+        // Provider manager outranks the search surfaces below it.
+        assert_eq!(state.top_surface(), TopSurface::ProviderText(false));
+        assert!(!state.right_click_text_focused());
+
+        state.model_tier = Some(model_tier::ModelTierState::new("summary".into()));
+        assert_eq!(state.top_surface(), TopSurface::Modal);
+        state.model_tier = None;
+
+        state.add_dir = Some(add_dir::AddDirState::new(""));
+        assert_eq!(state.top_surface(), TopSurface::AddDir);
+        assert!(!state.right_click_text_focused());
+    }
+
     #[test]
     fn idle_owned_right_click_inserts_once_cleans_selection_and_requires_distinct_enter() {
         let now = Instant::now();
