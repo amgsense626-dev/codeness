@@ -3,7 +3,7 @@
     Build the local CodeNess release binary and install it for this checkout.
 
 .DESCRIPTION
-    Builds `target\release\codeness.exe` from this repository and copies it to
+    Builds the release binary from this repository and copies Cargo's reported executable to
     `E:\claudex\bin\codeness.exe`. The copy is staged beside the destination
     and moved into place, so a failed build never leaves a truncated binary.
 
@@ -23,8 +23,11 @@
     Write `claudex.cmd` in the destination directory as a forwarder.
 
 .PARAMETER NoBuild
-    Reuse an already-built `target\release\codeness.exe` instead of running
-    Cargo.
+    Reuse an already-built binary instead of running Cargo. Specify its exact
+    path with -SourceBinary, including a target triple directory when applicable.
+
+.PARAMETER SourceBinary
+    Explicit existing executable to install with -NoBuild. Must be below E:\claudex.
 
 .PARAMETER SkipVerify
     Skip running the copied binary with `--version`.
@@ -40,6 +43,7 @@ param(
     [string]$Destination = 'E:\claudex\bin',
     [switch]$Alias,
     [switch]$NoBuild,
+    [string]$SourceBinary,
     [switch]$SkipVerify
 )
 
@@ -76,6 +80,13 @@ function Resolve-UnderAllowedRoot {
 
 $Destination = Resolve-UnderAllowedRoot $Destination
 $RepoRoot = Resolve-UnderAllowedRoot $RepoRoot
+if ($NoBuild -and [string]::IsNullOrWhiteSpace($SourceBinary)) {
+    throw '-NoBuild requires -SourceBinary with the exact existing executable path; Cargo target configuration may place it in a target-triple directory.'
+}
+if (-not $NoBuild -and -not [string]::IsNullOrWhiteSpace($SourceBinary)) {
+    throw '-SourceBinary is supported only with -NoBuild.'
+}
+if ($NoBuild) { $SourceBinary = Resolve-UnderAllowedRoot $SourceBinary }
 
 $manifest = Join-Path $RepoRoot 'Cargo.toml'
 if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) {
@@ -135,7 +146,8 @@ try {
         if ($LASTEXITCODE -ne 0) {
             throw "cargo metadata failed with exit code $LASTEXITCODE"
         }
-        $reportedTarget = ($metadata | ConvertFrom-Json).target_directory
+        $metadataDocument = $metadata | ConvertFrom-Json
+        $reportedTarget = $metadataDocument.target_directory
         if (-not $reportedTarget) {
             throw 'cargo metadata did not report a target directory'
         }
@@ -145,20 +157,48 @@ try {
         }
 
         if (-not $NoBuild) {
+            $packages = @($metadataDocument.packages | Where-Object {
+                $_.name -eq 'codeness' -and [IO.Path]::GetFullPath($_.manifest_path) -eq $manifest
+            })
+            if ($packages.Count -ne 1) {
+                throw 'cargo metadata did not identify this checkout as exactly one codeness package'
+            }
+            $packageId = [string]$packages[0].id
+            if ([string]::IsNullOrWhiteSpace($packageId)) {
+                throw 'cargo metadata did not report the codeness package ID'
+            }
             Write-Host "Building release binary in $RepoRoot ..."
-            & cargo build --locked --release --bin codeness --manifest-path $manifest --target-dir $targetDirectory
+            $buildOutput = @(& cargo build --locked --release --bin codeness --manifest-path $manifest --target-dir $targetDirectory --message-format=json-render-diagnostics)
             if ($LASTEXITCODE -ne 0) {
                 throw "cargo build failed with exit code $LASTEXITCODE"
             }
+            $artifacts = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            foreach ($line in $buildOutput) {
+                try { $message = $line | ConvertFrom-Json -ErrorAction Stop }
+                catch { throw "cargo build returned invalid JSON output: $($_.Exception.Message)" }
+                if ($null -ne $message.PSObject.Properties['reason'] -and $message.reason -eq 'compiler-artifact' -and
+                    $message.package_id -eq $packageId -and $message.target.name -eq 'codeness' -and
+                    $message.target.kind -contains 'bin' -and $message.executable) {
+                    $candidate = Resolve-UnderAllowedRoot ([string]$message.executable)
+                    if (-not $candidate.StartsWith($targetDirectory.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
+                        throw "Cargo executable is outside the pinned target directory: $candidate"
+                    }
+                    $null = $artifacts.Add($candidate)
+                }
+            }
+            if ($artifacts.Count -ne 1) {
+                throw 'Cargo did not report exactly one executable artifact for this checkout codeness binary; refusing a stale release-path fallback.'
+            }
+            foreach ($artifact in $artifacts) { $SourceBinary = $artifact }
         }
     }
     finally {
         Pop-Location
     }
 
-    $source = Resolve-UnderAllowedRoot (Join-Path $targetDirectory 'release\codeness.exe')
+    $source = Resolve-UnderAllowedRoot $SourceBinary
     if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
-        throw "release binary is missing: $source (run without -NoBuild)"
+        throw "release binary is missing: $source"
     }
     $sourceInfo = Get-Item -LiteralPath $source
     if ($sourceInfo.Length -le 0) {

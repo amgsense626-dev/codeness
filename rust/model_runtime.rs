@@ -2471,7 +2471,7 @@ fn configured_effort(
         level(merged)
     }?;
     match value.as_str()? {
-        "none" | "low" | "medium" | "high" | "max" => Some(value),
+        "none" | "low" | "medium" | "high" | "xhigh" | "max" => Some(value),
         _ => None,
     }
 }
@@ -2482,7 +2482,7 @@ fn store_effort_level(user: &mut serde_json::Map<String, Value>, level: Option<&
             user.remove("effortLevel");
             user.insert(EFFORT_DISABLED.to_owned(), Value::Bool(true));
         }
-        Some(level @ ("low" | "medium" | "high" | "max")) => {
+        Some(level @ ("low" | "medium" | "high" | "xhigh" | "max")) => {
             user.remove(EFFORT_DISABLED);
             user.insert("effortLevel".to_owned(), json!(level));
         }
@@ -3551,7 +3551,7 @@ mod tests {
     }
 
     #[test]
-    fn effort_levels_persist_including_max() {
+    fn effort_levels_persist_including_max_and_xhigh() {
         let root = tempfile::tempdir().unwrap();
         let mut options = effort_options(&[]);
         let initial = settings(root.path(), "http://127.0.0.1:1", "shared");
@@ -3573,6 +3573,17 @@ mod tests {
 
         assert!(
             runtime
+                .set_effort_level(&mut options, Some("xhigh"))
+                .unwrap()
+        );
+        let stored: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(stored["effortLevel"], json!("xhigh"));
+        let restarted =
+            ModelRuntime::with_paths(&effort_options(&[]), &initial, paths.clone()).unwrap();
+        assert_eq!(restarted.app_effort_level().as_deref(), Some("xhigh"));
+
+        assert!(
+            runtime
                 .set_effort_level(&mut options, Some("none"))
                 .unwrap()
         );
@@ -3590,6 +3601,7 @@ mod tests {
     #[test]
     fn effort_env_and_values_follow_legacy_parse_int_prefix() {
         assert_eq!(parse_effort("MAX"), Some(json!("max")));
+        assert_eq!(parse_effort(" XHIGH "), Some(json!("xhigh")));
         assert_eq!(parse_effort("  None "), Some(json!("none")));
         assert_eq!(parse_effort("12abc"), Some(json!(12)));
         assert_eq!(parse_effort("  +3 "), Some(json!(3)));
@@ -3602,6 +3614,10 @@ mod tests {
             Some(EffortEnv::Level("12".into()))
         );
         assert_eq!(EffortEnv::parse("auto"), Some(EffortEnv::Auto));
+        assert_eq!(
+            EffortEnv::parse(" XHIGH "),
+            Some(EffortEnv::Level("xhigh".into()))
+        );
         assert_eq!(EffortEnv::parse("unset"), Some(EffortEnv::Auto));
         assert_eq!(EffortEnv::parse("bogus"), None);
     }

@@ -32,6 +32,7 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       semver: ${{ steps.version.outputs.semver }}
       asset: ${{ steps.version.outputs.asset }}
+      cli_version: ${{ steps.version.outputs.cli_version }}
 
     steps:
       - name: Checkout code
@@ -90,6 +91,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           choco install ripgrep --no-progress -y
           "CODENESS_RIPGREP_PATH=C:\ProgramData\chocolatey\bin\rg.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Test filtered source export and archive
+        shell: pwsh
+        run: |
+          $env:CODENESS_TEST_STORAGE_ROOT = Join-Path $env:RUNNER_TEMP 'codeness-source-tests'
+          New-Item -ItemType Directory -Force -Path $env:CODENESS_TEST_STORAGE_ROOT | Out-Null
+          python -m unittest discover -s tests -p 'test_*source.py' -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Clear host-injected Claude environment
         shell: pwsh
@@ -228,7 +237,9 @@ jobs:
       - name: Verify release metadata and asset name
         env:
           RELEASE_TAG: ${{ needs.verify.outputs.version }}
-        run: python scripts/verify-release.py --tag "$RELEASE_TAG" --expected-asset "$ASSET"
+        run: >-
+          python scripts/verify-release.py --tag "$RELEASE_TAG" --expected-asset "$ASSET"
+          --binary "target/${{ env.TARGET }}/release/codeness.exe"
 
       - name: Verify packaged launcher against release binary
         run: >-
@@ -243,29 +254,103 @@ jobs:
           cp "target/$TARGET/release/codeness.exe" "dist/$ASSET"
           cd dist
           "./$ASSET" --help > /dev/null
-          "./$ASSET" --version | grep -F "$SEMVER"
+          # Exact CLI display version was checked by verify-release.py above.
+          "./$ASSET" --version
           sha256sum --binary "$ASSET" > "$ASSET.sha256"
 
-      - name: Upload artifact
+  source:
+    name: Verify Published Source Archive
+    needs: verify
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      SOURCE_ASSET: codeness-source-${{ needs.verify.outputs.version }}.zip
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up Python for source export
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Cache Cargo downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-cargo-source-downloads-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Create the source archive to publish
+        shell: pwsh
+        run: |
+          $export = Join-Path $env:RUNNER_TEMP 'codeness-source-export'
+          $archive = Join-Path $env:GITHUB_WORKSPACE "artifacts/$env:SOURCE_ASSET"
+          python scripts/export-source.py $export --storage-root $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/archive-source.py $export $archive
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $digest = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText("$archive.sha256", "$digest *$env:SOURCE_ASSET`n", [Text.UTF8Encoding]::new($false))
+          "SOURCE_ARCHIVE_SHA256=$digest" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Extract the exact archive for a clean source build
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:GITHUB_WORKSPACE "artifacts/$env:SOURCE_ASSET"
+          $extracted = Join-Path $env:RUNNER_TEMP 'codeness-source-extracted'
+          Expand-Archive -LiteralPath $archive -DestinationPath $extracted
+          "SOURCE_ROOT=$(Join-Path $extracted 'codeness-source')" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CARGO_TARGET_DIR=$(Join-Path $env:RUNNER_TEMP 'codeness-source-target')" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build the extracted production-only source
+        working-directory: ${{ env.SOURCE_ROOT }}
+        run: cargo build --locked --release --all-features --bin codeness
+
+      - name: Smoke-test the extracted source binary
+        shell: pwsh
+        working-directory: ${{ env.SOURCE_ROOT }}
+        run: |
+          $binary = Join-Path $env:CARGO_TARGET_DIR 'release/codeness.exe'
+          & $binary --help > $null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python "$env:GITHUB_WORKSPACE/scripts/verify-release.py" --tag "${{ needs.verify.outputs.version }}" --binary $binary
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify the tested archive is unchanged
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:GITHUB_WORKSPACE "artifacts/$env:SOURCE_ASSET"
+          $digest = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($digest -ne $env:SOURCE_ARCHIVE_SHA256) {
+            throw 'The source archive changed after source verification.'
+          }
+
+      - name: Upload the verified source archive
         uses: actions/upload-artifact@v4
         with:
-          name: codeness-${{ env.TARGET }}
+          name: codeness-verified-source
           path: |
-            dist/${{ env.ASSET }}
-            dist/${{ env.ASSET }}.sha256
+            artifacts/${{ env.SOURCE_ASSET }}
+            artifacts/${{ env.SOURCE_ASSET }}.sha256
           if-no-files-found: error
           retention-days: 1
 
   package:
     name: Package Release
-    needs: [verify, build, test]
+    needs: [verify, build, test, source]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: write
     env:
-      ASSET: ${{ needs.verify.outputs.asset }}
       TAG: ${{ needs.verify.outputs.version }}
+      SOURCE_ASSET: codeness-source-${{ needs.verify.outputs.version }}.zip
 
     steps:
       - name: Checkout code
@@ -279,7 +364,7 @@ jobs:
           python-version: '3.12'
 
       - name: Verify release metadata before publishing
-        run: python scripts/verify-release.py --tag "$TAG" --expected-asset "$ASSET"
+        run: python scripts/verify-release.py --tag "$TAG"
 
       - name: Check existing release tag points to the built commit
         run: |
@@ -288,18 +373,18 @@ jobs:
             exit 1
           fi
 
-      - name: Download Windows artifact
+      - name: Download the verified source archive
         uses: actions/download-artifact@v4
         with:
-          name: codeness-x86_64-pc-windows-msvc
+          name: codeness-verified-source
           path: artifacts
 
       - name: Verify downloaded release assets
         shell: bash
         working-directory: artifacts
         run: |
-          test -s "$ASSET"
-          sha256sum --binary "$ASSET" | diff - "$ASSET.sha256"
+          test -s "$SOURCE_ASSET"
+          sha256sum --check "$SOURCE_ASSET.sha256"
 
       - name: Create release notes
         env:
@@ -313,21 +398,22 @@ jobs:
             git log -1 --oneline >> release-notes.md
           fi
 
-      - name: Publish verified Windows assets
+      - name: Publish verified source archive only
         env:
           GH_TOKEN: ${{ github.token }}
           SEMVER: ${{ needs.verify.outputs.semver }}
         run: |
           gh release create "$TAG" --target "$GITHUB_SHA" --title "Release $SEMVER" \
-            --notes-file release-notes.md "artifacts/$ASSET" "artifacts/$ASSET.sha256"
+          --notes-file release-notes.md \
+            "artifacts/$SOURCE_ASSET" "artifacts/$SOURCE_ASSET.sha256"
 
       - name: Create release summary
         run: |
           echo "# 🚀 Release ${{ needs.verify.outputs.version }} Published" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "Release artifacts:" >> $GITHUB_STEP_SUMMARY
-          echo "- $ASSET" >> "$GITHUB_STEP_SUMMARY"
-          echo "- $ASSET.sha256" >> "$GITHUB_STEP_SUMMARY"
+          echo "- codeness-source-$TAG.zip" >> "$GITHUB_STEP_SUMMARY"
+          echo "- codeness-source-$TAG.zip.sha256" >> "$GITHUB_STEP_SUMMARY"
 
   notify:
     name: Release Notification

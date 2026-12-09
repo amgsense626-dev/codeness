@@ -2301,6 +2301,10 @@ pub fn is_teleport_transcript_entry(entry: &Value) -> bool {
 
 fn block_from_json(block: &Value) -> Option<ContentBlock> {
     match block.get("type").and_then(Value::as_str)? {
+        "codeness_responses_reasoning" => Some(ContentBlock::ResponsesReasoning(
+            crate::api::ResponsesReasoningItem::from_storage(block)
+                .unwrap_or_else(|_| crate::api::ResponsesReasoningItem::unusable()),
+        )),
         "text" => Some(ContentBlock::Text(
             block.get("text").and_then(Value::as_str)?.to_string(),
         )),

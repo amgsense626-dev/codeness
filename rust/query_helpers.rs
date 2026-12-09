@@ -40,31 +40,66 @@ impl OutputContinuation {
 
     pub(crate) fn tool_message(&mut self, turn: &ProviderTurn) -> RichMessage {
         let mut message = turn.assistant_message();
+        if self.has_native_prefix() || turn.content.iter().any(|block| matches!(block, ContentBlock::ResponsesReasoning(_))) {
+            message.content.splice(0..0, self.take_ordered_prefix());
+            self.text = None;
+            return message;
+        }
+        let prefix: String = self.request_history.drain(..)
+            .filter(|message| message.role == "assistant")
+            .flat_map(|message| message.content)
+            .filter_map(|block| match block { ContentBlock::Text(text) => Some(text), _ => None })
+            .collect();
         if let Some(text) = &mut self.text {
             text.push_str(&turn.text());
             // Fold the real fragments into the call that completed them. The
             // synthetic resume prompts are local to the requests that needed them.
-            let prefix: String = self
-                .request_history
-                .drain(..)
-                .filter(|message| message.role == "assistant")
-                .flat_map(|message| message.content)
-                .filter_map(|block| match block {
-                    ContentBlock::Text(text) => Some(text),
-                    _ => None,
-                })
-                .collect();
             prepend_text(&mut message.content, prefix);
         }
         message
     }
 
     pub(crate) fn finish(&mut self, turn: &mut ProviderTurn) {
+        if self.has_native_prefix() || turn.content.iter().any(|block| matches!(block, ContentBlock::ResponsesReasoning(_))) {
+            turn.content.splice(0..0, self.take_ordered_prefix());
+            self.text = None;
+            return;
+        }
         if let Some(prefix) = self.text.take() {
             prepend_text(&mut turn.content, prefix);
         }
         self.request_history.clear();
     }
+
+    pub(crate) fn retain_native(&mut self, turn: &ProviderTurn) {
+        if turn.content.iter().any(|block| matches!(block, ContentBlock::ResponsesReasoning(_))) {
+            self.request_history.push(turn.assistant_message());
+        }
+    }
+
+    fn has_native_prefix(&self) -> bool {
+        self.request_history.iter().flat_map(|message| &message.content)
+            .any(|block| matches!(block, ContentBlock::ResponsesReasoning(_)))
+    }
+
+    fn take_ordered_prefix(&mut self) -> Vec<ContentBlock> {
+        self.request_history.drain(..).filter(|message| message.role == "assistant")
+            .flat_map(|message| message.content).collect()
+    }
+}
+
+/// A complete Anthropic native-only response retained with the exact internal
+/// recovery user message. Keep its response boundary and original block order;
+/// it must not be flattened into the next response's signed thinking sequence.
+pub(crate) fn is_anthropic_recovery_pair(message: &RichMessage, next: Option<&RichMessage>) -> bool {
+    message.role == "assistant"
+        && !message.content.is_empty()
+        && message.content.iter().all(|block| matches!(block,
+            ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. }
+        ))
+        && next.is_some_and(|next| next.role == "user" && next.is_meta == Some(true)
+            && matches!(next.content.as_slice(), [ContentBlock::Text(text)]
+                if text == CONTINUE_TASK_REQUEST || text == FINAL_ANSWER_REQUEST))
 }
 
 fn prepend_text(blocks: &mut Vec<ContentBlock>, mut prefix: String) {
@@ -92,10 +127,10 @@ fn has_visible_answer(turn: &ProviderTurn) -> bool {
 
 fn has_reasoning(turn: &ProviderTurn) -> bool {
     turn.content.iter().any(|block| match block {
-        ContentBlock::Reasoning(text) | ContentBlock::Thinking { thinking: text, .. } => {
-            !text.trim().is_empty()
-        }
+        ContentBlock::Reasoning(text) => !text.trim().is_empty(),
+        ContentBlock::Thinking { thinking, signature } => !thinking.trim().is_empty() || !signature.is_empty(),
         ContentBlock::RedactedThinking { data } => !data.is_empty(),
+        ContentBlock::ResponsesReasoning(_) => true,
         _ => false,
     }) || crate::tokens::ReportedOutputUsage::from_usage(turn.usage.as_ref())
         .reasoning
@@ -109,6 +144,9 @@ pub(crate) enum FinalAnswerRecovery {
     #[default]
     Available,
     Requested,
+    /// The recovery instruction is already in the rich conversation, following
+    /// a separate complete Anthropic response. Still apply Requested tool rules.
+    RequestedWithHistory,
     Used,
 }
 
@@ -119,7 +157,7 @@ impl FinalAnswerRecovery {
         options: &mut RichOptions,
         has_completed_tools: bool,
     ) {
-        if matches!(self, Self::Requested) {
+        if matches!(self, Self::Requested | Self::RequestedWithHistory) {
             // A tool receipt does not mean the task is finished: a model can
             // read a file, stop without text, and still owe the edit. Keep the
             // normal tool pool so this recovery can continue the task. The
@@ -147,12 +185,14 @@ impl FinalAnswerRecovery {
                 }
                 CONTINUE_TASK_REQUEST
             };
-            history.push(RichMessage::meta_user(instruction));
+            if matches!(self, Self::Requested) {
+                history.push(RichMessage::meta_user(instruction));
+            }
         }
     }
 
     pub(crate) fn allows_call(&self, name: &str, options: &RichOptions) -> bool {
-        !matches!(self, Self::Requested)
+        !matches!(self, Self::Requested | Self::RequestedWithHistory)
             || (options.tools.iter().any(|tool| tool.name == name)
                 && match options.tool_choice.as_deref() {
                     None | Some("auto" | "required") => true,
@@ -161,13 +201,35 @@ impl FinalAnswerRecovery {
                 })
     }
 
+    /// Commit only the complete native-only recovery exchange. Output-limit
+    /// fragments keep their existing continuation path; this method never
+    /// combines thinking blocks produced by distinct provider requests.
+    pub(crate) fn take_anthropic_recovery_history(
+        &mut self,
+        turn: &ProviderTurn,
+        options: &RichOptions,
+        has_completed_tools: bool,
+        continuation_pending: bool,
+    ) -> Option<Vec<RichMessage>> {
+        if !matches!(self, Self::Requested) || continuation_pending {
+            return None;
+        }
+        let mut history = vec![turn.assistant_message()];
+        self.prepare(&mut history, &mut options.clone(), has_completed_tools);
+        if !is_anthropic_recovery_pair(&history[0], history.get(1)) {
+            return None;
+        }
+        *self = Self::RequestedWithHistory;
+        Some(history)
+    }
+
     pub(crate) fn observe(
         &mut self,
         turn: &ProviderTurn,
         options: &RichOptions,
         continuation_pending: bool,
     ) -> anyhow::Result<bool> {
-        let requested = matches!(self, Self::Requested);
+        let requested = matches!(self, Self::Requested | Self::RequestedWithHistory);
         if turn
             .tool_calls
             .iter()
@@ -213,6 +275,114 @@ pub fn is_result_successful(turn: &ProviderTurn) -> bool {
 mod tests {
     use super::*;
     use crate::api::ContentBlock;
+
+    #[test]
+    fn native_reasoning_survives_cut_and_reasoning_only_recovery_exactly_once() {
+        let raw = serde_json::json!({"type":"reasoning","id":"rs-cut","summary":[],"encrypted_content":"opaque-cut"});
+        let native = ContentBlock::ResponsesReasoning(crate::api::ResponsesReasoningItem::received(&raw).unwrap());
+        let turn = completed(vec![native.clone()], Some("end_turn"));
+        assert!(!is_result_successful(&turn));
+        let mut recovery = FinalAnswerRecovery::default();
+        assert!(recovery.observe(&turn, &RichOptions::default(), false).unwrap());
+        let mut continuation = OutputContinuation::default();
+        continuation.retain_native(&turn);
+        let mut request = Vec::new();
+        continuation.append_to_request(&mut request);
+        assert_eq!(request.len(), 1);
+        let tools = completed(vec![ContentBlock::ToolUse(crate::tools::ToolCall { id: "call-cut".into(), name: "Read".into(), input: serde_json::json!({}) })], Some("tool_use"));
+        let stored = continuation.tool_message(&tools);
+        assert_eq!(stored.content[0], native);
+        let mut next = Vec::new();
+        continuation.append_to_request(&mut next);
+        assert!(next.is_empty());
+        let mut final_turn = completed(vec![ContentBlock::Text("done".into())], Some("end_turn"));
+        continuation.finish(&mut final_turn);
+        assert!(!final_turn.content.iter().any(|block| matches!(block, ContentBlock::ResponsesReasoning(_))));
+    }
+
+    #[test]
+    fn anthropic_reasoning_only_recovery_preserves_signed_and_redacted_blocks_once() {
+        let signed = ContentBlock::Thinking {
+            thinking: "plan the requested Read".into(),
+            signature: "sig-recovery-exact".into(),
+        };
+        let redacted = ContentBlock::RedactedThinking { data: "opaque-recovery-exact".into() };
+        let omitted = ContentBlock::Thinking { thinking: String::new(), signature: "sig-omitted".into() };
+        for prefix in [vec![signed.clone()], vec![redacted.clone()], vec![signed, redacted], vec![omitted]] {
+            for tool in [false, true] {
+                let turn = completed(prefix.clone(), Some("end_turn"));
+                let mut recovery = FinalAnswerRecovery::default();
+                let mut options = RichOptions::default();
+                assert!(recovery.observe(&turn, &options, false).unwrap());
+                let request = recovery.take_anthropic_recovery_history(&turn, &options, false, false).unwrap();
+                let mut additions = Vec::new();
+                let mut continuation = OutputContinuation::default();
+                continuation.append_to_request(&mut additions);
+                recovery.prepare(&mut additions, &mut options, false);
+                assert!(additions.is_empty(), "the instruction must not be appended twice");
+                let mut request = request;
+                recovery.prepare(&mut request, &mut options, false);
+                assert_eq!(request.len(), 2);
+                assert_eq!(request[0].role, "assistant");
+                assert_eq!(request[0].content, turn.content);
+                assert_eq!(request[1].is_meta, Some(true));
+                let suffix = if tool {
+                    ContentBlock::ToolUse(crate::tools::ToolCall {
+                        id: "call-after-thinking".into(), name: "Read".into(),
+                        input: serde_json::json!({"file_path":"note.txt"}),
+                    })
+                } else { ContentBlock::Text("Complete.".into()) };
+                let mut follow_up = completed(vec![suffix.clone()], Some(if tool { "tool_use" } else { "end_turn" }));
+                let actual = if tool {
+                    continuation.tool_message(&follow_up).content
+                } else {
+                    continuation.finish(&mut follow_up);
+                    continuation.finish(&mut follow_up);
+                    follow_up.content
+                };
+                assert_eq!(actual, vec![suffix]);
+                assert_eq!(request[0].content, prefix, "native response keeps its own boundary");
+                let mut next = Vec::new();
+                continuation.append_to_request(&mut next);
+                assert!(next.is_empty(), "native prefix must be consumed only once");
+            }
+        }
+    }
+
+    #[test]
+    fn native_cut_keeps_text_between_distinct_reasoning_items_in_order() {
+        let native = |id: &str| ContentBlock::ResponsesReasoning(crate::api::ResponsesReasoningItem::received(
+            &serde_json::json!({"type":"reasoning","id":id,"summary":[],"encrypted_content":format!("opaque-{id}")})
+        ).unwrap());
+        let first = native("rs-first");
+        let second = native("rs-second");
+        let mut continuation = OutputContinuation::default();
+        continuation.retain_cut(&completed(vec![first.clone(), ContentBlock::Text("prefix".into())], Some("max_tokens")), "resume");
+        let mut final_turn = completed(vec![second.clone(), ContentBlock::Text("suffix".into())], Some("end_turn"));
+        continuation.finish(&mut final_turn);
+        assert_eq!(final_turn.content, vec![first, ContentBlock::Text("prefix".into()), second, ContentBlock::Text("suffix".into())]);
+        assert_eq!(final_turn.text(), "prefixsuffix");
+    }
+
+    #[test]
+    fn text_only_cut_before_native_final_or_tool_keeps_original_item_order() {
+        let native = ContentBlock::ResponsesReasoning(crate::api::ResponsesReasoningItem::received(
+            &serde_json::json!({"type":"reasoning","id":"rs-new","summary":[],"encrypted_content":"opaque-new"})
+        ).unwrap());
+        for tool in [false,true] {
+            let mut continuation = OutputContinuation::default();
+            continuation.retain_cut(&completed(vec![ContentBlock::Text("prefix".into())], Some("max_tokens")), "resume");
+            let mut blocks = vec![native.clone(),ContentBlock::Text("suffix".into())];
+            if tool {
+                blocks.push(ContentBlock::ToolUse(crate::tools::ToolCall {id:"call-order".into(),name:"Read".into(),input:serde_json::json!({})}));
+            }
+            let mut turn = completed(blocks,Some(if tool {"tool_use"} else {"end_turn"}));
+            let output = if tool { continuation.tool_message(&turn).content } else {continuation.finish(&mut turn); turn.content};
+            assert!(matches!(&output[0],ContentBlock::Text(text) if text == "prefix"));
+            assert_eq!(output[1],native);
+            assert!(matches!(&output[2],ContentBlock::Text(text) if text == "suffix"));
+        }
+    }
 
     fn completed(content: Vec<ContentBlock>, stop_reason: Option<&str>) -> ProviderTurn {
         ProviderTurn {

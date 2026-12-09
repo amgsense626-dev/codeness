@@ -3111,12 +3111,15 @@ mod tests {
         let (_dir, tasks) = registry();
         let command = if cfg!(windows) {
             // One line now, a pause, one line later, then a longer pause so the
-            // task is still running while both scans happen.
-            "echo one & ping -n 2 127.0.0.1 > NUL & echo two & ping -n 4 127.0.0.1 > NUL"
+            // task is still running while both scans happen. Native timers do
+            // not depend on ping access or cmd's nested quote interpretation.
+            "Write-Output one; Start-Sleep -Milliseconds 1000; Write-Output two; Start-Sleep -Seconds 3"
         } else {
             "echo one; sleep 1; echo two; sleep 3"
         };
-        let (task, _path) = tasks.spawn_shell(command, "phased", &cwd(), false).unwrap();
+        let (task, _path) = tasks
+            .spawn_shell(command, "phased", &cwd(), cfg!(windows))
+            .unwrap();
 
         let wait_for = |marker: &str| {
             let deadline = Instant::now() + Duration::from_secs(30);

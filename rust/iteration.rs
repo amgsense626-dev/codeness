@@ -10,11 +10,14 @@
 //! caller-injected epoch clock; monotonic history is checked, not wall-clock truth.
 use anyhow::{Context, Result, ensure};
 use fs4::{FileExt, TryLockError};
+use parking_lot::{FairMutex, FairMutexGuard};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     fs::{self, File, OpenOptions},
     io::{ErrorKind, Read},
     path::{Path, PathBuf},
+    sync::{Arc, OnceLock, Weak},
     thread,
     time::{Duration, Instant},
 };
@@ -81,6 +84,28 @@ pub struct RunManifest {
 pub struct RunStore {
     home: PathBuf,
     run_id: String,
+    local_lock: Arc<FairMutex<()>>,
+}
+
+struct RunLock<'a> {
+    // Release the OS lock before admitting the next local waiter.
+    _file: File,
+    _local: FairMutexGuard<'a, ()>,
+}
+
+fn local_run_lock(path: &Path) -> Arc<FairMutex<()>> {
+    type RunLocks = HashMap<PathBuf, Weak<FairMutex<()>>>;
+    static LOCKS: OnceLock<parking_lot::Mutex<RunLocks>> = OnceLock::new();
+    let key = fs::canonicalize(path)
+        .unwrap_or_else(|_| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
+    let mut locks = LOCKS.get_or_init(Default::default).lock();
+    locks.retain(|_, lock| lock.strong_count() != 0);
+    if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(FairMutex::new(()));
+    locks.insert(key, Arc::downgrade(&lock));
+    lock
 }
 
 impl RunStore {
@@ -111,13 +136,11 @@ impl RunStore {
         let deadline_at_ms = now_ms
             .checked_add(duration_ms)
             .context("deadline overflow")?;
-        let store = Self {
-            home: config_home.into(),
-            run_id: run_id.to_owned(),
-        };
-        let dir = store.run_dir();
+        let home = config_home.into();
+        let dir = home.join("iteration").join("runs").join(run_id);
         fs::create_dir_all(&dir)
             .with_context(|| format!("create run directory {}", dir.display()))?;
+        let store = Self::handle(home, run_id);
         let _lock = store.lock(true)?;
         let path = store.state_path();
         ensure_absent(&path)?;
@@ -139,16 +162,14 @@ impl RunStore {
         };
         validate_state(&state)?;
         write_new(&path, &state)?;
+        drop(_lock);
         Ok(store)
     }
 
     /// Loads state without creating directories or rewriting data.
     pub fn load(config_home: impl Into<PathBuf>, run_id: &str) -> Result<RunManifest> {
         validate_run_id(run_id)?;
-        let store = Self {
-            home: config_home.into(),
-            run_id: run_id.to_owned(),
-        };
+        let store = Self::handle(config_home.into(), run_id);
         store.read()
     }
 
@@ -156,16 +177,22 @@ impl RunStore {
     /// deciding how to handle previously running work after a restart.
     pub fn open(config_home: impl Into<PathBuf>, run_id: &str) -> Result<Self> {
         validate_run_id(run_id)?;
-        let store = Self {
-            home: config_home.into(),
-            run_id: run_id.to_owned(),
-        };
+        let store = Self::handle(config_home.into(), run_id);
         store.read()?;
         Ok(store)
     }
 
     pub fn read(&self) -> Result<RunManifest> {
         read_state(&self.state_path(), &self.run_id)
+    }
+
+    fn handle(home: PathBuf, run_id: &str) -> Self {
+        let local_lock = local_run_lock(&home.join("iteration").join("runs").join(run_id));
+        Self {
+            home,
+            run_id: run_id.to_owned(),
+            local_lock,
+        }
     }
 
     pub fn pause(&self, now_ms: u64) -> Result<RunManifest> {
@@ -319,7 +346,15 @@ impl RunStore {
     fn state_path(&self) -> PathBuf {
         self.run_dir().join("state.json")
     }
-    fn lock(&self, create: bool) -> Result<File> {
+    fn lock(&self, create: bool) -> Result<RunLock<'_>> {
+        let start = Instant::now();
+        // OS try_lock polling lets one hot writer reacquire between every
+        // other thread's 10ms polls. FIFO local handoff prevents that starvation;
+        // independently opened handles for the same directory share this queue.
+        let local = self
+            .local_lock
+            .try_lock_for(LOCK_WAIT)
+            .context("lock iteration run (5s timeout)")?;
         let dir = self.run_dir();
         if create {
             fs::create_dir_all(&dir)?;
@@ -331,10 +366,14 @@ impl RunStore {
             .write(true)
             .open(&path)
             .with_context(|| format!("open run lock {}", path.display()))?;
-        let start = Instant::now();
         loop {
             match FileExt::try_lock(&file) {
-                Ok(()) => return Ok(file),
+                Ok(()) => {
+                    return Ok(RunLock {
+                        _file: file,
+                        _local: local,
+                    });
+                }
                 Err(TryLockError::WouldBlock) if start.elapsed() < LOCK_WAIT => {
                     thread::sleep(Duration::from_millis(10))
                 }
@@ -838,16 +877,22 @@ mod tests {
         let store = &winners[0];
         let joins: Vec<_> = (0..8)
             .map(|_| {
-                let store = store.clone();
-                thread::spawn(move || {
+                let store = RunStore::open(dir.path(), "run").unwrap();
+                thread::spawn(move || -> Result<()> {
                     for _ in 0..20 {
-                        store.record_usage(1001, 1).unwrap();
+                        store.record_usage(1001, 1)?;
                     }
+                    Ok(())
                 })
             })
             .collect();
-        for join in joins {
-            join.join().unwrap();
+        // Always join every worker before an assertion can drop the TempDir;
+        // otherwise the first failure deletes files still used by its siblings.
+        let outcomes: Vec<_> = joins.into_iter().map(|join| join.join()).collect();
+        for outcome in outcomes {
+            outcome
+                .expect("usage worker panicked")
+                .expect("usage update failed");
         }
         assert_eq!(store.read().unwrap().consumed_tokens, 160);
     }

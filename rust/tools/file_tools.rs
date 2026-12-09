@@ -1299,9 +1299,10 @@ fn read_lines(content: &str, offset: Option<usize>, limit: Option<usize>) -> Str
 ///
 /// The window the model asked for is bounded by its own `limit`; this is the
 /// safety net for a caller that asks for a huge `limit` from the top of a
-/// multi-gigabyte file. Eight MiB of text is far more than any single tool
-/// result is allowed to be, so the cap cannot truncate a legitimate window.
+/// multi-gigabyte file or a single line larger than the normal file ceiling.
+/// The returned window is still subject to the separate content-token limit.
 const MAX_RANGED_READ_BYTES: u64 = 8 * 1024 * 1024;
+const RANGED_READ_TRUNCATION_MARKER: &str = "\n\n[read stopped: the requested window exceeded the streamed-read byte budget; pass a smaller limit]";
 
 /// Serve `offset`/`limit` from a file larger than [`FILE_LIMIT_BYTES`] by
 /// streaming only the requested window.
@@ -1310,8 +1311,9 @@ const MAX_RANGED_READ_BYTES: u64 = 8 * 1024 * 1024;
 /// file (`read_utf8(&path, u64::MAX, ..)`) and then sliced the window out of the
 /// resulting `String`. That made a one-line peek at the head of a 3 GB log
 /// allocate 3 GB and, on a long agent session, OOM the process. This reads
-/// forward from the start, keeps the requested lines, and stops — so peak memory
-/// is one line plus the window.
+/// forward from the start, keeps at most the byte-budgeted window, and checks
+/// cancellation between fixed-size fragments, including while skipping lines.
+/// UTF-16 is incrementally transcoded through a fixed-size buffer.
 ///
 /// The snapshot is recorded as a PARTIAL VIEW: the stored text is not the whole
 /// file, so `Edit`/`Write` must not treat it as authorization to rewrite. That is
@@ -1325,28 +1327,20 @@ fn read_oversized_range(
     extension: &str,
     cancelled: &(impl Fn() -> bool + ?Sized),
 ) -> Result<String> {
-    use std::io::{BufRead, BufReader, Read, Seek};
+    use std::io::{BufReader, Read, Seek};
 
-    let start_line = offset.unwrap_or(1);
-    let line_offset = start_line.saturating_sub(1);
-    let want = limit.unwrap_or(usize::MAX);
     let file =
         fs::File::open(path).with_context(|| format!("could not read {}", path.display()))?;
     let mut reader = BufReader::new(file);
     // A UTF-16 file cannot be streamed line-by-line as UTF-8, so detect from the
-    // head and fall back to the whole-file decoder for those (they are rare and
-    // usually source files, not logs).
+    // head and transcode it incrementally before applying the same line logic.
     let mut head = [0u8; 2];
-    let read = reader.read(&mut head)?;
-    let utf16 = matches!(&head[..read], [0xFF, 0xFE] | [0xFE, 0xFF]);
-    if utf16 {
-        let bytes = fs::read(path).with_context(|| format!("could not read {}", path.display()))?;
-        let encoding = WorkspaceTextEncoding::detect(&bytes);
-        let content = encoding
-            .decode(&bytes)
-            .with_context(|| format!("Read requires {} text", encoding.label()))?;
-        return Ok(render_read_output(&content, offset, limit));
-    }
+    reader.read_exact(&mut head)?;
+    let utf16_little_endian = match &head {
+        [0xFF, 0xFE] => Some(true),
+        [0xFE, 0xFF] => Some(false),
+        _ => None,
+    };
     // The two-byte probe above CONSUMED those bytes from the stream. Rewind so
     // the first served line is whole: without this, line 1 was served starting
     // at byte 3 (its first two characters lost) and only re-aligned on the
@@ -1354,68 +1348,431 @@ fn read_oversized_range(
     // happened to be a UTF-16 BOM took the arm above and never reached here.
     reader.seek(std::io::SeekFrom::Start(0))?;
 
-    let mut collected: Vec<String> = Vec::new();
-    let mut budget = MAX_RANGED_READ_BYTES;
-    let mut line_no = 0usize;
+    let byte_budget = ranged_read_byte_budget(extension);
+    let output = if let Some(little_endian) = utf16_little_endian {
+        let mut decoded = BufReader::new(Utf16ToUtf8Reader::new(reader, little_endian));
+        stream_utf8_range(&mut decoded, offset, limit, byte_budget, cancelled)?
+    } else {
+        stream_utf8_range(&mut reader, offset, limit, byte_budget, cancelled)?
+    };
+    validate_content_tokens(&output, extension)?;
+    Ok(output)
+}
+
+struct Utf16ToUtf8Reader<R> {
+    reader: R,
+    little_endian: bool,
+    pending_byte: Option<u8>,
+    pending_high_surrogate: Option<u16>,
+    output: Vec<u8>,
+    output_offset: usize,
+    finished: bool,
+}
+
+impl<R> Utf16ToUtf8Reader<R> {
+    fn new(reader: R, little_endian: bool) -> Self {
+        Self {
+            reader,
+            little_endian,
+            pending_byte: None,
+            pending_high_surrogate: None,
+            output: Vec::with_capacity(8192 * 3),
+            output_offset: 0,
+            finished: false,
+        }
+    }
+
+    fn fill_output(&mut self) -> std::io::Result<()>
+    where
+        R: std::io::Read,
+    {
+        use std::io::Error;
+
+        self.output.clear();
+        self.output_offset = 0;
+        if self.finished {
+            return Ok(());
+        }
+        let mut bytes = [0u8; 8192];
+        let prefix = usize::from(self.pending_byte.is_some());
+        if let Some(byte) = self.pending_byte.take() {
+            bytes[0] = byte;
+        }
+        let read = self.reader.read(&mut bytes[prefix..])?;
+        if read == 0 {
+            self.finished = true;
+            if self.pending_high_surrogate.is_some() {
+                return Err(Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "stream did not contain valid UTF-16",
+                ));
+            }
+            if prefix != 0 {
+                return Err(Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "stream did not contain valid UTF-16",
+                ));
+            }
+            return Ok(());
+        }
+        let mut length = prefix + read;
+        if length % 2 != 0 {
+            self.pending_byte = Some(bytes[length - 1]);
+            length -= 1;
+        }
+        let mut index = 0;
+        while index < length {
+            let pair = [bytes[index], bytes[index + 1]];
+            let unit = if self.little_endian {
+                u16::from_le_bytes(pair)
+            } else {
+                u16::from_be_bytes(pair)
+            };
+            index += 2;
+            let character = if let Some(high) = self.pending_high_surrogate.take() {
+                if !(0xDC00..=0xDFFF).contains(&unit) {
+                    return Err(Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "stream did not contain valid UTF-16",
+                    ));
+                }
+                let scalar =
+                    0x10000 + ((u32::from(high) - 0xD800) << 10) + (u32::from(unit) - 0xDC00);
+                char::from_u32(scalar).expect("a valid surrogate pair is a Unicode scalar")
+            } else if (0xD800..=0xDBFF).contains(&unit) {
+                self.pending_high_surrogate = Some(unit);
+                continue;
+            } else if (0xDC00..=0xDFFF).contains(&unit) {
+                return Err(Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "stream did not contain valid UTF-16",
+                ));
+            } else {
+                char::from_u32(u32::from(unit)).expect("a non-surrogate UTF-16 unit is valid")
+            };
+            let mut encoded = [0u8; 4];
+            self.output
+                .extend_from_slice(character.encode_utf8(&mut encoded).as_bytes());
+        }
+        Ok(())
+    }
+}
+
+impl<R: std::io::Read> std::io::Read for Utf16ToUtf8Reader<R> {
+    fn read(&mut self, target: &mut [u8]) -> std::io::Result<usize> {
+        if target.is_empty() {
+            return Ok(0);
+        }
+        while self.output_offset == self.output.len() && !self.finished {
+            self.fill_output()?;
+        }
+        if self.output_offset == self.output.len() {
+            return Ok(0);
+        }
+        let count = target.len().min(self.output.len() - self.output_offset);
+        target[..count]
+            .copy_from_slice(&self.output[self.output_offset..self.output_offset + count]);
+        self.output_offset += count;
+        Ok(count)
+    }
+}
+
+fn ranged_read_byte_budget(extension: &str) -> u64 {
+    let max_output_bytes = image_read_max_tokens()
+        .saturating_mul(crate::attachments::bytes_per_token_for_file_type(extension));
+    max_output_bytes
+        .saturating_sub(RANGED_READ_TRUNCATION_MARKER.len() as u64)
+        .min(MAX_RANGED_READ_BYTES)
+}
+
+fn append_ranged_output(output: &mut Vec<u8>, bytes: &[u8], maximum: usize) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+
+    let required = output
+        .len()
+        .checked_add(bytes.len())
+        .filter(|required| *required <= maximum)
+        .ok_or_else(|| {
+            Error::new(
+                ErrorKind::InvalidData,
+                "ranged output exceeded its byte budget",
+            )
+        })?;
+    if required > output.capacity() {
+        output
+            .try_reserve_exact(required - output.len())
+            .map_err(|error| Error::new(ErrorKind::Other, error.to_string()))?;
+    }
+    output.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn append_ranged_line_prefix(
+    output: &mut Vec<u8>,
+    line_number: usize,
+    preceding_lines: usize,
+    maximum: usize,
+) -> std::io::Result<()> {
+    let mut digits = [0u8; usize::BITS as usize];
+    let mut value = line_number;
+    let mut start = digits.len();
+    loop {
+        start -= 1;
+        digits[start] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+
+    if preceding_lines > 0 {
+        append_ranged_output(output, b"\n", maximum)?;
+    }
+    append_ranged_output(output, &digits[start..], maximum)?;
+    append_ranged_output(output, b"\t", maximum)
+}
+
+fn ranged_line_number_width(mut line_number: usize) -> usize {
+    let mut width = 1;
+    while line_number >= 10 {
+        line_number /= 10;
+        width += 1;
+    }
+    width
+}
+
+fn validate_ranged_utf8_fragment(
+    mut fragment: &[u8],
+    pending: &mut [u8; 4],
+    pending_len: &mut usize,
+) -> std::io::Result<()> {
+    while *pending_len > 0 && !fragment.is_empty() {
+        pending[*pending_len] = fragment[0];
+        *pending_len += 1;
+        fragment = &fragment[1..];
+        match std::str::from_utf8(&pending[..*pending_len]) {
+            Ok(_) => *pending_len = 0,
+            Err(error) if error.error_len().is_some() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "stream did not contain valid UTF-8",
+                ));
+            }
+            Err(_) => {}
+        }
+    }
+    match std::str::from_utf8(fragment) {
+        Ok(_) => Ok(()),
+        Err(error) if error.error_len().is_none() => {
+            let incomplete = &fragment[error.valid_up_to()..];
+            pending[..incomplete.len()].copy_from_slice(incomplete);
+            *pending_len = incomplete.len();
+            Ok(())
+        }
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        )),
+    }
+}
+
+fn append_valid_ranged_utf8(
+    output: &mut Vec<u8>,
+    mut fragment: &[u8],
+    pending: &mut [u8; 4],
+    pending_len: &mut usize,
+    maximum: usize,
+) -> std::io::Result<()> {
+    while *pending_len > 0 && !fragment.is_empty() {
+        pending[*pending_len] = fragment[0];
+        *pending_len += 1;
+        fragment = &fragment[1..];
+        match std::str::from_utf8(&pending[..*pending_len]) {
+            Ok(_) => {
+                append_ranged_output(output, &pending[..*pending_len], maximum)?;
+                *pending_len = 0;
+            }
+            Err(error) if error.error_len().is_some() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "stream did not contain valid UTF-8",
+                ));
+            }
+            Err(_) => {}
+        }
+    }
+    match std::str::from_utf8(fragment) {
+        Ok(_) => append_ranged_output(output, fragment, maximum),
+        Err(error) if error.error_len().is_none() => {
+            append_ranged_output(output, &fragment[..error.valid_up_to()], maximum)?;
+            let incomplete = &fragment[error.valid_up_to()..];
+            pending[..incomplete.len()].copy_from_slice(incomplete);
+            *pending_len = incomplete.len();
+            Ok(())
+        }
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        )),
+    }
+}
+
+fn stream_utf8_range(
+    reader: &mut impl std::io::BufRead,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    mut budget: u64,
+    cancelled: &(impl Fn() -> bool + ?Sized),
+) -> Result<String> {
+    let start_line = offset.unwrap_or(1);
+    let line_offset = start_line.saturating_sub(1);
+    let want = limit.unwrap_or(usize::MAX);
+    let output_byte_limit = budget.saturating_add(RANGED_READ_TRUNCATION_MARKER.len() as u64);
+    let output_byte_limit = usize::try_from(output_byte_limit).unwrap_or(usize::MAX);
+    let mut output = Vec::new();
+    if output_byte_limit > 0 {
+        output.reserve_exact(output_byte_limit.min(8192));
+    }
+    let mut output_line_count = 0usize;
+    let mut line_no = 1usize;
     let mut saw_any = false;
     let mut truncated_by_budget = false;
-    let mut line = String::new();
-    loop {
-        if cancelled() {
-            bail!("tool execution cancelled");
+    let mut previous_line_ended_with_newline = false;
+    while output_line_count < want {
+        let selected = line_no > line_offset;
+        if selected {
+            let output_line_number = start_line.saturating_add(output_line_count);
+            let line_overhead = ranged_line_number_width(output_line_number)
+                + 1
+                + usize::from(output_line_count > 0);
+            if budget < line_overhead as u64 {
+                truncated_by_budget = true;
+                break;
+            }
+            budget -= line_overhead as u64;
         }
-        line.clear();
-        let bytes = reader.read_line(&mut line)?;
-        if bytes == 0 {
+        let mut pending_utf8 = [0u8; 4];
+        let mut pending_utf8_len = 0;
+        let mut saw_line_bytes = false;
+        let mut line_started = false;
+        let mut line_start = 0usize;
+        let mut eof = false;
+        loop {
+            if cancelled() {
+                bail!("tool execution cancelled");
+            }
+            let available = reader.fill_buf()?;
+            if available.is_empty() {
+                eof = true;
+                break;
+            }
+            let fragment = &available[..available.len().min(8192)];
+            let fragment_len = fragment
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map_or(fragment.len(), |index| index + 1);
+            let consumed = if selected {
+                budget.min(fragment_len as u64) as usize
+            } else {
+                fragment_len
+            };
+            if consumed == 0 {
+                truncated_by_budget = true;
+                break;
+            }
+            let fragment = &fragment[..consumed];
+            let ends_line = fragment.last() == Some(&b'\n');
+            if selected {
+                if !line_started {
+                    append_ranged_line_prefix(
+                        &mut output,
+                        start_line.saturating_add(output_line_count),
+                        output_line_count,
+                        output_byte_limit,
+                    )?;
+                    line_start = output.len();
+                    line_started = true;
+                }
+                append_valid_ranged_utf8(
+                    &mut output,
+                    fragment,
+                    &mut pending_utf8,
+                    &mut pending_utf8_len,
+                    output_byte_limit,
+                )?;
+            } else {
+                // Skipped lines still need the same UTF-8 validation as `read_line`.
+                validate_ranged_utf8_fragment(fragment, &mut pending_utf8, &mut pending_utf8_len)?;
+            }
+            previous_line_ended_with_newline = ends_line;
+            if selected {
+                budget -= consumed as u64;
+            }
+            reader.consume(consumed);
+            saw_any = true;
+            saw_line_bytes = true;
+            if ends_line {
+                break;
+            }
+        }
+        if pending_utf8_len > 0 {
+            if !truncated_by_budget {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "stream did not contain valid UTF-8",
+                )
+                .into());
+            }
+        }
+        if selected && saw_line_bytes {
+            if pending_utf8_len == 0 && output.last() == Some(&b'\n') {
+                output.pop();
+                if output.len() > line_start && output.last() == Some(&b'\r') {
+                    output.pop();
+                }
+            }
+            if line_no == 1 && output[line_start..].starts_with("\u{feff}".as_bytes()) {
+                output.drain(line_start..line_start + '\u{feff}'.len_utf8());
+            }
+            output_line_count += 1;
+        } else if eof && previous_line_ended_with_newline {
+            // `read_file_in_range_from_str` keeps the residual empty fragment
+            // after a trailing LF, so `a\n` has a second, blank line.
+            if selected {
+                append_ranged_line_prefix(
+                    &mut output,
+                    start_line.saturating_add(output_line_count),
+                    output_line_count,
+                    output_byte_limit,
+                )?;
+                output_line_count += 1;
+            }
+            previous_line_ended_with_newline = false;
+        }
+        if eof || truncated_by_budget {
             break;
         }
-        saw_any = true;
         line_no += 1;
-        if line_no <= line_offset {
-            continue;
-        }
-        if collected.len() >= want {
-            break;
-        }
-        budget = budget.saturating_sub(bytes as u64);
-        if budget == 0 {
-            truncated_by_budget = true;
-            break;
-        }
-        // `read_line` keeps the terminator; the numbered form legacy emits does
-        // not.
-        let mut text = line.trim_end_matches(['\n', '\r']).to_owned();
-        // A UTF-8 BOM is stripped by the whole-file reader (`read_file_in_range_from_str`)
-        // but survives a byte-level line stream. Strip it from the first line
-        // only when it actually starts the file, so a ranged read and a whole
-        // read of the same file number the first line identically.
-        if collected.is_empty() && line_offset == 0 {
-            text = text.trim_start_matches('\u{feff}').to_owned();
-        }
-        collected.push(text);
     }
 
     if !saw_any {
         return Ok(empty_read_warning(start_line, 0));
     }
-    if collected.is_empty() {
+    if output_line_count == 0 && !truncated_by_budget {
         // offset is past EOF. The exact total is unknown without reading the
         // whole file; say so rather than inventing a number.
         return Ok(format!(
             "<system-reminder>Warning: the file has fewer than {start_line} lines (it is too large to count them all).</system-reminder>"
         ));
     }
-    let mut output = collected
-        .iter()
-        .enumerate()
-        .map(|(index, text)| format!("{}\t{text}", start_line + index))
-        .collect::<Vec<_>>()
-        .join("\n");
     if truncated_by_budget {
-        output.push_str("\n\n[read stopped: the requested window exceeded the streamed-read byte budget; pass a smaller limit]");
+        append_ranged_output(
+            &mut output,
+            RANGED_READ_TRUNCATION_MARKER.as_bytes(),
+            output_byte_limit,
+        )?;
     }
-    validate_content_tokens(&output, extension)?;
-    Ok(output)
+    Ok(String::from_utf8(output)?)
 }
 
 /// The `<system-reminder>` stub legacy's Read mapper substitutes when the
@@ -2656,6 +3013,172 @@ mod tests {
             Some("1\t000000"),
             "the first line must not lose its head: {output}"
         );
+    }
+
+    #[test]
+    fn ranged_stream_keeps_a_bounded_prefix_of_an_oversized_line_without_newline() {
+        let input = vec![b'a'; MAX_RANGED_READ_BYTES as usize + 16];
+        let mut reader = std::io::Cursor::new(input);
+        let output = stream_utf8_range(
+            &mut reader,
+            Some(1),
+            Some(1),
+            MAX_RANGED_READ_BYTES,
+            &|| false,
+        )
+        .unwrap();
+
+        assert!(output.starts_with("1\t"));
+        assert!(output[2..].starts_with("aaaaaaaaaaaaaaaa"));
+        assert!(output.ends_with(RANGED_READ_TRUNCATION_MARKER));
+        assert_eq!(
+            output.len(),
+            MAX_RANGED_READ_BYTES as usize + RANGED_READ_TRUNCATION_MARKER.len()
+        );
+        assert!(!output.contains("fewer than 1 lines"));
+    }
+
+    #[test]
+    fn ranged_stream_many_empty_lines_stays_within_the_byte_budget() {
+        let budget = 256 * 1024;
+        let mut reader = std::io::Cursor::new(vec![b'\n'; 200_000]);
+        let output =
+            stream_utf8_range(&mut reader, Some(1), Some(200_001), budget, &|| false).unwrap();
+
+        assert!(output.starts_with("1\t\n2\t"));
+        assert!(output.ends_with(RANGED_READ_TRUNCATION_MARKER));
+        assert!(output.len() <= budget as usize + RANGED_READ_TRUNCATION_MARKER.len());
+        let body = output
+            .strip_suffix(RANGED_READ_TRUNCATION_MARKER)
+            .expect("the output must carry the truncation marker");
+        let lines = body.split('\n').collect::<Vec<_>>();
+        assert!(
+            lines.len() > 100,
+            "the test should exercise many short lines"
+        );
+        assert!(lines.len() < 200_001, "the byte budget must stop the range");
+        for (index, line) in lines.iter().enumerate() {
+            assert_eq!(*line, format!("{}\t", index + 1));
+        }
+    }
+
+    #[test]
+    fn oversized_single_line_read_stays_within_the_configured_token_limit() {
+        let _environment =
+            crate::env_guard::EnvGuard::set("CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS", "25000");
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("minified.txt");
+        fs::write(&path, vec![b'a'; MAX_RANGED_READ_BYTES as usize + 16]).unwrap();
+
+        let output = read_oversized_range(&path, Some(1), Some(1), "txt", &|| false).unwrap();
+
+        assert!(output.starts_with("1\t"), "{output}");
+        assert!(output.ends_with(RANGED_READ_TRUNCATION_MARKER), "{output}");
+        assert!(
+            crate::attachments::rough_token_count_for_file_type(&output, "txt")
+                <= DEFAULT_MAX_OUTPUT_TOKENS,
+            "the visible partial line must stay under the configured token limit"
+        );
+    }
+
+    #[test]
+    fn ranged_stream_preserves_first_line_bom_crlf_and_utf8_safe_truncation() {
+        let mut reader = std::io::Cursor::new("\u{feff}first\r\nsecond".as_bytes());
+        assert_eq!(
+            stream_utf8_range(&mut reader, Some(1), Some(1), 32, &|| false).unwrap(),
+            "1\tfirst"
+        );
+
+        let mut reader = std::io::Cursor::new("x€tail".as_bytes());
+        let output = stream_utf8_range(&mut reader, Some(1), Some(1), 5, &|| false).unwrap();
+        assert!(output.starts_with("1\tx"), "{output}");
+        assert!(output.ends_with(RANGED_READ_TRUNCATION_MARKER), "{output}");
+        assert!(
+            !output.contains('�'),
+            "truncation must not split a UTF-8 character"
+        );
+    }
+
+    #[test]
+    fn ranged_stream_keeps_the_final_empty_line_after_a_trailing_newline() {
+        let mut reader = std::io::Cursor::new(b"first\n");
+        assert_eq!(
+            stream_utf8_range(&mut reader, Some(1), Some(2), 64, &|| false).unwrap(),
+            "1\tfirst\n2\t"
+        );
+
+        let mut reader = std::io::Cursor::new(b"first\n");
+        assert_eq!(
+            stream_utf8_range(&mut reader, Some(2), Some(1), 64, &|| false).unwrap(),
+            "2\t"
+        );
+    }
+
+    #[test]
+    fn ranged_stream_removes_only_one_carriage_return_before_a_line_feed() {
+        let mut reader = std::io::Cursor::new(b"first\r\r\nsecond");
+        assert_eq!(
+            stream_utf8_range(&mut reader, Some(1), Some(2), 64, &|| false).unwrap(),
+            "1\tfirst\r\n2\tsecond"
+        );
+    }
+
+    #[test]
+    fn oversized_utf16_ranges_decode_incrementally_and_preserve_line_semantics() {
+        let text = format!(
+            "\u{feff}first\r\nsecond\r\n{}",
+            "discarded\n".repeat(20_000)
+        );
+        let bytes = text
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>();
+        let total_bytes = bytes.len() as u64;
+        let mut reader = std::io::Cursor::new(bytes);
+        let mut decoded = std::io::BufReader::new(Utf16ToUtf8Reader::new(&mut reader, true));
+        let output = stream_utf8_range(&mut decoded, Some(1), Some(2), 128, &|| false).unwrap();
+        drop(decoded);
+
+        assert_eq!(output, "1\tfirst\n2\tsecond");
+        assert!(
+            reader.position() < total_bytes / 10,
+            "a short range must not decode the whole UTF-16 file"
+        );
+    }
+
+    #[test]
+    fn utf16_stream_decoder_rejects_odd_bytes_and_unpaired_surrogates() {
+        let mut odd = std::io::Cursor::new(vec![0x41]);
+        let mut decoder = Utf16ToUtf8Reader::new(&mut odd, true);
+        let mut output = String::new();
+        assert!(std::io::Read::read_to_string(&mut decoder, &mut output).is_err());
+
+        let mut unpaired = std::io::Cursor::new(vec![0x00, 0xD8]);
+        let mut decoder = Utf16ToUtf8Reader::new(&mut unpaired, true);
+        let mut output = String::new();
+        assert!(std::io::Read::read_to_string(&mut decoder, &mut output).is_err());
+    }
+
+    #[test]
+    fn utf16_stream_decoder_keeps_surrogate_pairs_across_chunk_boundaries() {
+        let text = format!("{}🌍tail", "a".repeat(4095));
+        let little_endian = text
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>();
+        let mut decoder = Utf16ToUtf8Reader::new(std::io::Cursor::new(little_endian), true);
+        let mut output = String::new();
+        std::io::Read::read_to_string(&mut decoder, &mut output).unwrap();
+        assert_eq!(output, text);
+
+        let big_endian = text
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect::<Vec<_>>();
+        let mut decoder = Utf16ToUtf8Reader::new(std::io::Cursor::new(big_endian), false);
+        let mut output = String::new();
+        std::io::Read::read_to_string(&mut decoder, &mut output).unwrap();
+        assert_eq!(output, text);
     }
 
     #[test]

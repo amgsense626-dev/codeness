@@ -1893,6 +1893,7 @@ impl OutputWriter {
             .content
             .iter()
             .map(|block| match block {
+                ContentBlock::ResponsesReasoning(item) => Ok(item.public_block()),
                 ContentBlock::Text(text) => Ok(json!({"type": "text", "text": text})),
                 ContentBlock::Reasoning(thinking) => {
                     Ok(json!({"type": "thinking", "thinking": thinking}))

@@ -35,9 +35,10 @@ use std::{
 
 pub(crate) const STREAM_LIMIT: usize = 64 * 1024;
 pub(crate) const COMMAND_LIMIT: usize = 16 * 1024;
+pub(super) const INCOMPLETE_CAPTURE_NOTICE: &str = "[shell output capture incomplete]";
 /// `MAX_PERSISTED_SIZE` (`BashTool.tsx:733`, `PowerShellTool.tsx:596`): the
-/// source output file is truncated to this before it is linked/copied into
-/// `tool-results/`.
+/// prefix of the source output file copied into `tool-results/`. The source
+/// remains intact until a verified artifact can replace it.
 const MAX_PERSISTED_SIZE: u64 = 64 * 1024 * 1024;
 /// `BASH_MAX_OUTPUT_DEFAULT` / `BASH_MAX_OUTPUT_UPPER_LIMIT`
 /// (`src/utils/shell/outputLimits.ts:3-4`).
@@ -75,7 +76,7 @@ const LEGACY_DEFAULT_TIMEOUT_MS: u64 = 120_000;
 /// (`<config home>/tasks/<task list>`), and `main.rs` installs it once at
 /// registry open. `None` (unit tests, or a build with no task registry) keeps
 /// the previous fallback: the sink sits beside the final copy in
-/// `tool-results/`, where it is still removed in every arm.
+/// `tool-results/`. A failed model-facing copy retains the sink for recovery.
 static TASK_OUTPUT_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 /// Bind the directory foreground shell sinks are written into.
@@ -1799,41 +1800,150 @@ pub(crate) struct BoundedOutput {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub truncated: bool,
+    output_file: Option<OutputFileReport>,
 }
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct OutputFileReport {
+    observed_bytes: u64,
+    observed_exact: bool,
+    payload_bytes: u64,
+    capped: bool,
+    failure: Option<String>,
+}
+
+impl OutputFileReport {
+    fn is_complete(&self) -> bool {
+        self.observed_exact
+            && !self.capped
+            && self.failure.is_none()
+            && self.payload_bytes == self.observed_bytes
+    }
+
+    fn fail(&mut self, message: String) {
+        if self.failure.is_none() {
+            self.failure = Some(message);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct OutputSinkCreationError(String);
+
+impl std::fmt::Display for OutputSinkCreationError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for OutputSinkCreationError {}
 
 /// The on-disk side of a foreground shell capture (`TaskOutput`'s file mode,
 /// `src/utils/task/TaskOutput.ts:295-319`). Legacy gives the child a file
 /// descriptor; this port keeps the child on pipes (the Windows MSYS2 note in
 /// `background_tasks.rs:373-383`) and tees each chunk here instead.
-struct OutputSink {
-    file: fs::File,
-    written: u64,
-    capped: bool,
+struct OutputSink<Writer = fs::File> {
+    file: Writer,
+    report: OutputFileReport,
+    limit: u64,
 }
 
-impl OutputSink {
+impl<Writer: Write> OutputSink<Writer> {
+    fn new(file: Writer, limit: u64) -> Self {
+        Self {
+            file,
+            report: OutputFileReport {
+                observed_exact: true,
+                ..OutputFileReport::default()
+            },
+            limit,
+        }
+    }
+
     fn append(&mut self, bytes: &[u8]) {
-        if self.capped {
+        match self.report.observed_bytes.checked_add(bytes.len() as u64) {
+            Some(total) => self.report.observed_bytes = total,
+            None => {
+                self.report.observed_bytes = u64::MAX;
+                self.report.observed_exact = false;
+                self.report
+                    .fail("output capture byte counter overflowed".into());
+            }
+        }
+        if self.report.capped || self.report.failure.is_some() {
             return;
         }
-        let remaining = MAX_TASK_OUTPUT_BYTES.saturating_sub(self.written);
+        let remaining = self.limit.saturating_sub(self.report.payload_bytes);
         let allowed = remaining.min(bytes.len() as u64) as usize;
-        if allowed > 0 {
-            let _ = self.file.write_all(&bytes[..allowed]);
-            self.written += allowed as u64;
+        let mut offset = 0;
+        while offset < allowed {
+            match self.file.write(&bytes[offset..allowed]) {
+                Ok(0) => {
+                    self.report
+                        .fail("could not write output capture file: WriteZero".into());
+                    return;
+                }
+                Ok(written) => {
+                    offset += written;
+                    self.report.payload_bytes += written as u64;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error) => {
+                    self.report
+                        .fail(format!("could not write output capture file: {error}"));
+                    return;
+                }
+            }
         }
         if allowed < bytes.len() {
-            self.capped = true;
-            let _ = self.file.write_all(
-                format!("\n[output truncated: exceeded {} disk cap]\n", "5GB").as_bytes(),
-            );
+            self.report.capped = true;
+            let marker = if self.limit == MAX_TASK_OUTPUT_BYTES {
+                "\n[output truncated: exceeded 5GB disk cap]\n".to_owned()
+            } else {
+                format!(
+                    "\n[output truncated: exceeded {} byte disk cap]\n",
+                    self.limit
+                )
+            };
+            if let Err(error) = self.file.write_all(marker.as_bytes()) {
+                self.report
+                    .fail(format!("could not write output capture marker: {error}"));
+            }
+        }
+    }
+
+    fn finish(&mut self) {
+        if let Err(error) = self.file.flush() {
+            self.report
+                .fail(format!("could not flush output capture file: {error}"));
         }
     }
 }
 
-fn capture(
+fn create_output_sink(path: &Path) -> Result<OutputSink> {
+    let result = (|| -> std::io::Result<fs::File> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(path)
+    })();
+    result
+        .map(|file| OutputSink::new(file, MAX_TASK_OUTPUT_BYTES))
+        .map_err(|error| {
+            anyhow::Error::new(OutputSinkCreationError(format!(
+                "Command not started: could not create output capture file {}: {error}",
+                path.display()
+            )))
+        })
+}
+
+fn capture<Writer: Write + Send + 'static>(
     mut stream: impl Read + Send + 'static,
-    sink: Option<Arc<Mutex<OutputSink>>>,
+    sink: Option<Arc<Mutex<OutputSink<Writer>>>>,
     live: Option<Arc<Mutex<super::progress::LiveShellOutput>>>,
 ) -> Receiver<Result<(Vec<u8>, bool)>> {
     let (tx, rx) = mpsc::sync_channel(1);
@@ -1851,9 +1961,12 @@ fn capture(
                 content.extend_from_slice(&buffer[..size.min(remaining)]);
                 truncated |= size > remaining;
                 if let Some(sink) = &sink {
-                    if let Ok(mut sink) = sink.lock() {
-                        sink.append(&buffer[..size]);
-                    }
+                    let mut sink = sink.lock().unwrap_or_else(|poisoned| {
+                        let mut sink = poisoned.into_inner();
+                        sink.report.fail("output capture lock was poisoned".into());
+                        sink
+                    });
+                    sink.append(&buffer[..size]);
                 }
                 if let Some(live) = &live {
                     if let Ok(mut live) = live.lock() {
@@ -2021,14 +2134,40 @@ fn emit_shell_tick(
 }
 
 fn run_bounded_inner(
+    command: Command,
+    cancelled: &impl Fn() -> bool,
+    timeout: Duration,
+    output_path: Option<&Path>,
+    progress: Option<&mut dyn FnMut()>,
+    spec: Option<ShellProgressSpec>,
+) -> Result<BoundedOutput> {
+    run_bounded_inner_with_sink(
+        command,
+        cancelled,
+        timeout,
+        output_path,
+        progress,
+        spec,
+        create_output_sink,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_bounded_inner_with_sink(
     mut command: Command,
     cancelled: &impl Fn() -> bool,
     timeout: Duration,
     output_path: Option<&Path>,
     mut progress: Option<&mut dyn FnMut()>,
     spec: Option<ShellProgressSpec>,
+    open_sink: impl FnOnce(&Path) -> Result<OutputSink>,
 ) -> Result<BoundedOutput> {
     if cancelled() {
+        if output_path.is_some() {
+            return Err(anyhow::Error::new(OutputSinkCreationError(
+                "Command not started: tool execution cancelled".into(),
+            )));
+        }
         bail!("tool execution cancelled");
     }
     // Legacy's bash provider appends `< /dev/null` inside the eval'd command
@@ -2042,24 +2181,10 @@ fn run_bounded_inner(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let sink = output_path.and_then(|path| {
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(path)
-            .ok()
-            .map(|file| {
-                Arc::new(Mutex::new(OutputSink {
-                    file,
-                    written: 0,
-                    capped: false,
-                }))
-            })
-    });
+    let sink = output_path
+        .map(open_sink)
+        .transpose()?
+        .map(|sink| Arc::new(Mutex::new(sink)));
     let mut child = command
         .spawn()
         .with_context(|| format!("could not start tool process: {command:?}"))?;
@@ -2074,7 +2199,7 @@ fn run_bounded_inner(
     );
     let err = capture(
         child.stderr.take().context("missing child stderr")?,
-        sink,
+        sink.clone(),
         Some(Arc::clone(&live)),
     );
     let started = Instant::now();
@@ -2137,11 +2262,21 @@ fn run_bounded_inner(
     // Bound the pipe wait too, rather than hanging forever after try_wait succeeds.
     let (stdout, out_truncated) = receive_capture(out, started, timeout, cancelled)?;
     let (stderr, err_truncated) = receive_capture(err, started, timeout, cancelled)?;
+    let output_file = sink.map(|sink| {
+        let mut sink = sink.lock().unwrap_or_else(|poisoned| {
+            let mut sink = poisoned.into_inner();
+            sink.report.fail("output capture lock was poisoned".into());
+            sink
+        });
+        sink.finish();
+        sink.report.clone()
+    });
     Ok(BoundedOutput {
         status,
         stdout,
         stderr,
         truncated: out_truncated || err_truncated,
+        output_file,
     })
 }
 
@@ -2235,13 +2370,15 @@ fn build_child_with_environment(
         // hosted PowerShell can refuse to set the console encoding, and a
         // read-only console must not fail an otherwise valid command.
         let encoding = "try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch {}; try { $OutputEncoding = [Text.Encoding]::UTF8 } catch {}";
+        // Capture the user's status before successful encoding helpers can
+        // overwrite `$?`; otherwise a failing cmdlet is reported as success.
         let trailer = if let Some(path) = cwd_tracking_path {
             let output = path.to_string_lossy().replace('\'', "''");
             format!(
-                "\n; {encoding}\n; {status}\n; (Get-Location).Path | Out-File -FilePath '{output}' -Encoding utf8 -NoNewline\n; exit $_ec"
+                "\n; {status}\n; {encoding}\n; (Get-Location).Path | Out-File -FilePath '{output}' -Encoding utf8 -NoNewline\n; exit $_ec"
             )
         } else {
-            format!("\n; {encoding}\n; {status}\n; exit $_ec")
+            format!("\n; {status}\n; {encoding}\n; exit $_ec")
         };
         let prepared = format!("{command}{trailer}");
         return build_child(name, &prepared, sandboxed, wrapper);
@@ -2760,8 +2897,8 @@ fn run_prepared_shell(
     // `outputFileRedundant` -> `deleteOutputFile`). The sink is
     // `<task dir>/<task id>.output`; `sink_dir` is the live task directory when
     // `main.rs` installed one, and falls back to `tool-results/` only for a
-    // caller with no task registry. Either way it is removed in every arm; the
-    // model-facing copy is the `<task id>.txt` link made below.
+    // caller with no task registry. It is removed once redundant; if the
+    // model-facing `<task id>.txt` copy fails, the sink remains readable.
     let sink_dir = sink_dir.or(tool_results_dir);
     // Legacy generates the task id before the child starts and puts it on
     // every progress payload (`Shell.ts:285-286` → `BashTool.tsx:674`), so the
@@ -2797,8 +2934,24 @@ fn run_prepared_shell(
             if let Some(path) = tracking_path.as_deref() {
                 let _ = fs::remove_file(path);
             }
-            if let Some((_, path)) = output_file.as_ref() {
-                let _ = fs::remove_file(path);
+            if error.downcast_ref::<OutputSinkCreationError>().is_none() {
+                if let Some((_, path)) = output_file.as_ref() {
+                    let report = OutputFileReport {
+                        failure: Some(error.to_string()),
+                        ..OutputFileReport::default()
+                    };
+                    if let Ok(saved) = persist_foreground_capture(
+                        path,
+                        None,
+                        &report,
+                        &error.to_string(),
+                        None,
+                        MAX_PERSISTED_SIZE,
+                    ) {
+                        bail!("{}", saved.content);
+                    }
+                    let _ = fs::remove_file(path);
+                }
             }
             return Err(error);
         }
@@ -2911,6 +3064,11 @@ fn run_prepared_shell(
         powershell_tool_result(command, &stdout, &stderr, output.status.code())
     };
     let is_error = result.is_error;
+    let error_status_line = is_error
+        .then(|| result.content.lines().next())
+        .flatten()
+        .filter(|line| line.starts_with("Exit code "))
+        .map(str::to_owned);
     let mut content = result.content;
     if !is_error {
         if let Some(notice) = shell_reset_notice {
@@ -2926,47 +3084,59 @@ fn run_prepared_shell(
     }
     let mut persisted_output_path = None;
     let mut persisted_output_size = None;
-    if let (false, Some((task_id, source)), Some(directory)) =
-        (is_error, output_file.as_ref(), tool_results_dir)
+    let mut retain_output_file = false;
+    if let (Some((task_id, source)), Some(report)) =
+        (output_file.as_ref(), output.output_file.as_ref())
     {
-        // `BashTool.tsx:735-751` / `PowerShellTool.tsx:599-614`: the source
-        // file's size, not the in-memory prefix, decides. The in-memory
-        // `stdout` may be capped at 64 KiB, so the preview is re-read from the
-        // sink file; the file holds both streams in arrival order.
-        let file_size = fs::metadata(source).map(|meta| meta.len()).unwrap_or(0);
-        if file_size > max_output_length() as u64 {
-            if file_size > MAX_PERSISTED_SIZE {
-                if let Ok(file) = fs::OpenOptions::new().write(true).open(source) {
-                    let _ = file.set_len(MAX_PERSISTED_SIZE);
+        let file_size = fs::metadata(source).map(|meta| meta.len());
+        let verified_complete = report.is_complete()
+            && file_size
+                .as_ref()
+                .is_ok_and(|size| *size == report.payload_bytes);
+        if !verified_complete
+            || file_size
+                .as_ref()
+                .is_ok_and(|size| *size > max_output_length() as u64)
+        {
+            let destination =
+                tool_results_dir.map(|directory| directory.join(format!("{task_id}.txt")));
+            let recovery_status = output.status.code().map(|code| format!("Exit code {code}"));
+            let status_line = if !verified_complete
+                || file_size
+                    .as_ref()
+                    .is_ok_and(|size| *size > MAX_PERSISTED_SIZE)
+            {
+                recovery_status.as_deref()
+            } else {
+                error_status_line.as_deref()
+            };
+            match persist_foreground_capture(
+                source,
+                destination.as_deref(),
+                report,
+                &merge_streams(&stdout, &stderr),
+                status_line,
+                MAX_PERSISTED_SIZE,
+            ) {
+                Ok(saved) => {
+                    retain_output_file = saved.path == *source;
+                    content = saved.content;
+                    persisted_output_path = Some(saved.path);
+                    persisted_output_size = Some(saved.size);
                 }
-            }
-            let dest = directory.join(format!("{task_id}.txt"));
-            // Legacy tries `link` first and falls back to `copyFile`. A hard
-            // link keeps the source name as the second link; the source is
-            // removed below either way.
-            let linked =
-                fs::hard_link(source, &dest).is_ok() || fs::copy(source, &dest).map(|_| ()).is_ok();
-            if linked {
-                let prefix = read_output_prefix(source, max_output_length())
-                    .unwrap_or_else(|| stdout.to_string());
-                let trimmed = trim_shell_output(&prefix);
-                let (preview, has_more) =
-                    crate::mcp::generate_preview(&trimmed, crate::mcp::PREVIEW_SIZE_BYTES);
-                let persisted = crate::mcp::PersistedToolResult {
-                    filepath: dest.clone(),
-                    original_size: file_size as usize,
-                    is_json: false,
-                    preview,
-                    has_more,
-                };
-                content = crate::mcp::build_large_tool_result_message(&persisted);
-                persisted_output_path = Some(dest);
-                persisted_output_size = Some(file_size);
+                Err(error) => {
+                    retain_output_file = true;
+                    content = format!(
+                        "{INCOMPLETE_CAPTURE_NOTICE}\nCould not recover the output capture file: {error}\nOnly the bounded inline capture follows.\n\n{content}"
+                    );
+                }
             }
         }
     }
-    if let Some((_, path)) = output_file.as_ref() {
-        let _ = fs::remove_file(path);
+    if !retain_output_file {
+        if let Some((_, path)) = output_file.as_ref() {
+            let _ = fs::remove_file(path);
+        }
     }
     Ok(ForegroundShell {
         stdout: stdout.to_string(),
@@ -3414,9 +3584,170 @@ fn merge_streams(stdout: &str, stderr: &str) -> String {
     }
 }
 
-/// Read at most `limit` bytes from the beginning of the sink file. The
-/// success arm has already truncated it to [`MAX_PERSISTED_SIZE`], and the
-/// preview only needs [`max_output_length`].
+struct PersistedForegroundCapture {
+    path: PathBuf,
+    size: u64,
+    content: String,
+}
+
+fn copy_output_prefix(source: &Path, destination: &Path, limit: u64) -> std::io::Result<u64> {
+    let input = fs::File::open(source)?;
+    let expected = input.metadata()?.len().min(limit);
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if input.metadata()?.len() <= limit && fs::hard_link(source, destination).is_ok() {
+        let result = fs::File::open(destination).and_then(|file| {
+            let size = file.metadata()?.len();
+            if size != expected {
+                return Err(std::io::Error::other(
+                    "output capture changed during promotion",
+                ));
+            }
+            Ok(size)
+        });
+        if result.is_err() {
+            let _ = fs::remove_file(destination);
+        }
+        return result;
+    }
+    let mut output = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)?;
+    let result = (|| {
+        let copied = std::io::copy(&mut input.take(limit), &mut output)?;
+        output.flush()?;
+        if copied != expected || output.metadata()?.len() != expected {
+            return Err(std::io::Error::other(
+                "output capture changed during promotion",
+            ));
+        }
+        let readable = fs::File::open(destination)?;
+        if readable.metadata()?.len() != expected {
+            return Err(std::io::Error::other(
+                "output capture changed after promotion",
+            ));
+        }
+        Ok(copied)
+    })();
+    drop(output);
+    if result.is_err() {
+        let _ = fs::remove_file(destination);
+    }
+    result
+}
+
+fn persist_foreground_capture(
+    source: &Path,
+    destination: Option<&Path>,
+    report: &OutputFileReport,
+    inline_preview: &str,
+    error_status_line: Option<&str>,
+    limit: u64,
+) -> Result<PersistedForegroundCapture> {
+    let source_file = fs::File::open(source)
+        .with_context(|| format!("could not read captured output {}", source.display()))?;
+    let source_size = source_file.metadata()?.len();
+    let promoted = destination.and_then(|destination| {
+        copy_output_prefix(source, destination, limit)
+            .ok()
+            .map(|size| (destination.to_owned(), size))
+    });
+    let (saved, saved_size) = promoted.unwrap_or_else(|| (source.to_owned(), source_size));
+    let saved_file = fs::File::open(&saved)
+        .with_context(|| format!("could not read retained output {}", saved.display()))?;
+    if saved_file.metadata()?.len() != saved_size {
+        bail!("retained output changed after verification");
+    }
+    let complete_capture = report.is_complete() && source_size == report.payload_bytes;
+    let persistence_capped = saved_size < source_size;
+    let prefix = if complete_capture || inline_preview.is_empty() {
+        read_output_prefix(&saved, max_output_length())
+            .context("could not read retained output preview")?
+    } else {
+        inline_preview.to_owned()
+    };
+    let trimmed = trim_shell_output(&prefix);
+    let (preview, has_more) =
+        crate::mcp::generate_preview(&trimmed, crate::mcp::PREVIEW_SIZE_BYTES);
+    let mut content = if complete_capture && !persistence_capped {
+        crate::mcp::build_large_tool_result_message(&crate::mcp::PersistedToolResult {
+            filepath: saved.clone(),
+            original_size: saved_size as usize,
+            is_json: false,
+            preview,
+            has_more,
+        })
+    } else {
+        let mut reasons = Vec::new();
+        if let Some(failure) = &report.failure {
+            let (failure, more) = crate::mcp::generate_preview(failure, 512);
+            reasons.push(if more {
+                format!("{failure} (diagnostic shortened)")
+            } else {
+                failure
+            });
+        }
+        if report.capped {
+            reasons.push(format!(
+                "task output disk cap reached after {} payload bytes",
+                report.payload_bytes
+            ));
+        }
+        if report.observed_exact && source_size != report.payload_bytes && !report.capped {
+            reasons.push(
+                "captured file length differs from successfully written payload bytes".into(),
+            );
+        }
+        if persistence_capped {
+            reasons.push(format!("persistence cap retained first {saved_size} of {source_size} captured file bytes; remaining bytes were not persisted"));
+        }
+        if reasons.is_empty() {
+            reasons.push("the pipe capture did not complete".into());
+        }
+        let observed = if report.observed_exact {
+            report.observed_bytes.to_string()
+        } else {
+            format!("at least {}", report.observed_bytes.max(source_size))
+        };
+        if !complete_capture && !inline_preview.is_empty() {
+            format!(
+                "{INCOMPLETE_CAPTURE_NOTICE}\n{}\nObserved {observed} process-output bytes; retained artifact has {saved_size} bytes.\nPartial output saved to: {}\nThe bounded decoded inline capture below is separate from that partial file; it may omit later process output.\n\n{inline_preview}",
+                reasons.join("; "),
+                saved.display(),
+            )
+        } else {
+            format!(
+                "{}\n{INCOMPLETE_CAPTURE_NOTICE}\n{}\nObserved {observed} process-output bytes; retained artifact has {saved_size} bytes.\nPartial output saved to: {}\n\nPreview (retained file prefix):\n{preview}{}{}",
+                crate::mcp::PERSISTED_OUTPUT_TAG,
+                reasons.join("; "),
+                saved.display(),
+                if has_more { "\n...\n" } else { "\n" },
+                crate::mcp::PERSISTED_OUTPUT_CLOSING_TAG,
+            )
+        }
+    };
+    if let Some(exit_line) = error_status_line {
+        if let Some(tail) = content.strip_prefix(INCOMPLETE_CAPTURE_NOTICE) {
+            content = format!("{INCOMPLETE_CAPTURE_NOTICE}\n{exit_line}{tail}");
+        } else {
+            content = content.replacen(
+                crate::mcp::PERSISTED_OUTPUT_TAG,
+                &format!("{}\n{exit_line}", crate::mcp::PERSISTED_OUTPUT_TAG),
+                1,
+            );
+        }
+    }
+    Ok(PersistedForegroundCapture {
+        path: saved,
+        size: saved_size,
+        content,
+    })
+}
+
+/// Read at most `limit` bytes from the beginning of a retained output file.
+/// The preview only needs [`max_output_length`].
 fn read_output_prefix(path: &Path, limit: usize) -> Option<String> {
     let file = fs::File::open(path).ok()?;
     let mut bytes = Vec::new();
@@ -3965,12 +4296,381 @@ mod tests {
     use super::*;
     use crate::sandbox::Platform;
     use crate::tools::background_tasks::{is_terminal, stop};
+    use proptest::prelude::*;
     use serde_json::json;
 
     fn workspace() -> (tempfile::TempDir, Workspace) {
         let dir = crate::test_support::tempdir();
         let workspace = Workspace::new(dir.path(), &[]).unwrap();
         (dir, workspace)
+    }
+
+    struct FaultingWriter<Writer> {
+        inner: Writer,
+        remaining: usize,
+        maximum_write: usize,
+        interruptions: usize,
+        zero_on_failure: bool,
+        fail_flush: bool,
+    }
+
+    impl<Writer: Write> Write for FaultingWriter<Writer> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.interruptions > 0 {
+                self.interruptions -= 1;
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            if self.remaining == 0 {
+                return if self.zero_on_failure {
+                    Ok(0)
+                } else {
+                    Err(std::io::ErrorKind::StorageFull.into())
+                };
+            }
+            let allowed = bytes.len().min(self.remaining).min(self.maximum_write);
+            let written = self.inner.write(&bytes[..allowed])?;
+            self.remaining -= written;
+            Ok(written)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            if self.fail_flush {
+                Err(std::io::ErrorKind::StorageFull.into())
+            } else {
+                self.inner.flush()
+            }
+        }
+    }
+
+    fn faulting_writer<Writer>(inner: Writer, remaining: usize) -> FaultingWriter<Writer> {
+        FaultingWriter {
+            inner,
+            remaining,
+            maximum_write: 3,
+            interruptions: 0,
+            zero_on_failure: false,
+            fail_flush: false,
+        }
+    }
+
+    #[test]
+    fn output_sink_readonly_handle_records_failure_without_inventing_written_bytes() {
+        let directory = crate::test_support::tempdir();
+        let path = directory.path().join("readonly.output");
+        fs::write(&path, "").unwrap();
+        let mut sink = OutputSink::new(fs::File::open(&path).unwrap(), 100);
+        sink.append(b"first");
+        sink.append(b"second");
+        sink.finish();
+        assert_eq!(sink.report.observed_bytes, 11);
+        assert_eq!(sink.report.payload_bytes, 0);
+        assert!(sink.report.failure.as_deref().unwrap().contains("write"));
+        assert!(!sink.report.is_complete());
+        assert!(fs::read(path).unwrap().is_empty());
+    }
+
+    #[test]
+    fn output_sink_short_writes_interruptions_zero_and_flush_errors_are_visible() {
+        let mut writer = faulting_writer(Vec::new(), 4);
+        writer.interruptions = 2;
+        let mut sink = OutputSink::new(writer, 100);
+        sink.append(b"abcdef");
+        sink.append(b"later");
+        let first_failure = sink.report.failure.clone();
+        sink.file.fail_flush = true;
+        sink.finish();
+        assert_eq!(sink.file.inner, b"abcd");
+        assert_eq!(sink.report.payload_bytes, 4);
+        assert_eq!(sink.report.observed_bytes, 11);
+        assert_eq!(sink.report.failure, first_failure);
+        let mut writer = faulting_writer(Vec::new(), 0);
+        writer.zero_on_failure = true;
+        let mut zero = OutputSink::new(writer, 100);
+        zero.append(b"not written");
+        assert!(
+            zero.report
+                .failure
+                .as_deref()
+                .unwrap()
+                .contains("WriteZero")
+        );
+        assert_eq!(zero.report.payload_bytes, 0);
+        let mut writer = faulting_writer(Vec::new(), usize::MAX);
+        writer.fail_flush = true;
+        let mut flush = OutputSink::new(writer, 100);
+        flush.append(b"all bytes");
+        flush.finish();
+        assert_eq!(flush.file.inner, b"all bytes");
+        assert_eq!(flush.report.payload_bytes, 9);
+        assert!(flush.report.failure.as_deref().unwrap().contains("flush"));
+        assert!(!flush.report.is_complete());
+    }
+
+    #[test]
+    fn output_sink_failure_drains_both_streams_and_keeps_partial_output_readable() {
+        let (_directory, workspace) = workspace();
+        let source = workspace.root().join("partial.output");
+        let writer = faulting_writer(fs::File::create(&source).unwrap(), 12);
+        let sink = Arc::new(Mutex::new(OutputSink::new(writer, 100)));
+        let first = vec![b'a'; STREAM_LIMIT + 101];
+        let second = vec![b'b'; STREAM_LIMIT + 103];
+        let stdout = capture(
+            std::io::Cursor::new(first.clone()),
+            Some(sink.clone()),
+            None,
+        );
+        let stderr = capture(
+            std::io::Cursor::new(second.clone()),
+            Some(sink.clone()),
+            None,
+        );
+        let started = Instant::now();
+        let (stdout, out_truncated) =
+            receive_capture(stdout, started, Duration::from_secs(5), &|| false).unwrap();
+        let (stderr, err_truncated) =
+            receive_capture(stderr, started, Duration::from_secs(5), &|| false).unwrap();
+        let report = {
+            let mut sink = sink.lock().unwrap();
+            sink.finish();
+            sink.report.clone()
+        };
+        assert_eq!(stdout.len(), STREAM_LIMIT);
+        assert_eq!(stderr.len(), STREAM_LIMIT);
+        assert!(out_truncated && err_truncated);
+        assert_eq!(report.observed_bytes, (first.len() + second.len()) as u64);
+        assert_eq!(report.payload_bytes, 12);
+        let destination = workspace.root().join("nested/results/partial.txt");
+        let saved = persist_foreground_capture(
+            &source,
+            Some(&destination),
+            &report,
+            "memory prefix",
+            Some("Exit code 7"),
+            100,
+        )
+        .unwrap();
+        assert_eq!(saved.size, 12);
+        assert!(saved.content.starts_with(INCOMPLETE_CAPTURE_NOTICE));
+        assert!(saved.content.contains(INCOMPLETE_CAPTURE_NOTICE));
+        assert!(saved.content.contains("Exit code 7"));
+        assert!(!saved.content.contains("Full output saved"));
+        assert_eq!(fs::read(&saved.path).unwrap().len(), 12);
+        let mut tools = super::super::LocalTools::new(workspace.root()).unwrap();
+        let read = tools.execute(&super::super::ToolCall {
+            id: "partial-read".into(),
+            name: "Read".into(),
+            input: json!({"file_path": saved.path, "limit": 1}),
+        });
+        assert!(!read.is_error, "{}", read.content);
+        assert!(read.content.contains("aaaaaaaaaaaa") || read.content.contains("bbbbbbbbbbbb"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn output_sink_creation_failure_refuses_before_spawn_and_does_not_delete_collisions() {
+        let directory = crate::test_support::tempdir();
+        let blocker = directory.path().join("blocker");
+        let marker = directory.path().join("must-not-run.txt");
+        fs::write(&blocker, "keep me").unwrap();
+        for output in [blocker.clone(), blocker.join("capture.output")] {
+            let command = format!(
+                "[IO.File]::WriteAllText('{}', 'ran')",
+                marker.display().to_string().replace('\'', "''")
+            );
+            let child = build_child("PowerShell", &command, false, None).unwrap();
+            let error = match run_bounded_inner(
+                child,
+                &|| false,
+                Duration::from_secs(5),
+                Some(&output),
+                None,
+                None,
+            ) {
+                Ok(_) => panic!("sink creation must fail before spawn"),
+                Err(error) => error,
+            };
+            assert!(error.downcast_ref::<OutputSinkCreationError>().is_some());
+            assert!(error.to_string().starts_with("Command not started:"));
+            assert!(!marker.exists());
+            assert_eq!(fs::read_to_string(&blocker).unwrap(), "keep me");
+        }
+        let child = build_child("PowerShell", "exit 0", false, None).unwrap();
+        let error = run_bounded_inner_with_sink(
+            child,
+            &|| true,
+            Duration::from_secs(5),
+            Some(&blocker),
+            None,
+            None,
+            |_| -> Result<OutputSink> { panic!("cancelled command must not open the sink") },
+        );
+        assert!(
+            matches!(error, Err(error) if error.downcast_ref::<OutputSinkCreationError>().is_some())
+        );
+        assert_eq!(fs::read_to_string(&blocker).unwrap(), "keep me");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn output_sink_readonly_failure_preserves_real_exit_zero_and_seven() {
+        for exit_code in [0, 7] {
+            let directory = crate::test_support::tempdir();
+            let source = directory.path().join("readonly.output");
+            let script = format!(
+                "$bytes = [Text.Encoding]::ASCII.GetBytes(('x' * 8192)); $out = [Console]::OpenStandardOutput(); $err = [Console]::OpenStandardError(); 1..12 | ForEach-Object {{ $out.Write($bytes, 0, $bytes.Length); $err.Write($bytes, 0, $bytes.Length) }}; exit {exit_code}"
+            );
+            let child = build_child("PowerShell", &script, false, None).unwrap();
+            let output = run_bounded_inner_with_sink(
+                child,
+                &|| false,
+                Duration::from_secs(20),
+                Some(&source),
+                None,
+                None,
+                |path| {
+                    drop(
+                        fs::OpenOptions::new()
+                            .create_new(true)
+                            .write(true)
+                            .open(path)?,
+                    );
+                    Ok(OutputSink::new(
+                        fs::File::open(path)?,
+                        MAX_TASK_OUTPUT_BYTES,
+                    ))
+                },
+            )
+            .unwrap();
+            assert_eq!(output.status.code(), Some(exit_code));
+            assert_eq!(output.stdout.len(), STREAM_LIMIT);
+            assert_eq!(output.stderr.len(), STREAM_LIMIT);
+            let report = output.output_file.unwrap();
+            assert_eq!(report.observed_bytes, 2 * 12 * 8192);
+            assert_eq!(report.payload_bytes, 0);
+            assert!(!report.is_complete());
+            let exit_line = format!("Exit code {exit_code}");
+            let saved = persist_foreground_capture(
+                &source,
+                None,
+                &report,
+                "bounded inline prefix",
+                Some(&exit_line),
+                MAX_PERSISTED_SIZE,
+            )
+            .unwrap();
+            assert_eq!(saved.path, source);
+            assert!(saved.content.contains(INCOMPLETE_CAPTURE_NOTICE));
+            assert_eq!(saved.content.contains("Exit code 7"), exit_code == 7);
+            assert!(saved.content.contains(&exit_line));
+            assert!(!saved.content.contains("Full output saved"));
+            assert_eq!(fs::read(saved.path).unwrap().len(), 0);
+        }
+    }
+
+    #[test]
+    fn output_sink_failed_promotion_preserves_source_and_existing_destination() {
+        let directory = crate::test_support::tempdir();
+        let source = directory.path().join("source.output");
+        let destination = directory.path().join("already-there.txt");
+        fs::write(&source, "complete source tail").unwrap();
+        fs::write(&destination, "do not overwrite").unwrap();
+        assert!(copy_output_prefix(&source, &destination, 4).is_err());
+        assert_eq!(fs::read_to_string(&source).unwrap(), "complete source tail");
+        assert_eq!(
+            fs::read_to_string(&destination).unwrap(),
+            "do not overwrite"
+        );
+    }
+
+    #[test]
+    fn output_sink_cap_boundaries_distinguish_complete_and_partial_artifacts() {
+        assert_eq!(MAX_PERSISTED_SIZE, 64 * 1024 * 1024);
+        for length in [30, 31, 32] {
+            let payload = vec![b'x'; length];
+            let mut sink = OutputSink::new(Vec::new(), 31);
+            for byte in &payload {
+                sink.append(std::slice::from_ref(byte));
+            }
+            sink.finish();
+            assert_eq!(sink.report.observed_bytes, length as u64);
+            assert_eq!(sink.report.payload_bytes, length.min(31) as u64);
+            assert_eq!(sink.report.is_complete(), length <= 31);
+            let directory = crate::test_support::tempdir();
+            let source = directory.path().join("source.output");
+            let destination = directory.path().join("result.txt");
+            fs::write(&source, &payload).unwrap();
+            let report = OutputFileReport {
+                observed_bytes: length as u64,
+                observed_exact: true,
+                payload_bytes: length as u64,
+                ..OutputFileReport::default()
+            };
+            let saved = persist_foreground_capture(
+                &source,
+                Some(&destination),
+                &report,
+                "",
+                Some("Exit code 0"),
+                31,
+            )
+            .unwrap();
+            assert_eq!(saved.size, length.min(31) as u64);
+            assert_eq!(fs::read(&source).unwrap(), payload);
+            assert_eq!(saved.content.contains("Full output saved"), length <= 31);
+            if length == 32 {
+                assert!(saved.content.contains("first 31 of 32 captured file bytes"));
+                assert!(saved.content.contains("Exit code 0"));
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn output_sink_chunking_failure_and_cap_preserve_exact_counters(
+            payload in proptest::collection::vec(any::<u8>(), 0..512),
+            chunk in 1usize..65,
+            cap in 0u64..129,
+            failure_at in 0usize..161,
+        ) {
+            let writer = faulting_writer(Vec::new(), failure_at);
+            let mut sink = OutputSink::new(writer, cap);
+            for bytes in payload.chunks(chunk) {
+                sink.append(bytes);
+            }
+            sink.finish();
+            prop_assert_eq!(sink.report.observed_bytes, payload.len() as u64);
+            let retained = payload.len().min(cap as usize).min(failure_at);
+            prop_assert_eq!(sink.report.payload_bytes, retained as u64);
+            prop_assert_eq!(&sink.file.inner[..retained], &payload[..retained]);
+            prop_assert_eq!(sink.report.is_complete(), payload.len() as u64 <= cap && payload.len() <= failure_at);
+            prop_assert!(sink.report.payload_bytes <= sink.report.observed_bytes);
+        }
+
+        #[test]
+        fn output_sink_persistence_cap_never_truncates_the_only_source(
+            payload in proptest::collection::vec(1u8..=127, 0..256),
+            cap in 0u64..129,
+        ) {
+            let directory = crate::test_support::tempdir();
+            let source = directory.path().join("source.output");
+            let destination = directory.path().join("result.txt");
+            fs::write(&source, &payload).unwrap();
+            let report = OutputFileReport {
+                observed_bytes: payload.len() as u64,
+                observed_exact: true,
+                payload_bytes: payload.len() as u64,
+                ..OutputFileReport::default()
+            };
+            let saved = persist_foreground_capture(&source, Some(&destination), &report, "", None, cap).unwrap();
+            let retained = payload.len().min(cap as usize);
+            prop_assert_eq!(saved.size, retained as u64);
+            prop_assert_eq!(fs::read(&saved.path).unwrap(), payload[..retained].to_vec());
+            prop_assert_eq!(fs::read(&source).unwrap(), payload.clone());
+            prop_assert_eq!(saved.content.contains("Full output saved"), payload.len() as u64 <= cap);
+            prop_assert_eq!(saved.content.contains(INCOMPLETE_CAPTURE_NOTICE), payload.len() as u64 > cap);
+        }
     }
 
     #[test]
@@ -5335,6 +6035,49 @@ child.wait()"#;
             no_session.is_none_or(|text| !text.contains("FOO=bar")),
             "an unknown session id must not scan any session directory"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_child_status_survives_encoding_and_cwd_trailers() {
+        let (dir, _) = workspace();
+        let cwd_file = dir.path().join("captured-cwd.txt");
+        for track_cwd in [false, true] {
+            for (command, expected) in [
+                (
+                    "Get-Item -LiteralPath './codeness-missing-status-probe' -ErrorAction Continue",
+                    1,
+                ),
+                ("Write-Output 'status-ok'", 0),
+                ("cmd /D /C exit 7", 7),
+            ] {
+                let mut child = build_child_with_environment(
+                    "PowerShell",
+                    command,
+                    false,
+                    None,
+                    None,
+                    track_cwd.then_some(cwd_file.as_path()),
+                )
+                .unwrap();
+                let output = child.current_dir(dir.path()).output().unwrap();
+                assert_eq!(
+                    output.status.code(),
+                    Some(expected),
+                    "command {command:?}, track_cwd {track_cwd}: stdout {}, stderr {}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                if track_cwd {
+                    assert!(
+                        !std::fs::read_to_string(&cwd_file)
+                            .unwrap()
+                            .trim()
+                            .is_empty()
+                    );
+                }
+            }
+        }
     }
 
     #[cfg(windows)]
@@ -6986,6 +7729,274 @@ child.wait()"#;
             0,
             "an under-threshold output leaves no sink and no copy"
         );
+    }
+
+    /// A completed failing foreground command must retain the full bounded
+    /// output file and report its path while preserving both the persisted
+    /// wrapper and the semantic exit status in the returned error content.
+    #[cfg(windows)]
+    #[test]
+    fn failed_foreground_large_output_is_persisted_with_exit_status() {
+        let (_dir, mut workspace) = workspace();
+        let tasks = crate::test_support::tempdir();
+        let results = crate::test_support::tempdir();
+        let head = "R17_HEAD_LARGE_STDOUT_FAILURE";
+        let first = format!("{head}{}", "_".repeat(159 - head.len()));
+        let line = "x".repeat(159);
+        let tail = "R17_TAIL_LARGE_STDOUT_FAILURE";
+        let payload = format!("{first}\n{}{tail}\n", format!("{line}\n").repeat(511));
+        assert_eq!(payload.find(tail), Some(80 * 1024));
+        let command = format!(
+            "$r17_stream = [Console]::OpenStandardOutput(); $r17_bytes = [Text.Encoding]::ASCII.GetBytes(('{first}' + [char]10 + ('{line}' + [char]10) * 511 + '{tail}' + [char]10)); $r17_stream.Write($r17_bytes, 0, $r17_bytes.Length); $r17_stream.Flush(); exit 7"
+        );
+        let prepared = prepare_shell(
+            &mut workspace,
+            "PowerShell",
+            &command,
+            &json!({}),
+            None,
+            false,
+            &|| false,
+        )
+        .expect("prepare PowerShell command");
+        let run = run_prepared_shell(
+            &mut workspace,
+            "PowerShell",
+            &command,
+            prepared,
+            &|| false,
+            Some(tasks.path()),
+            Some(results.path()),
+            None,
+        )
+        .expect("completed shell run");
+
+        assert!(run.is_error, "failed exit must remain an error");
+        assert_eq!(run.exit_code, Some(7));
+        assert!(
+            run.content.starts_with("<persisted-output>"),
+            "{}",
+            run.content
+        );
+        assert!(run.content.contains("Exit code 7"), "{}", run.content);
+        assert!(
+            run.content.contains("Full output saved to:"),
+            "{}",
+            run.content
+        );
+        assert_eq!(run.persisted_output_size, Some(payload.len() as u64));
+        let saved = run.persisted_output_path.expect("persisted path");
+        assert_eq!(saved.parent(), Some(results.path()));
+        assert_eq!(fs::read(&saved).unwrap(), payload.as_bytes());
+        assert_eq!(fs::read_dir(tasks.path()).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(results.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[derive(Clone, Copy)]
+    enum OutputDestination {
+        Missing,
+        ParentIsFile,
+        CopyTargetIsDirectory,
+    }
+
+    #[cfg(windows)]
+    fn large_output_in_new_results_directory(
+        stream: &str,
+        exit_code: i32,
+        destination: OutputDestination,
+    ) {
+        let (_dir, mut workspace) = workspace();
+        let tasks = workspace.root().join("tasks");
+        fs::create_dir_all(&tasks).unwrap();
+        let session = workspace.root().join("session");
+        if matches!(destination, OutputDestination::ParentIsFile) {
+            fs::write(&session, "directory creation blocker").unwrap();
+        }
+        let results = session.join("nested").join("tool-results");
+        assert!(!results.exists());
+        let first = format!("R19_{stream}_{exit_code}_HEAD");
+        let first = format!("{first}{}", "_".repeat(159 - first.len()));
+        let line = "x".repeat(159);
+        let tail = format!("R19_{stream}_{exit_code}_TAIL");
+        // Cross both the 64 KiB capture limit and the highest configurable
+        // 150,000-byte inline limit without changing any process-global env.
+        let payload = format!("{first}\n{}{tail}\n", format!("{line}\n").repeat(1023));
+        assert_eq!(payload.find(&tail), Some(160 * 1024));
+        let command = format!(
+            "$r19_stream = [Console]::OpenStandard{stream}(); $r19_bytes = [Text.Encoding]::ASCII.GetBytes(('{first}' + [char]10 + ('{line}' + [char]10) * 1023 + '{tail}' + [char]10)); $r19_stream.Write($r19_bytes, 0, $r19_bytes.Length); $r19_stream.Flush(); exit {exit_code}"
+        );
+        let prepared = prepare_shell(
+            &mut workspace,
+            "PowerShell",
+            &command,
+            &json!({}),
+            None,
+            false,
+            &|| false,
+        )
+        .expect("prepare PowerShell command");
+        let mut block_copy = || {
+            if matches!(destination, OutputDestination::CopyTargetIsDirectory) {
+                // The initial progress tick runs after the sink is opened,
+                // allowing a deterministic link/copy error without changing
+                // permissions, global state or the actual shell command.
+                for entry in fs::read_dir(&tasks).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.extension().is_some_and(|ext| ext == "output") {
+                        fs::create_dir_all(
+                            results
+                                .join(path.file_stem().unwrap())
+                                .with_extension("txt"),
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+        };
+        let run = run_prepared_shell(
+            &mut workspace,
+            "PowerShell",
+            &command,
+            prepared,
+            &|| false,
+            Some(&tasks),
+            Some(&results),
+            Some(&mut block_copy),
+        )
+        .expect("completed shell run");
+
+        assert_eq!(run.is_error, exit_code != 0, "{}", run.content);
+        assert_eq!(run.exit_code, Some(exit_code));
+        assert!(run.content.starts_with(crate::mcp::PERSISTED_OUTPUT_TAG));
+        assert_eq!(run.content.contains("Exit code 7"), exit_code == 7);
+        assert_eq!(run.persisted_output_size, Some(payload.len() as u64));
+        let reported_path = run
+            .content
+            .lines()
+            .find_map(|line| line.split_once("Full output saved to: "))
+            .map(|(_, path)| PathBuf::from(path.trim_end()))
+            .expect("model-facing output path");
+        assert_eq!(run.persisted_output_path.as_ref(), Some(&reported_path));
+        assert_eq!(fs::read(&reported_path).unwrap(), payload.as_bytes());
+        let task_id = reported_path.file_stem().unwrap().to_str().unwrap();
+        assert_eq!(task_id.len(), 9, "shell-generated task id: {task_id}");
+        assert!(task_id.starts_with('b'), "{task_id}");
+        if !matches!(destination, OutputDestination::Missing) {
+            assert_eq!(reported_path.parent(), Some(tasks.as_path()));
+            assert_eq!(reported_path.extension().unwrap(), "output");
+            assert_eq!(fs::read_dir(&tasks).unwrap().count(), 1);
+            if matches!(destination, OutputDestination::ParentIsFile) {
+                assert!(!results.exists());
+                assert_eq!(
+                    fs::read_to_string(&session).unwrap(),
+                    "directory creation blocker"
+                );
+            } else {
+                let collision = results.join(task_id).with_extension("txt");
+                assert!(collision.is_dir());
+                assert_eq!(fs::read_dir(&results).unwrap().count(), 1);
+            }
+        } else {
+            assert_eq!(reported_path.parent(), Some(results.as_path()));
+            assert_eq!(reported_path.extension().unwrap(), "txt");
+            assert_eq!(fs::read_dir(&tasks).unwrap().count(), 0);
+            assert_eq!(fs::read_dir(&results).unwrap().count(), 1);
+        }
+
+        // Use the same ordinary Read executor the model receives, with the
+        // path parsed from its wrapper and a range beyond the capture limit.
+        let mut tools = super::super::LocalTools::new(workspace.root()).unwrap();
+        let read = tools.execute(&super::super::ToolCall {
+            id: "r19-read-tail".into(),
+            name: "Read".into(),
+            input: json!({"file_path": reported_path, "offset": 1024, "limit": 4}),
+        });
+        assert!(!read.is_error, "{}", read.content);
+        assert!(read.content.contains(&tail), "{}", read.content);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn foreground_new_results_directory_preserves_large_stdout_success() {
+        large_output_in_new_results_directory("Output", 0, OutputDestination::Missing);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn foreground_new_results_directory_preserves_large_stdout_failure() {
+        large_output_in_new_results_directory("Output", 7, OutputDestination::Missing);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn foreground_new_results_directory_preserves_large_stderr_success() {
+        large_output_in_new_results_directory("Error", 0, OutputDestination::Missing);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn foreground_new_results_directory_preserves_large_stderr_failure() {
+        large_output_in_new_results_directory("Error", 7, OutputDestination::Missing);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn foreground_unwritable_results_directory_keeps_large_success_readable() {
+        large_output_in_new_results_directory("Output", 0, OutputDestination::ParentIsFile);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn foreground_unwritable_results_directory_keeps_large_failure_readable() {
+        large_output_in_new_results_directory("Error", 7, OutputDestination::ParentIsFile);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn foreground_failed_link_and_copy_keep_large_output_readable() {
+        large_output_in_new_results_directory(
+            "Output",
+            0,
+            OutputDestination::CopyTargetIsDirectory,
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn foreground_small_output_leaves_uncreated_results_directory_alone() {
+        let (_dir, mut workspace) = workspace();
+        let tasks = workspace.root().join("tasks");
+        fs::create_dir_all(&tasks).unwrap();
+        let results = workspace.root().join("session/nested/tool-results");
+        let command = "[Console]::Write('r19-small-output')";
+        let prepared = prepare_shell(
+            &mut workspace,
+            "PowerShell",
+            command,
+            &json!({}),
+            None,
+            false,
+            &|| false,
+        )
+        .expect("prepare PowerShell command");
+        let run = run_prepared_shell(
+            &mut workspace,
+            "PowerShell",
+            command,
+            prepared,
+            &|| false,
+            Some(&tasks),
+            Some(&results),
+            None,
+        )
+        .expect("completed shell run");
+        assert!(!run.is_error, "{}", run.content);
+        assert_eq!(run.content, "r19-small-output");
+        assert!(run.persisted_output_path.is_none());
+        assert!(run.persisted_output_size.is_none());
+        assert!(!results.exists());
+        assert_eq!(fs::read_dir(&tasks).unwrap().count(), 0);
     }
 
     #[test]

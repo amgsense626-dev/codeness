@@ -48,7 +48,11 @@ assert len(modes) == 2 and all(mode & 3 == 3 for mode in modes), modes
 
 #[test]
 fn windows_test_runner_selects_targets_and_returns_cargo_failures() {
-    let tmp = tempfile::tempdir().unwrap();
+    let storage = Path::new(r"E:\claudex\workspace-runner-tests");
+    assert!(storage.is_absolute() && storage.starts_with(r"E:\claudex"));
+    fs::create_dir_all(&storage).unwrap();
+    let tmp = tempfile::tempdir_in(storage).unwrap();
+    assert!(tmp.path().is_absolute() && tmp.path().starts_with(storage));
     let root = tmp.path().join("checkout with spaces");
     let outside = tmp.path().join("outside the checkout");
     let scripts = root.join("scripts");
@@ -59,6 +63,22 @@ fn windows_test_runner_selects_targets_and_returns_cargo_failures() {
     fs::copy(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/test.bat"),
         &script,
+    )
+    .unwrap();
+    // The fixture is a separate checkout. Give its copied wrapper private
+    // storage/locks so a test run launched by the outer wrapper can recurse.
+    let wrapper =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/workspace.ps1"))
+            .unwrap();
+    let storage_anchor = "$storageRoot = 'E:\\claudex'";
+    assert_eq!(wrapper.matches(storage_anchor).count(), 1);
+    let fixture_storage = format!(
+        "$storageRoot = '{}'",
+        tmp.path().display().to_string().replace('\'', "''")
+    );
+    fs::write(
+        scripts.join("workspace.ps1"),
+        wrapper.replace(storage_anchor, &fixture_storage),
     )
     .unwrap();
     fs::write(

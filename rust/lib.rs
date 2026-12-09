@@ -44,6 +44,26 @@
 #[cfg(not(target_os = "windows"))]
 compile_error!("CodeNess is Windows-only; macOS/Linux builds are unsupported.");
 
+#[cfg(test)]
+mod test_support;
+
+// The pure production classifier's generated traces can run without compiling
+// the large CLI test binary. The integration target remains available to CI.
+#[cfg(test)]
+#[path = "../tests/native_paste_properties.rs"]
+mod native_paste_properties;
+
+// Exercise the production VT decoder and terminal-mode ownership state without
+// linking the complete CLI. The modules remain part of the actual TUI build.
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "tty/native_vt.rs"]
+mod native_vt;
+#[cfg(test)]
+#[allow(dead_code, unused_imports)]
+#[path = "tty/terminal_input_mode.rs"]
+mod terminal_input_mode;
+
 // ── Leaf modules (no intra-crate `crate::` references) ───────────────────────
 
 /// Attributed text helpers (commit/PR authorship lines, header rendering).

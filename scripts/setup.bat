@@ -1,7 +1,8 @@
 @echo off
 REM First-time setup script for CodeNess development
 
-setlocal
+setlocal EnableExtensions DisableDelayedExpansion
+pushd "%~dp0.." || exit /b 1
 
 echo ========================================
 echo CodeNess Development Setup
@@ -14,6 +15,7 @@ rustc --version >nul 2>&1
 if errorlevel 1 (
     echo ERROR: Rust is not installed.
     echo Please install from https://rustup.rs/
+    popd
     exit /b 1
 )
 echo Rust version:
@@ -24,14 +26,23 @@ REM Check Rust version
 echo [2/5] Checking Rust version...
 for /f "tokens=2" %%i in ('rustc --version') do set RUST_VERSION=%%i
 echo Current version: %RUST_VERSION%
-echo Required: 1.98+
+echo Required: 1.98+ (Cargo.toml rust-version; rust-toolchain.toml pins the exact build toolchain)
+for /f "tokens=1,2 delims=." %%a in ("%RUST_VERSION%") do (
+    if "%%a"=="1" if %%b LSS 98 (
+        echo ERROR: Rust 1.98 or newer is required, found %RUST_VERSION%.
+        echo Run rustup toolchain install to get the pinned toolchain from rust-toolchain.toml.
+        popd
+        exit /b 1
+    )
+)
 echo.
 
-REM Update Rust if requested
-set /p UPDATE="Update Rust to latest? (y/n): "
+REM Install the pinned toolchain if requested (never floats to latest stable)
+set /p UPDATE="Install pinned Rust toolchain from rust-toolchain.toml? (y/n): "
 if /i "%UPDATE%"=="y" (
-    echo Updating Rust...
-    rustup update stable
+    echo Installing pinned toolchain...
+    rustup toolchain install
+    if errorlevel 1 goto failed
     echo.
 )
 
@@ -46,11 +57,14 @@ echo.
 set /p INSTALL_TOOLS="Install cargo tools? (y/n): "
 if /i "%INSTALL_TOOLS%"=="y" (
     echo Installing cargo-watch...
-    cargo install cargo-watch
+    powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0workspace.ps1" run install --locked cargo-watch
+    if errorlevel 1 goto failed
     echo Installing cargo-outdated...
-    cargo install cargo-outdated
+    powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0workspace.ps1" run install --locked cargo-outdated
+    if errorlevel 1 goto failed
     echo Installing cargo-audit...
-    cargo install cargo-audit
+    powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0workspace.ps1" run install --locked cargo-audit
+    if errorlevel 1 goto failed
     echo.
 )
 
@@ -94,10 +108,11 @@ echo ========================================
 echo Setup complete! Ready to build.
 echo ========================================
 echo.
-set /p BUILD="Run initial build? This will take 3-5 minutes. (y/n): "
+set /p BUILD="Run initial build? (y/n): "
 if /i "%BUILD%"=="y" (
     echo Building...
-    cargo build
+    powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0workspace.ps1" run build --locked
+    if errorlevel 1 goto failed
     echo.
     echo Build complete!
     echo.
@@ -113,10 +128,16 @@ echo   scripts\dev.bat run -- -p "test"  - Run with args
 echo   scripts\dev.bat test         - Run tests
 echo.
 echo Quick start:
-echo   cargo run -- --help
-echo   cargo run -- --model claude-sonnet-4-20250514
+echo   scripts\dev.bat run -- --help
+echo   scripts\dev.bat run -- --model claude-sonnet-4-20250514
 echo.
 echo See README.md for setup details.
 echo.
 
-endlocal
+popd
+exit /b 0
+
+:failed
+set "rc=%errorlevel%"
+popd
+exit /b %rc%

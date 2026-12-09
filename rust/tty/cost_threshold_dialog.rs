@@ -1,4 +1,4 @@
-﻿//! Legacy's $5 spend warning — `src/components/CostThresholdDialog.tsx` (49 lines),
+//! Legacy's $5 spend warning — `src/components/CostThresholdDialog.tsx` (49 lines),
 //! reached from `src/screens/REPL.tsx` when `getTotalCost() >= 5`.
 //!
 //! The legacy behaviour this port pins:
@@ -49,7 +49,7 @@ use ratatui::widgets::Widget;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, poll, read};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::queue;
 use crossterm::style::Print;
 use crossterm::terminal::{
@@ -443,9 +443,26 @@ pub fn run<W: Write>(out: &mut W, dialog: &mut CostThresholdDialog) -> io::Resul
             "cost threshold dialog requires a terminal",
         ));
     }
+    let _input = super::NontextComposerGuard::new()?;
     enable_raw_mode()?;
-    let guard = RawGuard;
-    let outcome = loop {
+    let _raw = RawGuard;
+    run_with_events(
+        out,
+        dialog,
+        super::poll_composer_event,
+        super::read_nontext_composer_event,
+    )
+}
+
+/// The production paint/input loop, separated from terminal acquisition so
+/// broker deferrals and physical keys can be driven without changing raw mode.
+fn run_with_events<W: Write>(
+    out: &mut W,
+    dialog: &mut CostThresholdDialog,
+    mut poll: impl FnMut(std::time::Duration) -> io::Result<bool>,
+    mut read: impl FnMut() -> io::Result<Option<Event>>,
+) -> io::Result<CostAck> {
+    loop {
         let rendered = dialog.render(terminal_size().map(|(w, _)| w).unwrap_or(80));
         queue!(
             out,
@@ -457,16 +474,15 @@ pub fn run<W: Write>(out: &mut W, dialog: &mut CostThresholdDialog) -> io::Resul
         if !poll(std::time::Duration::from_millis(200))? {
             continue;
         }
-        let Event::Key(key) = read()? else { continue };
+        let Some(event) = read()? else { continue };
+        let Event::Key(key) = event else { continue };
         if key.kind != KeyEventKind::Press {
             continue;
         }
         if let Some(ack) = dialog.handle_key_event(&key) {
-            break ack;
+            return Ok(ack);
         }
-    };
-    drop(guard);
-    Ok(outcome)
+    }
 }
 
 struct RawGuard;
@@ -492,6 +508,50 @@ mod tests {
             kind: KeyEventKind::Press,
             state: KeyEventState::NONE,
         }
+    }
+
+    #[test]
+    fn modal_event_loop_defers_paste_until_escape_and_keeps_the_later_enter() {
+        let pasted = Event::Paste(" \r\nconfirm?".to_owned());
+        super::super::with_composer_test_events(
+            [
+                pasted.clone(),
+                Event::Key(key(KeyCode::Esc)),
+                Event::Key(key(KeyCode::Enter)),
+            ],
+            || {
+                let input = super::super::NontextComposerGuard::new().unwrap();
+                let mut out = Vec::new();
+                assert_eq!(
+                    run_with_events(
+                        &mut out,
+                        &mut CostThresholdDialog::new(),
+                        super::super::poll_composer_event,
+                        super::super::read_nontext_composer_event,
+                    )
+                    .unwrap(),
+                    CostAck::Cancelled,
+                    "pasted whitespace/newlines cannot select before Escape"
+                );
+                assert!(!out.is_empty(), "the real paint/input loop must run");
+                drop(input);
+                assert!(super::super::poll_composer_event(std::time::Duration::ZERO).unwrap());
+                assert_eq!(super::super::read_composer_event().unwrap(), pasted);
+                assert_eq!(super::super::take_composer_notice(), None);
+                let _input = super::super::NontextComposerGuard::new().unwrap();
+                assert_eq!(
+                    run_with_events(
+                        &mut out,
+                        &mut CostThresholdDialog::new(),
+                        super::super::poll_composer_event,
+                        super::super::read_nontext_composer_event,
+                    )
+                    .unwrap(),
+                    CostAck::Selected,
+                    "Escape must leave the later physical Enter for its next owner"
+                );
+            },
+        );
     }
 
     #[test]

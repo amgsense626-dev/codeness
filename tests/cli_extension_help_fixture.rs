@@ -382,7 +382,7 @@ const PERMISSIONS_HELP: &str = concat!(
 );
 
 const EFFORT_HELP: &str = concat!(
-    "Usage: codeness effort [low|medium|high|max|auto]\n",
+    "Usage: codeness effort [none|low|medium|high|xhigh|max|auto]\n",
     "\n",
     "With no argument, explain how to set effort. With one, echo the normalised effort\n",
     "override (rust/commands.rs::effort_command). This only reports the override; to\n",

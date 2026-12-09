@@ -155,6 +155,34 @@ fn wire_content(result: &ToolResult) -> Value {
     }
 }
 
+pub(super) fn build_persisted_result_message(
+    content: &Value,
+    persisted: &crate::mcp::PersistedToolResult,
+) -> String {
+    let message = build_large_tool_result_message(persisted);
+    if !content
+        .as_str()
+        .is_some_and(|text| text.starts_with(super::shell_tools::INCOMPLETE_CAPTURE_NOTICE))
+    {
+        return message;
+    }
+    message
+        .replacen(
+            "Full output saved to:",
+            "Captured tool-result text saved to:",
+            1,
+        )
+        .replacen(
+            crate::mcp::PERSISTED_OUTPUT_TAG,
+            &format!(
+                "{}\n{}\nRaw process output is incomplete; this file contains only the captured tool-result text.",
+                crate::mcp::PERSISTED_OUTPUT_TAG,
+                super::shell_tools::INCOMPLETE_CAPTURE_NOTICE,
+            ),
+            1,
+        )
+}
+
 /// `maybePersistLargeToolResult` (`toolResultStorage.ts:272-334`) as a pure
 /// transform over one result.
 ///
@@ -209,7 +237,7 @@ pub fn maybe_persist_large_tool_result(
     let content = wire_content(&result);
     match persist_tool_result(&content, &result.id, &directory) {
         Ok(persisted) => {
-            result.content = build_large_tool_result_message(&persisted);
+            result.content = build_persisted_result_message(&content, &persisted);
             // The persisted message is a single string, so a block-array result
             // is no longer an array on the wire (legacy's `content: message`).
             result.content_blocks = None;
@@ -504,6 +532,63 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(dir.join("toolu_bash_exact.txt")).expect("saved"),
             text
+        );
+    }
+
+    #[test]
+    fn incomplete_shell_capture_offload_keeps_the_warning_and_error_flag() {
+        let dir = fixture_dir("incomplete-shell");
+        for name in ["Bash", "PowerShell"] {
+            for failed in [false, true] {
+                let id = format!("capture-{name}-{failed}");
+                let text = format!(
+                    "{}\nOnly bounded inline capture is available.\n{}{}",
+                    super::super::shell_tools::INCOMPLETE_CAPTURE_NOTICE,
+                    if failed { "Exit code 7\n" } else { "" },
+                    "available prefix\n".repeat(4_000),
+                );
+                let original = ToolResult::sent(&id, &text, failed);
+                let result = maybe_persist_large_tool_result(name, original, || Some(dir.clone()));
+                assert_eq!(result.is_error, failed);
+                assert_eq!(result.error_flag, Some(failed));
+                assert!(result.content.starts_with(PERSISTED_OUTPUT_TAG));
+                assert!(result.content.contains("Raw process output is incomplete"));
+                assert!(
+                    result
+                        .content
+                        .contains("Captured tool-result text saved to:")
+                );
+                assert!(!result.content.contains("Full output saved to:"));
+                assert_eq!(result.content.contains("Exit code 7"), failed);
+                assert_eq!(
+                    std::fs::read_to_string(dir.join(format!("{id}.txt"))).unwrap(),
+                    text
+                );
+                assert_eq!(
+                    maybe_persist_large_tool_result(name, result.clone(), called_never),
+                    result
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn incomplete_shell_capture_offload_failure_preserves_available_inline_evidence() {
+        let dir = fixture_dir("incomplete-shell-failed-write");
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, "preserve blocker").unwrap();
+        let text = format!(
+            "{}\nExit code 7\n{}",
+            super::super::shell_tools::INCOMPLETE_CAPTURE_NOTICE,
+            "captured prefix\n".repeat(4_000)
+        );
+        let original = ToolResult::sent("capture-failed", text, true);
+        let result =
+            maybe_persist_large_tool_result("Bash", original.clone(), || Some(blocker.clone()));
+        assert_eq!(result, original);
+        assert_eq!(
+            std::fs::read_to_string(blocker).unwrap(),
+            "preserve blocker"
         );
     }
 

@@ -4589,12 +4589,54 @@ impl LocalTools {
     fn try_execute_network(
         &self,
         call: &ToolCall,
-        _cancelled: &impl Fn() -> bool,
+        cancelled: &impl Fn() -> bool,
     ) -> Result<String> {
-        match call.name.as_str() {
-            "WebFetch" => self.fetcher.execute(&call.input),
-            "WebSearch" => web_search::execute(self.search.as_ref(), &call.input),
+        // WebFetch/WebSearch run on blocking HTTP clients with no cancel
+        // API: without a worker thread, Esc (or a subagent tool timeout,
+        // which flips the same cancelled flag) cannot take effect until
+        // the 60s/30s client timeout expires. Run the call on a detached
+        // worker and poll the flag at frame cadence; on cancel the worker
+        // is abandoned to its own client timeout and its result dropped.
+        if cancelled() {
+            bail!("tool execution cancelled");
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<Result<String>>();
+        let input = call.input.clone();
+        let spawned = match call.name.as_str() {
+            "WebFetch" => {
+                let fetcher = self.fetcher.clone();
+                std::thread::Builder::new()
+                    .name("codeness-web-fetch".into())
+                    .spawn(move || {
+                        let _ = tx.send(fetcher.execute(&input));
+                    })
+            }
+            "WebSearch" => {
+                let backend = self.search.clone();
+                std::thread::Builder::new()
+                    .name("codeness-web-search".into())
+                    .spawn(move || {
+                        let _ = tx.send(web_search::execute(backend.as_ref(), &input));
+                    })
+            }
             other => bail!("tool {other} is unavailable"),
+        };
+        match spawned {
+            Err(error) => bail!("failed to start network tool worker: {error}"),
+            Ok(_) => {}
+        }
+        loop {
+            match rx.recv_timeout(std::time::Duration::from_millis(25)) {
+                Ok(result) => return result,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if cancelled() {
+                        bail!("tool execution cancelled");
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    bail!("network tool worker exited without a result");
+                }
+            }
         }
     }
 
@@ -6267,7 +6309,7 @@ mod tests {
                 Some(json!({
                     "type": "string",
                     "description": "Optional reasoning effort for this run. Omit to use the agent definition's effort or the parent's selection. Cannot enable thinking when the parent has turned it off.",
-                    "enum": ["none", "low", "medium", "high", "max"]
+                    "enum": ["none", "low", "medium", "high", "xhigh", "max"]
                 }))
             );
         }
@@ -7463,6 +7505,80 @@ mod tests {
     }
 
     #[test]
+    fn agent_dispatch_passes_the_parent_tool_pool_and_session_context_to_the_runner() {
+        let root = tempfile::tempdir().unwrap();
+        let mut roster = crate::agents::built_in_agents();
+        let general = roster
+            .iter_mut()
+            .find(|definition| definition.agent_type == "general-purpose")
+            .expect("the general-purpose agent must be available");
+        general.tools = Some(vec![
+            "Read".to_owned(),
+            "Write".to_owned(),
+            "Bash".to_owned(),
+        ]);
+
+        let mut tools = LocalTools::new(root.path()).unwrap();
+        tools.set_session_id("parent-session");
+        tools.set_agent_parent_transcript("parent-transcript.jsonl".to_owned());
+        tools.set_advertised_tools(vec![
+            "Read".to_owned(),
+            "Grep".to_owned(),
+            "Write".to_owned(),
+        ]);
+        tools.set_agent_denied_tool_names(vec!["Write".to_owned()]);
+        tools.set_agent_roster(roster);
+        let runner = Arc::new(DispatchRunner {
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        tools.set_subagent_runner(runner.clone());
+
+        let entered_plan = tools.execute(&call("enter-plan", "EnterPlanMode", json!({})));
+        assert!(!entered_plan.is_error, "{}", entered_plan.content);
+
+        let result = tools.execute(&call(
+            "parent-agent-tool-use",
+            AGENT_TOOL_NAME,
+            json!({
+                "description": "Inspect the project",
+                "prompt": "Check the requested files",
+                "subagent_type": "general-purpose"
+            }),
+        ));
+        assert!(!result.is_error, "{}", result.content);
+        assert!(result.content.contains("fork report"), "{}", result.content);
+
+        let seen = runner
+            .seen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(
+            seen.len(),
+            1,
+            "the real Agent dispatch must call the runner"
+        );
+        let request = &seen[0];
+        assert_eq!(
+            request.parent_tool_use_id.as_deref(),
+            Some("parent-agent-tool-use")
+        );
+        assert_eq!(request.session_id, "parent-session");
+        assert_eq!(request.cwd, root.path().canonicalize().unwrap());
+        assert_eq!(
+            request
+                .parent_advertised_tools
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            vec!["Read", "Grep"]
+        );
+        assert_eq!(request.tools, vec!["Read"]);
+        assert_eq!(request.permission_mode.as_deref(), Some("plan"));
+    }
+
+    #[test]
     fn ephemeral_agent_roots_are_shared_only_within_one_live_parent() {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("config");
@@ -8050,6 +8166,47 @@ mod tests {
             !unrelated.content.contains("<tool_use_error>"),
             "{}",
             unrelated.content
+        );
+    }
+
+    /// Esc (the cancelled flag) must abandon a slow WebSearch backend at
+    /// frame cadence instead of waiting out its blocking HTTP timeout.
+    #[test]
+    fn web_search_cancellation_abandons_a_slow_backend() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::{Duration, Instant};
+
+        struct SlowSearch;
+        impl SearchBackend for SlowSearch {
+            fn search(
+                &self,
+                _query: &str,
+                _allowed_domains: &[String],
+                _blocked_domains: &[String],
+            ) -> Result<Vec<SearchHit>> {
+                std::thread::sleep(Duration::from_secs(10));
+                Ok(Vec::new())
+            }
+        }
+
+        let (_dir, mut tools) = tools();
+        tools.set_search_backend(Arc::new(SlowSearch));
+        let flag = Arc::new(AtomicBool::new(false));
+        let flip = Arc::clone(&flag);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            flip.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        let call = call("cancel-search", "WebSearch", json!({"query": "slow probe"}));
+        let error = tools
+            .try_execute_network(&call, &|| flag.load(Ordering::SeqCst))
+            .unwrap_err();
+        assert!(error.to_string().contains("cancelled"), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "cancellation took {:?}",
+            started.elapsed()
         );
     }
 
@@ -8867,6 +9024,9 @@ mod tests {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .push(request.clone());
             Ok(crate::agents::SubagentOutcome {
+                content: vec![crate::agents::SubagentTextBlock {
+                    text: "fork report".to_owned(),
+                }],
                 last_assistant_message: Some("fork report".into()),
                 ..Default::default()
             })

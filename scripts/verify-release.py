@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import subprocess
 import tomllib
 from pathlib import Path
 
@@ -101,28 +102,57 @@ def verify_tag(tag: str, version: str) -> None:
         fail(f"Cargo.toml version {version} does not match tag {tag}")
 
 
+def expected_cli_version(package: dict) -> str:
+    value = package.get("legacyVersion")
+    if value is None:
+        value = package.get("version")
+    if not isinstance(value, str) or not value.strip() or any(ord(char) < 32 or ord(char) == 127 for char in value):
+        fail("CLI display version must be a non-empty single-line string")
+    return value
+
+
+def verify_binary_version(binary: Path, package: dict) -> None:
+    expected = f"{expected_cli_version(package)} (CodeNess Legacy)"
+    try:
+        result = subprocess.run(
+            [str(binary.resolve()), "--version"], capture_output=True,
+            text=True, encoding="utf-8", timeout=30, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        fail(f"cannot verify release binary: {error}")
+    if result.returncode != 0:
+        fail(f"release binary --version exited {result.returncode}")
+    if result.stdout.rstrip("\r\n") != expected:
+        fail(f"release binary version {result.stdout.rstrip()!r} does not match {expected!r}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
     parser.add_argument("--tag")
     parser.add_argument("--expected-asset")
     parser.add_argument("--github-output", type=Path)
+    parser.add_argument("--binary", type=Path, help="verify the built executable's exact CLI display version")
     args = parser.parse_args()
 
     root = args.root.resolve()
     version, package = load_metadata(root)
     verify_package(root, version, package)
+    cli_version = expected_cli_version(package)
     if args.tag:
         verify_tag(args.tag, version)
 
     asset = f"codeness-{version}-windows-x64.exe"
     if args.expected_asset and args.expected_asset != asset:
         fail(f"expected asset {args.expected_asset!r} does not match {asset!r}")
+    if args.binary:
+        verify_binary_version(args.binary, package)
 
     result = {
         "version": f"v{version}" if args.tag else version,
         "semver": version,
         "asset": asset,
+        "cli_version": cli_version,
     }
     if args.github_output:
         with args.github_output.open("a", encoding="utf-8", newline="\n") as output:

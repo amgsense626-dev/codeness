@@ -2664,6 +2664,16 @@ impl ProcessHooks {
         self.commands.get(&event).map_or(&[], Vec::as_slice)
     }
 
+    pub(crate) fn has_child_tool_execution_hooks(&self) -> bool {
+        [
+            HookEvent::PreToolUse,
+            HookEvent::PostToolUse,
+            HookEvent::PostToolUseFailure,
+        ]
+        .into_iter()
+        .any(|event| !self.commands_for(event).is_empty())
+    }
+
     /// How many leading command hooks of `event` precede the registered tier —
     /// legacy's settings snapshot (`src/utils/hooks.ts:1513`).
     ///

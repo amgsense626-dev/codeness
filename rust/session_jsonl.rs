@@ -170,6 +170,10 @@ impl EntryKind {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TranscriptBlock {
+    #[serde(rename = "codeness_responses_reasoning")]
+    ResponsesReasoning {
+        payload: crate::api::ResponsesReasoningItem,
+    },
     Text {
         text: String,
     },
@@ -340,6 +344,7 @@ impl TranscriptEntry {
                     | TranscriptBlock::ToolResult { .. }
                     | TranscriptBlock::Thinking { .. }
                     | TranscriptBlock::RedactedThinking { .. }
+                    | TranscriptBlock::ResponsesReasoning { .. }
                     | TranscriptBlock::Image { .. }
                     | TranscriptBlock::Document { .. }
             )
@@ -348,6 +353,21 @@ impl TranscriptEntry {
 
     fn mirror_format(&self) -> Option<crate::config::ApiFormat> {
         serde_json::from_value(self.raw.get("codenessApiFormat")?.clone()).ok()
+    }
+
+    fn mirror_replay_role(&self) -> Result<&str> {
+        let Some(role) = self.raw.get("codenessRole") else {
+            return Ok(self.kind.as_legacy());
+        };
+        if role != "system"
+            || self.kind != EntryKind::User
+            || self.mirror_format().is_none()
+            || self.blocks.is_empty()
+            || !self.blocks.iter().all(|block| matches!(block, TranscriptBlock::Text { .. }))
+        {
+            bail!("invalid native JSONL mirror role metadata");
+        }
+        Ok("system")
     }
 
     /// Legacy `hasVisibleUserContent`: text or media, not a bare tool_result,
@@ -384,6 +404,9 @@ impl TranscriptEntry {
         let mut dropped = Vec::new();
         for block in &self.blocks {
             match block {
+                TranscriptBlock::ResponsesReasoning { payload } => {
+                    blocks.push(ContentBlock::ResponsesReasoning(payload.clone()));
+                }
                 TranscriptBlock::Text { text } => {
                     blocks.push(ContentBlock::Text(text.clone()));
                 }
@@ -1364,6 +1387,19 @@ pub const TRANSCRIPT_PREVIEW_READ_BYTES: u64 = 2 * 1024 * 1024;
 /// including the leading-BOM strip, CRLF handling, duplicate-uuid quarantine
 /// and line numbering.
 pub fn read_transcript(path: &Path) -> Result<LegacyTranscript> {
+    read_transcript_with_encoding(path, false)
+}
+
+/// Read the complete transcript with the bounded streaming parser while
+/// retaining the strict UTF-8 contract of child-agent resume. This deliberately
+/// does not apply the main-resume compact-window optimization: replacement
+/// records and sidechain entries before a boundary must remain available.
+/// Invalid UTF-8 is rejected even inside an oversized, quarantined record.
+pub fn read_transcript_strict(path: &Path) -> Result<LegacyTranscript> {
+    read_transcript_with_encoding(path, true)
+}
+
+fn read_transcript_with_encoding(path: &Path, strict_utf8: bool) -> Result<LegacyTranscript> {
     let metadata = fs::metadata(path)
         .with_context(|| format!("could not read legacy JSONL transcript {}", path.display()))?;
     if metadata.len() > MAX_TRANSCRIPT_READ_BYTES {
@@ -1375,11 +1411,24 @@ pub fn read_transcript(path: &Path) -> Result<LegacyTranscript> {
     }
     let file = fs::File::open(path)
         .with_context(|| format!("could not read legacy JSONL transcript {}", path.display()))?;
-    // `take` also bounds a file that is one huge line with no newline:
-    // `read_line_capped` cannot grow the reusable buffer past the per-record
-    // cap, and the outer `take` still bounds a file that grows while it is read.
-    let mut reader =
-        std::io::BufReader::new(file).take(MAX_TRANSCRIPT_READ_BYTES.saturating_add(1));
+    read_transcript_stream(path, file, MAX_TRANSCRIPT_READ_BYTES, strict_utf8)
+}
+
+fn read_transcript_stream<R: Read>(
+    path: &Path,
+    source: R,
+    max_bytes: u64,
+    strict_utf8: bool,
+) -> Result<LegacyTranscript> {
+    // Bound the raw reader before buffering/decoding so growth and even one
+    // unterminated oversized record cannot cause unbounded reads. Validation
+    // happens below the capped-line reader, including bytes it discards.
+    let mut reader = std::io::BufReader::new(Utf8CheckedRead {
+        inner: source.take(max_bytes.saturating_add(1)),
+        max_bytes,
+        consumed: 0,
+        utf8: strict_utf8.then(Utf8Pending::default),
+    });
     let mut parser = TranscriptParser::new(path);
     let mut line = Vec::new();
     let mut consumed = 0u64;
@@ -1392,9 +1441,9 @@ pub fn read_transcript(path: &Path) -> Result<LegacyTranscript> {
             break;
         }
         consumed = consumed.saturating_add(line_bytes as u64);
-        if consumed > MAX_TRANSCRIPT_READ_BYTES {
+        if consumed > max_bytes {
             bail!(
-                "legacy JSONL transcript {} grew past the {MAX_TRANSCRIPT_READ_BYTES}-byte read limit; reading stopped",
+                "legacy JSONL transcript {} grew past the {max_bytes}-byte read limit; reading stopped",
                 path.display()
             );
         }
@@ -1413,6 +1462,98 @@ pub fn read_transcript(path: &Path) -> Result<LegacyTranscript> {
     }
     parser.bytes_read = consumed;
     Ok(parser.finish())
+}
+
+/// A UTF-8 character may cross raw-read boundaries. Retain only its incomplete
+/// suffix (at most three bytes), never a copy of the transcript payload.
+#[derive(Default)]
+struct Utf8Pending {
+    bytes: [u8; 4],
+    len: usize,
+}
+
+impl Utf8Pending {
+    fn invalid() -> std::io::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        )
+    }
+
+    fn push(&mut self, mut bytes: &[u8]) -> std::io::Result<()> {
+        if self.len > 0 {
+            // The retained suffix came from an otherwise-valid UTF-8 prefix,
+            // so its first byte is a valid two-, three- or four-byte leader.
+            let width = match self.bytes[0] {
+                0xc2..=0xdf => 2,
+                0xe0..=0xef => 3,
+                _ => 4,
+            };
+            let take = bytes.len().min(width - self.len);
+            self.bytes[self.len..self.len + take].copy_from_slice(&bytes[..take]);
+            self.len += take;
+            bytes = &bytes[take..];
+            match std::str::from_utf8(&self.bytes[..self.len]) {
+                Ok(_) => self.len = 0,
+                Err(error) if error.error_len().is_some() => return Err(Self::invalid()),
+                Err(_) => return Ok(()),
+            }
+        }
+        if let Err(error) = std::str::from_utf8(bytes) {
+            if error.error_len().is_some() {
+                return Err(Self::invalid());
+            }
+            let suffix = &bytes[error.valid_up_to()..];
+            self.bytes[..suffix.len()].copy_from_slice(suffix);
+            self.len = suffix.len();
+        }
+        Ok(())
+    }
+
+    fn finish(&self) -> std::io::Result<()> {
+        if self.len == 0 {
+            Ok(())
+        } else {
+            Err(Self::invalid())
+        }
+    }
+}
+
+struct Utf8CheckedRead<R> {
+    inner: R,
+    max_bytes: u64,
+    consumed: u64,
+    utf8: Option<Utf8Pending>,
+}
+
+impl<R: Read> Read for Utf8CheckedRead<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        let count = self.inner.read(buffer)?;
+        self.consumed = self.consumed.saturating_add(count as u64);
+        // The take() sentinel can split a valid character. Diagnose the raw
+        // budget before UTF-8 validation/EOF so that artificial boundary is
+        // never mistaken for an invalid or truncated source character.
+        if self.consumed > self.max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "grew past the {}-byte read limit; reading stopped",
+                    self.max_bytes
+                ),
+            ));
+        }
+        if let Some(utf8) = &mut self.utf8 {
+            if count == 0 {
+                utf8.finish()?;
+            } else {
+                utf8.push(&buffer[..count])?;
+            }
+        }
+        Ok(count)
+    }
 }
 
 /// Read a bounded prefix of a transcript for a resume preview.
@@ -2430,6 +2571,14 @@ fn parse_blocks(content: &Value) -> Vec<TranscriptBlock> {
     for item in items {
         let block_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
         match block_type {
+            "codeness_responses_reasoning" => {
+                match crate::api::ResponsesReasoningItem::from_storage(item) {
+                    Ok(payload) => blocks.push(TranscriptBlock::ResponsesReasoning { payload }),
+                    Err(_) => blocks.push(TranscriptBlock::ResponsesReasoning {
+                        payload: crate::api::ResponsesReasoningItem::unusable(),
+                    }),
+                }
+            }
             "text" => {
                 let text = item
                     .get("text")
@@ -2621,10 +2770,15 @@ fn resolve_removed_parent(
     deleted_parent: &mut HashMap<String, Option<String>>,
 ) -> Option<String> {
     let mut path: Vec<String> = Vec::new();
+    let mut visited = HashSet::new();
     let mut cursor = Some(start.to_owned());
     loop {
         let Some(uuid) = cursor.clone() else { break };
         if !removed.contains(&uuid) {
+            break;
+        }
+        if !visited.insert(uuid.clone()) {
+            cursor = None;
             break;
         }
         path.push(uuid.clone());
@@ -2640,6 +2794,30 @@ fn resolve_removed_parent(
         deleted_parent.insert(uuid, cursor.clone());
     }
     cursor
+}
+
+#[cfg(test)]
+mod snip_parent_cycle_tests {
+    use super::*;
+
+    #[test]
+    fn removed_parent_cycles_resolve_to_no_parent_and_compress_the_path() {
+        let removed = HashSet::from(["A".to_owned(), "B".to_owned()]);
+        let mut parents = HashMap::from([
+            ("A".to_owned(), Some("B".to_owned())),
+            ("B".to_owned(), Some("A".to_owned())),
+        ]);
+        assert_eq!(resolve_removed_parent("A", &removed, &mut parents), None);
+        assert_eq!(parents["A"], None);
+        assert_eq!(parents["B"], None);
+        parents.insert("A".to_owned(), Some("A".to_owned()));
+        assert_eq!(resolve_removed_parent("A", &removed, &mut parents), None);
+        parents.insert("A".to_owned(), Some("live".to_owned()));
+        assert_eq!(
+            resolve_removed_parent("A", &removed, &mut parents).as_deref(),
+            Some("live")
+        );
+    }
 }
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
@@ -4373,6 +4551,7 @@ pub fn import(path: &Path, requested_id: Option<&str>) -> Result<Session> {
         entries.push(entry.clone());
         match &entry.kind {
             EntryKind::User | EntryKind::Assistant => {
+                let replay_role = entry.mirror_replay_role()?;
                 let (blocks, dropped) = entry.replay_blocks();
                 for block_type in dropped {
                     if !dropped_block_types.contains(&block_type) {
@@ -4381,7 +4560,7 @@ pub fn import(path: &Path, requested_id: Option<&str>) -> Result<Session> {
                 }
                 if !blocks.is_empty() {
                     rich_history.push(RichMessage {
-                        role: entry.kind.as_legacy().to_owned(),
+                        role: replay_role.to_owned(),
                         content: blocks,
                         // Legacy persists `isMeta` on the transcript line
                         // (`src/utils/sessionStoragePortable.ts:147` skips those
@@ -4397,16 +4576,16 @@ pub fn import(path: &Path, requested_id: Option<&str>) -> Result<Session> {
                 // Injected context and intermediate tool activity have no matching
                 // plain conversation turn. Retain them above with their full roles.
                 if entry.mirror_format().is_some()
-                    && (entry.is_meta || entry.has_tool_use() || entry.has_tool_result())
+                    && (entry.is_meta || entry.has_tool_use() || entry.has_tool_result()
+                        || (entry.text_content().is_empty() && entry.blocks.iter().any(|block| matches!(block, TranscriptBlock::ResponsesReasoning { .. }))))
                 {
                     continue;
                 }
                 let text = entry.text_content();
                 if !text.is_empty() {
-                    messages.push(if entry.kind == EntryKind::User {
-                        Message::user(&text)
-                    } else {
-                        Message::assistant(text)
+                    messages.push(Message {
+                        role: replay_role.to_owned(),
+                        content: text,
                     });
                 } else if !entry.carries_replay_state() {
                     warnings.push(format!(
@@ -4863,6 +5042,7 @@ pub fn legacy_transcript_path(config_home: &Path, cwd: &Path, session_id: &str) 
 /// `message.content`.
 fn legacy_block_json(block: &ContentBlock) -> Value {
     match block {
+        ContentBlock::ResponsesReasoning(item) => item.storage_value(),
         ContentBlock::Text(text) => json!({"type": "text", "text": text}),
         ContentBlock::Image(url) => {
             if url.starts_with("data:") {
@@ -4910,6 +5090,118 @@ fn legacy_block_json(block: &ContentBlock) -> Value {
         ContentBlock::RedactedThinking { data } => {
             json!({"type": "redacted_thinking", "data": data})
         }
+    }
+}
+
+#[cfg(test)]
+mod responses_native_roundtrip_tests {
+    use super::*;
+
+    fn system_role_session(system_text: &str) -> Session {
+        let mut item = crate::api::ResponsesReasoningItem::received(&json!({
+            "type":"reasoning", "id":"rs-system-role", "summary":[],
+            "encrypted_content":"opaque-system-role-canary"
+        })).unwrap();
+        let source = crate::api::ResponsesReasoningSource::new(
+            &reqwest::Url::parse("http://127.0.0.1:9/v1/responses").unwrap(), "fixture"
+        ).unwrap();
+        item.bind_received(&source).unwrap();
+        let mut session = Session::new(None);
+        session.record_rich_provider(crate::provider_types::ApiFormat::OpenaiResponses);
+        session.messages = vec![Message::system(system_text.into()), Message::user(system_text), Message::assistant("done".into())];
+        session.rich_history = vec![
+            RichMessage { role:"system".into(), content:vec![ContentBlock::Text(system_text.into())], is_meta:None },
+            RichMessage::user(system_text),
+            RichMessage { role:"assistant".into(), content:vec![
+                ContentBlock::ResponsesReasoning(item),
+                ContentBlock::ToolUse(ToolCall { id:"system-role-read".into(), name:"Read".into(), input:json!({"file_path":"controlled.txt"}) })
+            ], is_meta:None },
+            RichMessage::tool_results([ToolResult::sent("system-role-read", "actual-read-marker", false)]),
+            RichMessage { role:"assistant".into(), content:vec![ContentBlock::Text("done".into())], is_meta:None },
+        ];
+        session
+    }
+
+    #[test]
+    fn native_jsonl_system_role_stamp_survives_disk_import_and_checked_resume() {
+        let directory = crate::test_support::tempdir();
+        let original = system_role_session("identical system and user text");
+        let path = write_legacy_transcript(directory.path(), &original).unwrap();
+        let before = fs::read(&path).unwrap();
+        let rows: Vec<Value> = std::str::from_utf8(&before).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(rows.iter().filter(|row| row.get("codenessRole").is_some()).count(), 1);
+        let stamped = rows.iter().find(|row| row.get("codenessRole").is_some()).unwrap();
+        assert_eq!(stamped["type"], "user");
+        assert_eq!(stamped["message"]["role"], "user");
+        assert_eq!(stamped["codenessRole"], "system");
+        let mut restored = import(&path, None).unwrap();
+        assert_eq!(json!(restored.messages), json!(original.messages));
+        assert_eq!(json!(restored.rich_history), json!(original.rich_history));
+        restored.prepare_for_resume();
+        assert_eq!(json!(restored.replay_history_for_provider(crate::provider_types::ApiFormat::OpenaiResponses).unwrap()), json!(original.rich_history));
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn native_jsonl_untagged_system_like_text_is_never_promoted_and_stays_fail_closed() {
+        let directory = crate::test_support::tempdir();
+        let original = system_role_session("identical system and user text");
+        let path = write_legacy_transcript(directory.path(), &original).unwrap();
+        let mut rows: Vec<Value> = fs::read_to_string(&path).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        for row in &mut rows {
+            row.as_object_mut().unwrap().remove("codenessRole");
+        }
+        fs::write(&path, rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n")).unwrap();
+        let before = fs::read(&path).unwrap();
+        let mut restored = import(&path, None).unwrap();
+        assert!(restored.messages.iter().all(|message| message.role != "system"));
+        assert!(restored.rich_history.iter().all(|message| message.role != "system"));
+        restored.prepare_for_resume();
+        restored.messages.insert(0, Message::system("identical system and user text".into()));
+        let error = restored.replay_history_for_provider(crate::provider_types::ApiFormat::OpenaiResponses).unwrap_err();
+        assert!(error.to_string().contains("native Responses history is not aligned"));
+        assert!(!error.to_string().contains("opaque-system-role-canary"));
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn native_jsonl_rejects_invalid_explicit_system_role_metadata_without_payload_echo() {
+        let base = json!({"type":"user", "uuid":"system-marker", "codenessApiFormat":"openai_responses", "codenessRole":"system", "message":{"role":"user", "content":[{"type":"text","text":"opaque-system-role-canary"}]}});
+        for mutation in 0..7 {
+            let mut raw = base.clone();
+            match mutation {
+                0 => raw["codenessRole"] = json!("developer"),
+                1 => raw["codenessRole"] = Value::Null,
+                2 => { raw.as_object_mut().unwrap().remove("codenessApiFormat"); },
+                3 => raw["codenessApiFormat"] = json!("unknown"),
+                4 => raw["type"] = json!("assistant"),
+                5 => raw["message"]["content"] = json!([]),
+                6 => raw["message"]["content"] = json!([{"type":"tool_use","id":"bad","name":"Read","input":{}}]),
+                _ => unreachable!(),
+            }
+            if mutation == 5 {
+                assert_eq!(parse_entry(&raw.to_string(), 1).unwrap_err(), "conversation message has no content blocks");
+                continue;
+            }
+            let entry = parse_entry(&raw.to_string(), 1).unwrap();
+            let error = entry.mirror_replay_role().unwrap_err();
+            assert_eq!(error.to_string(), "invalid native JSONL mirror role metadata");
+        }
+    }
+
+    #[test]
+    fn native_reasoning_jsonl_roundtrip_keeps_opaque_state_and_source() {
+        let raw = json!({"type":"reasoning","id":"rs-jsonl","summary":[],"encrypted_content":"opaque-jsonl"});
+        let mut item = crate::api::ResponsesReasoningItem::received(&raw).unwrap();
+        let source = crate::api::ResponsesReasoningSource::new(&reqwest::Url::parse("http://127.0.0.1:9/v1/responses").unwrap(), "fixture").unwrap();
+        item.bind_received(&source).unwrap();
+        let original = ContentBlock::ResponsesReasoning(item);
+        let line = json!({"type":"assistant","uuid":"native-jsonl","message":{"role":"assistant","content":[legacy_block_json(&original)]}}).to_string();
+        let entry = parse_entry(&line, 1).unwrap();
+        assert!(entry.carries_replay_state());
+        let (restored, dropped) = entry.replay_blocks();
+        assert!(dropped.is_empty());
+        assert_eq!(restored, vec![original]);
     }
 }
 
@@ -5078,7 +5370,11 @@ fn queue_audit_lock_path(path: &Path) -> PathBuf {
 /// would still let two writers rotate over each other and lose a generation.
 #[derive(Debug)]
 struct QueueAuditLock {
+    #[cfg(windows)]
+    _file: fs::File,
+    #[cfg(not(windows))]
     path: PathBuf,
+    #[cfg(not(windows))]
     contents: String,
 }
 
@@ -5105,13 +5401,12 @@ impl QueueAuditLock {
         let contents = crate::session::FileLockPayload::current().encode();
         let mut reclaims = 0;
         loop {
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock_path)
-            {
+            match crate::session::create_owned_lock_file(&lock_path) {
                 Ok(mut file) => {
-                    if let Err(error) = file.write_all(contents.as_bytes()) {
+                    if let Err(error) =
+                        crate::session::write_owned_lock_payload(&lock_path, &mut file, &contents)
+                    {
+                        #[cfg(not(windows))]
                         let _ = fs::remove_file(&lock_path);
                         return Err(error).with_context(|| {
                             format!(
@@ -5121,7 +5416,11 @@ impl QueueAuditLock {
                         });
                     }
                     return Ok(Some(Self {
+                        #[cfg(windows)]
+                        _file: file,
+                        #[cfg(not(windows))]
                         path: lock_path,
+                        #[cfg(not(windows))]
                         contents,
                     }));
                 }
@@ -5147,10 +5446,7 @@ impl QueueAuditLock {
                         }
                     }
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                    // Windows reports `Access is denied` while a previous
-                    // holder's delete is still pending. Treat it as transient
-                    // contention and retry until the budget expires.
+                Err(error) if crate::session::owned_lock_contention(&error) => {
                     if let Some(legacy) = crate::session::legacy_directory_lock_error(&lock_path) {
                         return Err(legacy);
                     }
@@ -5176,11 +5472,140 @@ impl QueueAuditLock {
         }
     }
 
+    #[cfg(not(windows))]
     fn still_held(&self) -> bool {
         fs::read_to_string(&self.path).is_ok_and(|current| current == self.contents)
     }
 }
 
+#[cfg(all(test, windows))]
+mod windows_owned_audit_lock_tests {
+    use super::*;
+    use crate::session::lock_file_test_hooks::{Guard, Stage};
+
+    #[test]
+    fn audit_stale_reclaim_cannot_remove_a_successor_after_its_final_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("session.queue-audit.jsonl");
+        let locked = queue_audit_lock_path(&target);
+        assert_eq!(
+            crate::lifecycle::process_probe(u32::MAX - 1),
+            crate::lifecycle::ProcessPresence::Dead
+        );
+        fs::write(&locked, format!("{}\n", u32::MAX - 1)).unwrap();
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let (resume_tx, resume_rx) = mpsc::sync_channel(1);
+        let contender_path = locked.clone();
+        let contender = thread::spawn(move || {
+            let _hook = Guard::install(
+                contender_path.clone(),
+                Stage::ReclaimRemove,
+                Box::new(move |_| {
+                    ready_tx.send(()).unwrap();
+                    resume_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Ok(())
+                }),
+            );
+            QueueAuditLock::acquire_within(contender_path, Duration::from_millis(30))
+        });
+        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let owner = QueueAuditLock::acquire(&target).unwrap();
+        let payload = fs::read(&locked).unwrap();
+        resume_tx.send(()).unwrap();
+        let contended = contender.join().unwrap().unwrap();
+        assert!(
+            contended.is_none(),
+            "a stale reclaimer acquired beside the new owner"
+        );
+        assert_eq!(fs::read(&locked).unwrap(), payload);
+        drop(owner);
+        assert!(!locked.exists());
+        let successor = QueueAuditLock::acquire(&target).unwrap();
+        drop(successor);
+        assert!(!locked.exists());
+    }
+
+    #[test]
+    fn audit_live_guard_denies_replacement_and_releases_only_its_owned_object() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("session.queue-audit.jsonl");
+        let locked = queue_audit_lock_path(&target);
+        let moved = directory.path().join("moved.lock");
+        let owner = QueueAuditLock::acquire(&target).unwrap();
+        let payload = fs::read(&locked).unwrap();
+        if fs::remove_file(&locked).is_ok() {
+            let successor = QueueAuditLock::acquire(&target).unwrap();
+            let successor_payload = fs::read(&locked).unwrap();
+            drop(owner);
+            assert_eq!(fs::read(&locked).unwrap(), successor_payload);
+            drop(successor);
+            panic!("a live audit lock pathname was removable");
+        }
+        assert!(fs::write(&locked, b"replacement").is_err());
+        assert!(
+            fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&locked)
+                .is_err()
+        );
+        assert!(fs::rename(&locked, &moved).is_err());
+        assert!(crate::session::create_owned_lock_file(&locked).is_err());
+        assert_eq!(fs::read(&locked).unwrap(), payload);
+        drop(owner);
+        let successor = QueueAuditLock::acquire(&target).unwrap();
+        drop(successor);
+        assert!(!locked.exists());
+    }
+
+    #[test]
+    fn audit_payload_write_failure_closes_the_owned_lock_and_allows_a_successor() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("session.queue-audit.jsonl");
+        let locked = queue_audit_lock_path(&target);
+        let _hook = Guard::install(
+            locked.clone(),
+            Stage::PayloadWrite,
+            Box::new(|file| {
+                let mut file = file.expect("the acquired object must stay open");
+                file.write_all(b"partial")?;
+                Err(std::io::Error::other("injected payload write failure"))
+            }),
+        );
+        let error = QueueAuditLock::acquire(&target).unwrap_err();
+        assert!(format!("{error:#}").contains("injected payload write failure"));
+        assert!(!locked.exists(), "an owned failed-create object leaked");
+        let successor = QueueAuditLock::acquire(&target).unwrap();
+        drop(successor);
+        assert!(!locked.exists());
+    }
+
+    #[test]
+    fn audit_pending_delete_reader_preserves_denial_then_allows_successor() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("session.queue-audit.jsonl");
+        let locked = queue_audit_lock_path(&target);
+        let owner = QueueAuditLock::acquire(&target).unwrap();
+        let reader = fs::File::open(&locked).unwrap();
+        drop(owner);
+        match QueueAuditLock::acquire_within(locked.clone(), Duration::from_millis(20)) {
+            Err(error) => assert!(matches!(
+                error
+                    .downcast_ref::<std::io::Error>()
+                    .unwrap()
+                    .raw_os_error(),
+                Some(5 | 32 | 303)
+            )),
+            Ok(owner) => assert!(owner.is_none(), "pending deletion admitted another owner"),
+        }
+        drop(reader);
+        let successor = QueueAuditLock::acquire(&target).unwrap();
+        drop(successor);
+        assert!(!locked.exists());
+    }
+}
+
+#[cfg(not(windows))]
 impl Drop for QueueAuditLock {
     fn drop(&mut self) {
         if self.still_held() {
@@ -5769,6 +6194,9 @@ fn legacy_turn_lines(
             entry
                 .fields
                 .push(("codenessApiFormat".to_owned(), json!(format)));
+            if turn.role == "system" {
+                entry.fields.push(("codenessRole".to_owned(), json!("system")));
+            }
         }
         if let Some(branch) = git_branch {
             entry.fields.push(("gitBranch".to_owned(), json!(branch)));
@@ -5971,17 +6399,35 @@ pub fn write_legacy_transcript_with_outcome(
         body.push_str(line);
         body.push('\n');
     }
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)
-        .with_context(|| format!("could not create a temporary file in {}", parent.display()))?;
+    let destination = crate::fs_atomic::persist_destination(&path).with_context(|| {
+        format!(
+            "could not resolve legacy transcript parent for {}",
+            path.display()
+        )
+    })?;
+    let temp_parent = destination
+        .parent()
+        .context("legacy transcript has no parent")?;
+    let mut temporary = tempfile::NamedTempFile::new_in(temp_parent).with_context(|| {
+        format!(
+            "could not create a temporary file in {}",
+            temp_parent.display()
+        )
+    })?;
     {
         use std::io::Write as _;
         temporary
             .write_all(body.as_bytes())
             .with_context(|| format!("could not write {}", temporary.path().display()))?;
     }
-    temporary.as_file().sync_all().ok();
+    temporary.as_file().sync_all().with_context(|| {
+        format!(
+            "could not flush legacy transcript replacement for {}",
+            path.display()
+        )
+    })?;
     temporary
-        .persist(&path)
+        .persist(&destination)
         .map_err(|error| error.error)
         .with_context(|| format!("could not commit legacy transcript {}", path.display()))?;
     Ok(LegacyMirrorWrite {
@@ -6257,8 +6703,166 @@ fn append_mirror_line(path: &Path, line: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
     use serde_json::json;
     use std::fs;
+
+    proptest! {
+        #[test]
+        fn strict_transcript_utf8_matches_std_for_generated_bytes_and_chunk_partitions(
+            bytes in prop_oneof![
+                prop::collection::vec(any::<u8>(), 0..2048),
+                prop::collection::vec(any::<char>(), 0..256)
+                    .prop_map(|characters| characters.into_iter().collect::<String>().into_bytes()),
+            ],
+            chunk_boundaries in prop::collection::vec(any::<usize>(), 0..64),
+        ) {
+            let expected_valid = std::str::from_utf8(&bytes).is_ok();
+            let mut boundaries = chunk_boundaries
+                .into_iter()
+                .map(|boundary| boundary % (bytes.len() + 1))
+                .collect::<Vec<_>>();
+            boundaries.extend([0, bytes.len()]);
+            boundaries.sort_unstable();
+            let mut utf8 = Utf8Pending::default();
+            let mut result = Ok(());
+            let mut offset = 0;
+            for boundary in boundaries {
+                if result.is_ok() {
+                    result = utf8.push(&bytes[offset..boundary]);
+                    if result.is_ok() {
+                        prop_assert!(utf8.len <= 3);
+                    }
+                }
+                offset = boundary;
+            }
+            if result.is_ok() {
+                result = utf8.finish();
+            }
+            prop_assert_eq!(result.is_ok(), expected_valid);
+        }
+    }
+
+    #[test]
+    fn strict_transcript_utf8_accepts_every_character_boundary_split() {
+        let text = "ASCIIé中🦀tail";
+        for split in 0..=text.len() {
+            let mut utf8 = Utf8Pending::default();
+            utf8.push(&text.as_bytes()[..split]).unwrap();
+            utf8.push(&text.as_bytes()[split..]).unwrap();
+            utf8.finish().unwrap();
+        }
+        let mut utf8 = Utf8Pending::default();
+        for byte in text.as_bytes() {
+            utf8.push(std::slice::from_ref(byte)).unwrap();
+        }
+        utf8.finish().unwrap();
+    }
+
+    #[test]
+    fn strict_transcript_stream_handles_one_byte_reads_with_bom_and_unicode() {
+        struct OneByteRead<'a>(&'a [u8]);
+        impl Read for OneByteRead<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                let count = buffer.len().min(self.0.len()).min(1);
+                buffer[..count].copy_from_slice(&self.0[..count]);
+                self.0 = &self.0[count..];
+                Ok(count)
+            }
+        }
+        let source = format!(
+            "\u{feff}{}\r\n",
+            json!({
+                "type":"user", "uuid":"one", "message":{"content":"é中🦀"}
+            })
+        );
+        let transcript = read_transcript_stream(
+            Path::new("one-byte-child.jsonl"),
+            OneByteRead(source.as_bytes()),
+            source.len() as u64,
+            true,
+        )
+        .unwrap();
+        assert_eq!(transcript.entries.len(), 1);
+        assert!(transcript.quarantine.is_empty());
+        assert_eq!(transcript.entries[0].raw["message"]["content"], "é中🦀");
+        assert_eq!(transcript.stats.bytes_read, source.len() as u64);
+    }
+
+    #[test]
+    fn strict_transcript_utf8_rejects_invalid_and_incomplete_sequences() {
+        let invalid: &[&[u8]] = &[
+            b"\xff",
+            b"\xc0\xaf",
+            b"\xe0\x80\x80",
+            b"\xed\xa0\x80",
+            b"\xf4\x90\x80\x80",
+            b"\xf5\x80\x80\x80",
+            b"\x80",
+            b"\xc2A",
+            b"\xe4\xb8",
+            b"\xf0\x9f\xa6",
+        ];
+        for bytes in invalid {
+            for split in 0..=bytes.len() {
+                let mut utf8 = Utf8Pending::default();
+                let result = utf8
+                    .push(&bytes[..split])
+                    .and_then(|()| utf8.push(&bytes[split..]))
+                    .and_then(|()| utf8.finish());
+                assert!(result.is_err(), "bytes={bytes:?}, split={split}");
+            }
+        }
+    }
+
+    #[test]
+    fn strict_transcript_growth_after_the_stat_gate_is_bounded() {
+        struct CountedRead {
+            bytes: std::io::Cursor<Vec<u8>>,
+            count: std::rc::Rc<std::cell::Cell<usize>>,
+        }
+        impl Read for CountedRead {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                let count = self.bytes.read(buffer)?;
+                self.count.set(self.count.get() + count);
+                Ok(count)
+            }
+        }
+        // A source that was admitted by stat may subsequently grow. The stream
+        // parser must stop at budget+1, including an unterminated physical line.
+        let count = std::rc::Rc::new(std::cell::Cell::new(0));
+        let source = CountedRead {
+            bytes: std::io::Cursor::new(vec![b'x'; 4096]),
+            count: count.clone(),
+        };
+        let path = Path::new("grew-child.jsonl");
+        let error = read_transcript_stream(path, source, 64, true).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("grew-child.jsonl"), "{message}");
+        assert!(
+            message.contains("grew past the 64-byte read limit"),
+            "{message}"
+        );
+        assert_eq!(count.get(), 65, "the underlying source stays bounded");
+    }
+
+    #[test]
+    fn strict_transcript_budget_sentinel_does_not_turn_valid_unicode_into_invalid_utf8() {
+        // Both limits force Take's sentinel to cut a complete source character.
+        // This is a grown source, not a source containing invalid UTF-8.
+        for (source, budget) in [("中".as_bytes(), 1), ("🦀".as_bytes(), 2)] {
+            let error = read_transcript_stream(
+                Path::new("unicode-grown-child.jsonl"),
+                std::io::Cursor::new(source),
+                budget,
+                true,
+            )
+            .unwrap_err();
+            let message = format!("{error:#}");
+            assert!(message.contains("read limit; reading stopped"), "{message}");
+            assert!(!message.contains("valid UTF-8"), "{message}");
+        }
+    }
 
     /// Legacy `stripBOM` parity (`src/utils/jsonRead.ts`, probed under bun):
     /// a leading document BOM is stripped, so the first entry loads with an
@@ -10073,5 +10677,58 @@ mod queue_audit_sink_tests {
         sink.record(ops(&[("dequeue", None)]));
         let metrics = sink.flush();
         assert!(metrics.failed >= 2, "{metrics:?}");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_long_path_tests {
+    use super::*;
+
+    #[test]
+    fn long_parent_jsonl_full_rewrite_preserves_public_path_and_valid_records() {
+        let (scratch, parent) = crate::fs_atomic::long_windows_test_parent();
+        let mut session = Session::new(None);
+        session.id = "long-path-jsonl".into();
+        session.metadata.cwd = Some(scratch.path().to_string_lossy().into_owned());
+        session.messages.push(Message::user("first"));
+        let first = write_legacy_transcript_with_outcome(&parent, &session).unwrap();
+        assert!(!first.appended);
+        assert_eq!(
+            first.path,
+            legacy_transcript_path(&parent, scratch.path(), &session.id)
+        );
+        session.messages.push(Message::assistant("second".into()));
+        let next = write_legacy_transcript_with_outcome(&parent, &session).unwrap();
+        assert!(
+            !next.appended,
+            "no append bookkeeping: exercise full atomic rewrite twice"
+        );
+        assert_eq!(next.path, first.path);
+        let transcript = read_transcript(&next.path).unwrap();
+        assert!(transcript.quarantine.is_empty());
+        let text = fs::read_to_string(&next.path).unwrap();
+        assert!(text.contains("first") && text.contains("second"));
+        assert_eq!(next.path.parent().unwrap().read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn long_parent_failed_jsonl_rewrite_retains_the_old_mirror() {
+        let (scratch, parent) = crate::fs_atomic::long_windows_test_parent();
+        let mut session = Session::new(None);
+        session.id = "long-path-jsonl-protected".into();
+        session.metadata.cwd = Some(scratch.path().to_string_lossy().into_owned());
+        session.messages.push(Message::user("only copy"));
+        let path = write_legacy_transcript(&parent, &session).unwrap();
+        let old = fs::read(&path).unwrap();
+        let permissions = fs::metadata(&path).unwrap().permissions();
+        let mut readonly = permissions.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&path, readonly).unwrap();
+        session.messages.push(Message::user("must not land"));
+        let outcome = write_legacy_transcript(&parent, &session);
+        fs::set_permissions(&path, permissions).unwrap();
+        assert!(outcome.is_err());
+        assert_eq!(fs::read(&path).unwrap(), old);
+        assert_eq!(path.parent().unwrap().read_dir().unwrap().count(), 1);
     }
 }

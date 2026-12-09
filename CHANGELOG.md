@@ -7,6 +7,97 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 2026-12-09 round-7 hardening (eight-dimension review)
+
+- Right-click paste no longer submits: when the clipboard snapshot matcher
+  cannot own a native paste burst (locked clipboard, single-line clipboard,
+  wire-format drift), the already-queued burst is grouped into one editable
+  paste instead of leaking its CR records to crossterm as Enter/Submit.
+  Fragmented paste tails (matcher recovering a prefix) fail closed the same
+  way for any run carrying a newline. Ordinary typing, lone Enter keys, and
+  chords are never grouped.
+- Streamed assistant/reasoning text repaints coalesce to at most one band
+  repaint per 40 ms on the production `report_turn_event` path; held-back
+  deltas merge and flush ahead of any non-text event and on the 50 ms busy
+  tick. Direct `LiveBand::apply` callers keep byte-identical behaviour.
+- The public (`USER_TYPE != ant`) doing-tasks prompt section now carries the
+  verify-before-reporting-completion and faithful-reporting bullets that
+  were previously internal-only; golden prompt cases and wire hashes were
+  regenerated for the nine affected cases.
+- Unknown OpenAI-compatible models now start from the reasoning-capable
+  32k output allowance regardless of effort instead of 8192 (which reasoning
+  alone routinely exhausts); a gateway rejection still lowers and caches a
+  smaller ceiling via the existing retry ladder.
+- WebFetch/WebSearch honour cancellation: both run on a detached worker
+  polled at 25 ms, so Esc (and subagent tool timeouts, which flip the same
+  flag) abandon the call instead of waiting out the 60 s/30 s client
+  timeouts.
+- Chrome native host no longer deadlocks `stop()`: stdout writes moved to a
+  dedicated writer thread behind a bounded queue (`try_send`, drop frame
+  when full). The `HostCore` lock is never held across a stdout write, and
+  `stop()` drains the writer with a bounded wait before detaching it.
+- The panic hook's terminal restore now runs only on the thread that armed
+  it (caught worker/subagent panics no longer tear down the live TUI), and
+  the restore sequence gained the alt-screen exit, SGR reset and autowrap
+  restore legs so an owner-thread panic cannot strand the shell inside the
+  alternate screen.
+- Toolchain pinned via `rust-toolchain.toml` (1.100.1, the verified build
+  compiler); `scripts/setup.bat` now fails below the 1.98 MSRV instead of
+  only printing a warning, and installs the pinned toolchain instead of
+  floating `stable`.
+- Disk layout unified: `.cargo/config.toml` points Cargo at one shared
+  sibling cache (`E:\claudex\cargo-target-codeness` in the canonical
+  layout), and `scripts/disk.ps1` reports cache sizes, prunes the legacy
+  repo-local `target\`, sweeps stale codeness temp dirs, and can guard
+  free space before builds.
+- `.gitignore`: removed the global `*.json` ignore (new JSON fixtures were
+  silently swallowed) and added `.env*`, key-material, `artifacts/`,
+  `release-notes.md`, `lcov.info` and `proptest-regressions/` rules.
+
+### 2026-12-08 input and output integrity
+- Anthropic-family requests translate `xhigh` to the model's declared `max`
+  capability or otherwise `high`, without changing Chat/Responses encoding.
+- Native input handles a late CRLF tail independently of current clipboard
+  availability and recognizes a subsequent non-newline-leading paste in the
+  same poll. When the snapshot matcher cannot own a right-click paste burst
+  (locked clipboard, single-line clipboard, wire-format drift), the queued
+  burst is grouped into one editable paste instead of leaking its CR records
+  as Submit keys, so right-click paste never sends without a distinct Enter.
+  Legacy console records still cannot distinguish a hand-typed Enter inside
+  the same burst from a pasted newline; that ambiguity stays with the draft.
+- An owned unmodified right-button press in a focused local Windows composer
+  with active mouse capture inserts clipboard text through the editable paste
+  path, including while a turn runs; it does not submit the prompt. SSH, lost
+  focus, modals, disabled capture and disabled clicks cannot claim that path.
+  Modal handoff also waits for an already-stopping busy input reader to join.
+  Terminal hosts that bypass mouse delivery remain outside this guarantee.
+- Foreground shell capture refuses before running a command if its output
+  sink cannot be created. Write/flush failures and persistence caps retain
+  available evidence with an explicit incomplete-output notice and actual
+  saved byte counts, including after either tool-result offload stage.
+- Source release publishing depends on a Windows build and smoke check of the
+  exact source ZIP artifact being published. Explicit release assets contain
+  only that verified source archive and its SHA-256 sidecar, not executables.
+- Main Responses requests retain opaque native reasoning separately from public
+  summaries, bind replay to the effective endpoint/model, and refuse missing
+  replay state or conflicting managed-input overrides. Gateways must support
+  `store:false` and `reasoning.encrypted_content`; no silent lossy fallback.
+- Text-only main turns use the same rich-history transport as image turns,
+  including when tools are disabled. Provider usage is retained locally without
+  counting the request twice in global accounting.
+- Streaming requests accept a gateway's explicit JSON response on the first
+  request instead of discarding it as empty SSE and posting again. Responses
+  tool ordering follows canonical output indices for both JSON and SSE.
+- Native JSONL mirrors stamp system roles explicitly and restore the flat and
+  rich tracks together. Untagged legacy user text is never guessed to be a
+  system prompt; an ambiguous native transcript still fails closed.
+- Explicit system-prompt replacement on resume updates flat, rich and saved
+  history together after checked replay and cancellation checks. It uses the
+  loaded session rather than a previous chat's registry and preserves native
+  items, tool results and their order instead of rebuilding them from text.
+- Descriptionless file suggestions use the available terminal row instead of
+  reserving an empty description column; described commands keep two columns.
+
 ### 2026-12-05 MCP tool-name collision resolution
 - Two MCP servers whose config keys normalize onto the same public prefix
   (`my.srv` / `my_srv`) and expose a same-named tool no longer leave one tool

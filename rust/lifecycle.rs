@@ -499,7 +499,7 @@ impl CancellationToken {
 #[derive(Debug)]
 pub struct DaemonLease {
     path: PathBuf,
-    owner: bool,
+    file: Option<File>,
     info: DaemonLeaseInfo,
 }
 
@@ -535,6 +535,28 @@ enum LeaseReclaim {
 /// bounding that path, so it needs a number; `RegistryLock::acquire` gets the same
 /// protection from its `for _ in 0..100` loop, which bounds every arm at once.
 const DAEMON_LEASE_MAX_CHANGES: u32 = 100;
+
+fn create_daemon_lease_file(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const DELETE: u32 = 0x0001_0000;
+        // Readers may inspect the owner, but a live lease cannot be modified,
+        // renamed or replaced. Delete the same file object when its final
+        // handle closes, so an old guard cannot unlink a successor by path.
+        const FILE_SHARE_READ: u32 = 1;
+        const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+        options
+            .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
+    }
+    options.open(path)
+}
 
 fn daemon_lease_reclaim(first: Option<&str>, second: Option<&str>, changes: u32) -> LeaseReclaim {
     if first == second {
@@ -580,7 +602,7 @@ impl DaemonLease {
         let mut attempts = 0;
         let mut changes = 0;
         let mut file = loop {
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
+            match create_daemon_lease_file(&path) {
                 Ok(file) => break file,
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                     let contents = fs::read_to_string(&path).ok();
@@ -662,10 +684,11 @@ impl DaemonLease {
         };
         file.write_all(&bytes)
             .with_context(|| format!("could not write daemon lease {}", path.display()))?;
-        file.sync_all().ok();
+        file.sync_all()
+            .with_context(|| format!("could not sync daemon lease {}", path.display()))?;
         Ok(Self {
             path,
-            owner: true,
+            file: Some(file),
             info,
         })
     }
@@ -684,15 +707,23 @@ impl DaemonLease {
     }
 
     fn remove_file(&mut self) -> Result<()> {
-        if self.owner {
-            match fs::remove_file(&self.path) {
-                Ok(()) => self.owner = false,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.owner = false,
-                Err(error) => {
-                    return Err(error).with_context(|| {
-                        format!("could not release daemon lease {}", self.path.display())
-                    });
-                }
+        let Some(file) = self.file.take() else {
+            return Ok(());
+        };
+        drop(file);
+        // Windows deletes this lease from the owning handle's
+        // FILE_FLAG_DELETE_ON_CLOSE. The path must never be re-opened or
+        // unlinked here: a stale guard could otherwise remove a successor.
+        // Keep the non-Windows test facade's historical cleanup semantics;
+        // the shipped CLI is guarded Windows-only at the crate boundary.
+        #[cfg(not(windows))]
+        match fs::remove_file(&self.path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("could not release daemon lease {}", self.path.display())
+                });
             }
         }
         Ok(())
@@ -1348,6 +1379,9 @@ fn registry_lock_is_stale(
 #[derive(Debug)]
 struct RegistryLock {
     path: PathBuf,
+    /// Retaining the handle closes the create-before-payload stale-lock race.
+    /// Windows also deletes this exact file object on close.
+    _file: File,
     /// The exact bytes written to the lock file. [`Drop`] compares them before
     /// unlinking so a lock that was judged stale and replaced by another owner
     /// is not deleted out from under its new holder.
@@ -1359,7 +1393,7 @@ impl RegistryLock {
         let payload = RegistryLockPayload::current();
         let bytes = payload.encode();
         for _ in 0..100 {
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
+            match create_registry_lock_file(&path) {
                 Ok(mut file) => {
                     file.write_all(bytes.as_bytes()).with_context(|| {
                         format!("could not write registry lock {}", path.display())
@@ -1367,6 +1401,7 @@ impl RegistryLock {
                     file.sync_all().ok();
                     return Ok(Self {
                         path,
+                        _file: file,
                         token: bytes.clone(),
                     });
                 }
@@ -1401,6 +1436,17 @@ impl RegistryLock {
                         {
                             thread::sleep(Duration::from_millis(10));
                         }
+                        Err(remove_error)
+                            if remove_error.kind() == std::io::ErrorKind::PermissionDenied =>
+                        {
+                            // A newly-created Windows owner retains a handle
+                            // that deliberately denies delete/rename while it
+                            // writes the payload. Re-read after the short
+                            // initialization window instead of treating that
+                            // live owner as a terminal cleanup failure.
+                            thread::sleep(Duration::from_millis(10));
+                            continue;
+                        }
                         Err(remove_error) => {
                             return Err(remove_error).with_context(|| {
                                 format!("could not reclaim registry lock {}", path.display())
@@ -1420,30 +1466,48 @@ impl RegistryLock {
     }
 }
 
+fn create_registry_lock_file(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const DELETE: u32 = 0x0001_0000;
+        const FILE_SHARE_READ: u32 = 1;
+        const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+        options
+            .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
+    }
+    options.open(path)
+}
+
 impl Drop for RegistryLock {
     fn drop(&mut self) {
-        // Release atomically. Read-then-unlink leaves a window in which a
-        // successor reclaimed the stale path and created its own lock between
-        // the comparison and the removal, after which the removal frees the
-        // successor's lock. Rename the path out of the way first, then compare
-        // the moved file: the destination is ours or a successor's, never a
-        // third writer's in between.
-        static RELEASE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let Some(name) = self.path.file_name().and_then(|name| name.to_str()) else {
-            return;
-        };
-        let seq = RELEASE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let private = self
-            .path
-            .with_file_name(format!(".{name}.release.{}.{seq}", std::process::id()));
-        if fs::rename(&self.path, &private).is_err() {
-            return;
-        }
-        if fs::read_to_string(&private).ok().as_deref() == Some(self.token.as_str()) {
-            let _ = fs::remove_file(&private);
-        } else {
-            // The path now belongs to another owner; put its lock back.
-            let _ = fs::rename(&private, &self.path);
+        // Windows deletes the exact owned file object on final-handle close.
+        // The Unix fallback removes only the matching token and keeps the
+        // historical rename-before-check protection.
+        #[cfg(not(windows))]
+        {
+            static RELEASE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let Some(name) = self.path.file_name().and_then(|name| name.to_str()) else {
+                return;
+            };
+            let seq = RELEASE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let private = self
+                .path
+                .with_file_name(format!(".{name}.release.{}.{seq}", std::process::id()));
+            if fs::rename(&self.path, &private).is_err() {
+                return;
+            }
+            if fs::read_to_string(&private).ok().as_deref() == Some(self.token.as_str()) {
+                let _ = fs::remove_file(&private);
+            } else {
+                let _ = fs::rename(&private, &self.path);
+            }
         }
     }
 }
@@ -5334,6 +5398,61 @@ mod tests {
         DaemonLease::acquire(&path, "second").unwrap();
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn daemon_lease_old_guard_cannot_delete_a_successor_or_admit_a_third_owner() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("daemon.lock");
+        let original = DaemonLease::acquire(&path, "original").unwrap();
+        let original_bytes = fs::read(&path).unwrap();
+        match fs::remove_file(&path) {
+            Ok(()) => {
+                // Deterministic old-red path: the original guard is alive while
+                // B takes its vacated pathname. Dropping A used to unlink B,
+                // admitting C beside B. No PID reuse, sleeps or process kills.
+                let successor = DaemonLease::acquire(&path, "successor").unwrap();
+                let successor_bytes = fs::read(&path).unwrap();
+                drop(original);
+                let successor_survived = fs::read(&path).ok() == Some(successor_bytes);
+                let third = DaemonLease::acquire(&path, "third");
+                let third_entered = third.is_ok();
+                drop(third);
+                drop(successor);
+                panic!(
+                    "live lease pathname was replaceable; successor_survived={successor_survived}, \
+                     third_owner_entered={third_entered}"
+                );
+            }
+            Err(error) => {
+                assert!(matches!(error.raw_os_error(), Some(5 | 32 | 303)), "{error}");
+                assert_eq!(fs::read(&path).unwrap(), original_bytes);
+                assert!(DaemonLease::acquire(&path, "third").is_err());
+                drop(original);
+                let successor = DaemonLease::acquire(&path, "successor").unwrap();
+                assert_eq!(successor.info().kind, "successor");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn daemon_lease_live_handle_denies_write_truncate_delete_and_rename() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("daemon.lock");
+        let renamed = directory.path().join("renamed.lock");
+        let lease = DaemonLease::acquire(&path, "exclusive").unwrap();
+        let before = fs::read(&path).unwrap();
+        assert!(matches!(daemon_status(&path), DaemonStatus::Running(_)));
+        assert!(OpenOptions::new().write(true).open(&path).is_err());
+        assert!(OpenOptions::new().write(true).truncate(true).open(&path).is_err());
+        assert!(fs::rename(&path, &renamed).is_err());
+        assert!(fs::remove_file(&path).is_err());
+        assert!(OpenOptions::new().write(true).create_new(true).open(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        lease.release().unwrap();
+        assert!(!path.exists());
+    }
+
     #[test]
     fn daemon_supervisor_reaps_and_releases_workers() {
         let directory = tempdir().unwrap();
@@ -5718,6 +5837,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(windows))]
     fn dropping_a_replaced_lock_leaves_the_successor_in_place() {
         let directory = tempdir().unwrap();
         let path = directory.path().join(".successor.lock");
@@ -5740,6 +5860,25 @@ mod tests {
             "a replaced lock belongs to its new holder; drop must not unlink it"
         );
         fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn registry_lock_handle_denies_replacement_and_deletes_its_file_on_drop() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join(".owned.lock");
+        let lock = RegistryLock::acquire(path.clone()).unwrap();
+        let bytes = fs::read(&path).unwrap();
+
+        assert!(fs::write(&path, b"replacement").is_err());
+        assert!(fs::remove_file(&path).is_err());
+        assert!(fs::rename(&path, directory.path().join("moved.lock")).is_err());
+        let error = RegistryLock::acquire(path.clone()).unwrap_err();
+        assert!(error.to_string().contains("being modified"), "{error:#}");
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+
+        drop(lock);
+        assert!(!path.exists(), "closing the owner must delete its file object");
     }
 
     #[test]

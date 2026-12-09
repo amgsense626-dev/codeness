@@ -1,0 +1,9 @@
+# Unified build cache: keep Cargo's target directory out of the checkout so
+# every local lane shares one bounded cache under the parent folder
+# (E:\claudex\cargo-target-codeness in the canonical layout). The path is
+# relative to this workspace root; CI and other clones get a sibling
+# cargo-target-codeness directory of their own. Override with
+# CARGO_TARGET_DIR when a lane needs isolation (see .gitignore: .lane-target/).
+# Steward the cache with scripts/disk.ps1 (report, prune legacy, space guard).
+[build]
+target-dir = "../cargo-target-codeness"

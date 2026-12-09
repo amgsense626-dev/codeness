@@ -765,8 +765,8 @@ const LEGACY_VALUE_NAMES: &[(&str, &str)] = &[
     ("worktree", "name"),
 ];
 
-// Keep the legacy four-value prefix in diagnostics; none and auto are Rust extensions.
-const EFFORT_CHOICES: &str = "low, medium, high, max, none, auto";
+// Keep the legacy four-value prefix in diagnostics; the remaining levels are Rust extensions.
+const EFFORT_CHOICES: &str = "low, medium, high, max, xhigh, none, auto";
 
 pub(crate) fn cli_effort_level(value: &str) -> Option<&'static str> {
     EFFORT_CHOICES
@@ -1443,7 +1443,7 @@ pub struct Options {
         value_parser = parse_task_budget
     )]
     pub task_budget: Option<u64>,
-    /// Effort for this process: low, medium, high, max, none, or auto.
+    /// Effort for this process: low, medium, high, xhigh, max, none, or auto.
     ///
     /// Rust extensions: none turns thinking off; auto ignores the saved level
     /// and leaves effort to the provider. Neither changes the saved setting.
@@ -2973,7 +2973,7 @@ mod tests {
             ),
             (
                 &["codeness", "--effort", "bogus"][..],
-                "error: option '--effort <level>' argument 'bogus' is invalid. It must be one of: low, medium, high, max, none, auto\n",
+                "error: option '--effort <level>' argument 'bogus' is invalid. It must be one of: low, medium, high, max, xhigh, none, auto\n",
             ),
             (
                 &["codeness", "--input-format", "bogus"][..],
@@ -3004,7 +3004,7 @@ mod tests {
         let cases = [
             (
                 &["codeness", "--effort=bogus"][..],
-                "error: option '--effort <level>' argument 'bogus' is invalid. It must be one of: low, medium, high, max, none, auto\n",
+                "error: option '--effort <level>' argument 'bogus' is invalid. It must be one of: low, medium, high, max, xhigh, none, auto\n",
             ),
             (
                 &["codeness", "--input-format=bogus"][..],
@@ -3793,6 +3793,7 @@ mod tests {
     fn effort_argv_is_lowercased_and_membership_checked_per_occurrence() {
         for (raw, expected) in [
             ("HIGH", "high"),
+            ("XHIGH", "xhigh"),
             ("Max", "max"),
             ("MEDIUM", "medium"),
             ("low", "low"),

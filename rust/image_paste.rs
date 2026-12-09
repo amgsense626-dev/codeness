@@ -603,9 +603,57 @@ unsafe extern "system" {
 /// `CloseClipboard`.
 pub struct Win32Clipboard;
 
+/// The composer must distinguish an empty/image-only clipboard from a failed
+/// read before deciding whether a native synthetic newline can be a key.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ClipboardTextRead {
+    Text(String),
+    NoText,
+    Unavailable,
+}
+
+fn read_clipboard_text_once(
+    open: impl FnOnce() -> bool,
+    close: impl FnOnce(),
+    has_text: impl FnOnce() -> bool,
+    read: impl FnOnce() -> Option<String>,
+) -> ClipboardTextRead {
+    if !open() {
+        return ClipboardTextRead::Unavailable;
+    }
+    let result = if has_text() {
+        read().map_or(ClipboardTextRead::Unavailable, ClipboardTextRead::Text)
+    } else {
+        ClipboardTextRead::NoText
+    };
+    close();
+    result
+}
+
 impl Win32Clipboard {
     pub fn new() -> Self {
         Self
+    }
+
+    /// One nonblocking attempt for the composer broker, which owns its own
+    /// bounded retry clock. Other ClipboardReader callers keep with_open's
+    /// existing retry behavior.
+    pub(crate) fn try_read_text(&self) -> ClipboardTextRead {
+        read_clipboard_text_once(
+            || unsafe { OpenClipboard(null_mut()) != 0 },
+            || unsafe {
+                CloseClipboard();
+            },
+            || unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 },
+            || {
+                let handle = unsafe { GetClipboardData(CF_UNICODETEXT) };
+                if handle.is_null() {
+                    None
+                } else {
+                    unsafe { unicode_text(handle) }
+                }
+            },
+        )
     }
 
     /// Run `read` with the clipboard open, retrying while another process holds
@@ -944,6 +992,58 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::{FakeClipboard, one_pixel_dib};
     use super::*;
+
+    #[test]
+    fn clipboard_text_unavailable_does_not_touch_unopened_payload() {
+        assert_eq!(
+            read_clipboard_text_once(
+                || false,
+                || panic!("closed an unopened clipboard"),
+                || panic!("queried an unopened clipboard"),
+                || panic!("read an unopened clipboard"),
+            ),
+            ClipboardTextRead::Unavailable
+        );
+    }
+
+    #[test]
+    fn clipboard_text_no_format_is_readable_without_retry_or_payload_read() {
+        let closes = std::cell::Cell::new(0);
+        assert_eq!(
+            read_clipboard_text_once(
+                || true,
+                || closes.set(closes.get() + 1),
+                || false,
+                || panic!("image-only clipboard tried to read text"),
+            ),
+            ClipboardTextRead::NoText
+        );
+        assert_eq!(closes.get(), 1);
+    }
+
+    #[test]
+    fn clipboard_text_empty_value_and_failed_payload_have_distinct_results() {
+        for (text, expected) in [
+            (Some(String::new()), ClipboardTextRead::Text(String::new())),
+            (
+                Some("abc\r\n".to_owned()),
+                ClipboardTextRead::Text("abc\r\n".to_owned()),
+            ),
+            (None, ClipboardTextRead::Unavailable),
+        ] {
+            let closes = std::cell::Cell::new(0);
+            assert_eq!(
+                read_clipboard_text_once(
+                    || true,
+                    || closes.set(closes.get() + 1),
+                    || true,
+                    || text,
+                ),
+                expected
+            );
+            assert_eq!(closes.get(), 1);
+        }
+    }
 
     #[test]
     fn image_extensions_match_the_legacy_regex() {

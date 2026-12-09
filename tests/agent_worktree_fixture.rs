@@ -126,6 +126,10 @@ fn done() -> Value {
 }
 
 fn cli(dir: &Path, url: &str) -> Output {
+    cli_with_options(dir, url, &[], &[])
+}
+
+fn cli_with_options(dir: &Path, url: &str, flags: &[&str], extra_env: &[(&str, &str)]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
     command.env_clear();
     for name in ["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP"] {
@@ -163,6 +167,8 @@ fn cli(dir: &Path, url: &str) -> Output {
             "--allowed-tools",
             "Agent,Read,Write",
         ])
+        .args(flags)
+        .envs(extra_env.iter().copied())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = command.spawn().unwrap();
@@ -352,4 +358,212 @@ fn worktree_isolation_separates_the_child_and_cleans_up_when_clean() {
         "only the dirty worktree stays"
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "done");
+}
+
+// Eager instruction context is present before the child's first tool result.
+fn round05_write(path: &Path, text: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+fn round05_initial_files(project: &Path) {
+    for (relative, text) in [
+        ("managed/CLAUDE.md", "R05_MANAGED"),
+        ("home/.claude/CLAUDE.md", "R05_UPSTREAM_USER"),
+        ("doge/CLAUDE.md", "R05_LEGACY_USER"),
+        ("config/CLAUDE.md", "R05_NATIVE_USER"),
+        ("CLAUDE.md", "R05_PROJECT\n@./skip.md"),
+        ("skip.md", "R05_INCLUDED_FILE"),
+        ("CLAUDE.local.md", "R05_LOCAL"),
+        ("src/probe.rs", "a small child Read result"),
+        ("extra/CLAUDE.md", "R05_EXTRA_ROOT"),
+    ] {
+        round05_write(&project.join(relative), text);
+    }
+}
+
+fn round05_initial_exchange(
+    project: &Path,
+    flags: &[&str],
+    extra_env: &[(&str, &str)],
+    mut arguments: Value,
+) -> Vec<Value> {
+    arguments["description"] = json!("inspect initial instruction context");
+    arguments["prompt"] = json!("Read src/probe.rs and report.");
+    arguments["subagent_type"] = json!("general-purpose");
+    let (url, captured, worker) = provider(vec![
+        tool("r05-delegate", "Agent", arguments),
+        tool("r05-read", "Read", json!({"file_path":"src/probe.rs"})),
+        done(),
+        done(),
+    ]);
+    let managed = project.join("managed");
+    let mut env = vec![
+        // Use the existing admin-owned-path override so no test reads machine policy.
+        ("USER_TYPE", "ant"),
+        (
+            "CLAUDE_CODE_MANAGED_SETTINGS_PATH",
+            managed.to_str().unwrap(),
+        ),
+        ("CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS", "1"),
+        ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+        ("CODENESS_MAX_RETRIES", "0"),
+    ];
+    env.extend_from_slice(extra_env);
+    let output = cli_with_options(project, &url, flags, &env);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = captured.recv_timeout(Duration::from_secs(5)).unwrap();
+    worker.join().unwrap();
+    assert_eq!(
+        requests.len(),
+        4,
+        "the parent -> child -> Read -> child -> parent exchange must run"
+    );
+    assert!(result(&requests[2], "r05-read").contains("small child Read result"));
+    assert!(result(&requests[3], "r05-delegate").contains("done"));
+    requests
+}
+
+#[test]
+fn child_initial_instructions_follow_sources_exclusions_bare_and_extra_root_gates() {
+    let all = [
+        "R05_MANAGED",
+        "R05_UPSTREAM_USER",
+        "R05_LEGACY_USER",
+        "R05_NATIVE_USER",
+        "R05_PROJECT",
+        "R05_INCLUDED_FILE",
+        "R05_LOCAL",
+        "R05_EXTRA_ROOT",
+    ];
+    for case in [
+        "default",
+        "user-only",
+        "exclude",
+        "disabled",
+        "bare",
+        "bare-extra",
+        "bare-extra-without-optin",
+    ] {
+        let scratch = tempfile::tempdir().unwrap();
+        let project = scratch.path().join("project");
+        round05_initial_files(&project);
+        let extra = project.join("extra");
+        let mut flags = Vec::new();
+        let mut env = Vec::new();
+        let expected: &[&str] = match case {
+            "default" => &all[..7],
+            "user-only" => {
+                flags.extend(["--setting-sources", "user"]);
+                &all[..4]
+            }
+            "exclude" => {
+                flags.extend(["--settings", r#"{"claudeMdExcludes":["**/skip.md"]}"#]);
+                &[
+                    "R05_MANAGED",
+                    "R05_UPSTREAM_USER",
+                    "R05_LEGACY_USER",
+                    "R05_NATIVE_USER",
+                    "R05_PROJECT",
+                    "R05_LOCAL",
+                ]
+            }
+            "disabled" => {
+                env.push(("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1"));
+                &[]
+            }
+            "bare" => {
+                flags.push("--bare");
+                &[]
+            }
+            "bare-extra" => {
+                flags.extend(["--bare", "--add-dir", extra.to_str().unwrap()]);
+                env.push(("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", "1"));
+                &["R05_EXTRA_ROOT"]
+            }
+            "bare-extra-without-optin" => {
+                flags.extend(["--bare", "--add-dir", extra.to_str().unwrap()]);
+                &[]
+            }
+            _ => unreachable!(),
+        };
+        let requests = round05_initial_exchange(&project, &flags, &env, json!({}));
+        for (turn, body) in requests[1..3].iter().enumerate() {
+            let sent = body["messages"].to_string();
+            for marker in all {
+                let count = if expected.contains(&marker) { 1 } else { 0 };
+                assert_eq!(
+                    sent.matches(marker).count(),
+                    count,
+                    "{case}, child turn {turn}, {marker}: {sent}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_child_with_a_different_cwd_rediscovers_its_own_root_instructions() {
+    let scratch = tempfile::tempdir().unwrap();
+    let parent = scratch.path().join("parent");
+    round05_initial_files(&parent);
+    let child = scratch.path().join("child");
+    round05_write(&child.join("CLAUDE.md"), "R05_CHILD_CWD");
+    round05_write(&child.join("src/probe.rs"), "a small child Read result");
+    let requests = round05_initial_exchange(&parent, &[], &[], json!({"cwd":child}));
+    assert!(requests[0]["messages"].to_string().contains("R05_PROJECT"));
+    for body in &requests[1..3] {
+        let sent = body["messages"].to_string();
+        assert_eq!(sent.matches("R05_CHILD_CWD").count(), 1, "{sent}");
+        assert!(
+            sent.contains("R05_NATIVE_USER"),
+            "the parent user home must remain selected: {sent}"
+        );
+        assert!(
+            !sent.contains("R05_PROJECT"),
+            "the parent access root is not an opted-in instruction root: {sent}"
+        );
+    }
+}
+
+#[test]
+fn a_worktree_child_reads_instruction_content_from_its_checkout() {
+    let scratch = tempfile::tempdir().unwrap();
+    let project = scratch.path().join("project");
+    round05_initial_files(&project);
+    git(&project, &["init", "-q"]);
+    git(&project, &["config", "user.email", "fixture@example.com"]);
+    git(&project, &["config", "user.name", "Fixture"]);
+    round05_write(&project.join("CLAUDE.md"), "R05_WORKTREE_HEAD");
+    git(&project, &["add", "CLAUDE.md", "src/probe.rs"]);
+    git(
+        &project,
+        &["commit", "-q", "-m", "initial instruction fixture"],
+    );
+    round05_write(&project.join("CLAUDE.md"), "R05_PARENT_DIRTY_INSTRUCTION");
+    let requests = round05_initial_exchange(&project, &[], &[], json!({"isolation":"worktree"}));
+    assert!(
+        !requests[0]["messages"]
+            .to_string()
+            .contains("R05_WORKTREE_HEAD")
+    );
+    for body in &requests[1..3] {
+        let sent = body["messages"].to_string();
+        assert_eq!(sent.matches("R05_WORKTREE_HEAD").count(), 1, "{sent}");
+        assert!(
+            sent.contains("worktrees"),
+            "the instruction path must name the actual checkout: {sent}"
+        );
+    }
+    // The shared eager loader also reads ancestor instructions. Since generated
+    // worktrees physically live under the parent repo, this test intentionally
+    // does not redefine the existing ancestor policy to reject the parent marker.
+    assert_eq!(
+        std::fs::read_to_string(project.join("CLAUDE.md")).unwrap(),
+        "R05_PARENT_DIRTY_INSTRUCTION"
+    );
 }

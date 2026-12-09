@@ -9,7 +9,7 @@ $destination = Join-Path $testRoot 'bin'
 $outside = 'C:\codeness-install-test-outside'
 $environmentNames = @(
     'CARGO_TARGET_DIR', 'CARGO_BUILD_TARGET_DIR', 'CARGO_BUILD_BUILD_DIR', 'CARGO_HOME',
-    'CARGO_TARGET_TMPDIR', 'TEMP', 'TMP', 'TMPDIR', 'npm_config_cache', 'RUSTUP_AUTO_INSTALL'
+    'CARGO_TARGET_TMPDIR', 'TEMP', 'TMP', 'TMPDIR', 'npm_config_cache', 'RUSTUP_AUTO_INSTALL', 'CARGO_BUILD_TARGET'
 )
 $originalEnvironment = @{}
 foreach ($name in $environmentNames) {
@@ -19,6 +19,9 @@ $originalCargo = Get-Item -LiteralPath 'Function:\cargo' -ErrorAction SilentlyCo
 $global:InstallLocalTestCargoCalls = [Collections.Generic.List[object]]::new()
 $global:InstallLocalTestReportedTarget = $targetRoot
 $global:InstallLocalTestBuildExitCode = 0
+$global:InstallLocalTestPackageId = 'path+file:///fixture/codeness#0.0.0'
+$global:InstallLocalTestArtifacts = @()
+$testSucceeded = $false
 
 function Assert-True {
     param([bool]$Condition, [string]$Message)
@@ -52,9 +55,13 @@ function global:cargo {
     })
     $global:LASTEXITCODE = 0
     if ($arguments[0] -eq 'metadata') {
-        @{ target_directory = $global:InstallLocalTestReportedTarget } | ConvertTo-Json -Compress
+        @{
+            target_directory = $global:InstallLocalTestReportedTarget
+            packages = @(@{ name = 'codeness'; id = $global:InstallLocalTestPackageId; manifest_path = (Join-Path $repoRoot 'Cargo.toml') })
+        } | ConvertTo-Json -Compress -Depth 5
     }
     elseif ($arguments[0] -eq 'build') {
+        foreach ($artifact in $global:InstallLocalTestArtifacts) { $artifact | ConvertTo-Json -Compress -Depth 5 }
         $global:LASTEXITCODE = $global:InstallLocalTestBuildExitCode
     }
     else {
@@ -69,11 +76,19 @@ try {
     Assert-True ($resolvedTestRoot.StartsWith('E:\claudex\', [StringComparison]::OrdinalIgnoreCase)) 'test directory must stay under E:\claudex'
     New-Item -ItemType Directory -Force -Path (Join-Path $targetRoot 'release') | Out-Null
     Set-Content -LiteralPath (Join-Path $targetRoot 'release\codeness.exe') -Value 'mock binary; never executed' -Encoding Ascii
+    $qualifiedBinary = Join-Path $targetRoot 'aarch64-pc-windows-msvc\release\codeness.exe'
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $qualifiedBinary) | Out-Null
+    Set-Content -LiteralPath $qualifiedBinary -Value 'fresh target-qualified mock binary; never executed' -Encoding Ascii
+    $global:InstallLocalTestArtifacts = @(@{
+        reason = 'compiler-artifact'; package_id = $global:InstallLocalTestPackageId
+        target = @{ name = 'codeness'; kind = @('bin') }; executable = $qualifiedBinary
+    })
 
     $env:CARGO_TARGET_DIR = $targetRoot
     $env:CARGO_BUILD_TARGET_DIR = $targetRoot
     $env:CARGO_BUILD_BUILD_DIR = $targetRoot
     $env:CARGO_HOME = Join-Path $testRoot 'cargo-home'
+    $env:CARGO_BUILD_TARGET = 'aarch64-pc-windows-msvc'
 
     foreach ($name in @('CARGO_TARGET_DIR', 'CARGO_BUILD_TARGET_DIR', 'CARGO_BUILD_BUILD_DIR', 'CARGO_HOME')) {
         $previous = [Environment]::GetEnvironmentVariable($name, 'Process')
@@ -91,7 +106,7 @@ try {
     $beforeNpmCache = $env:npm_config_cache
     Push-Location $testRoot
     try {
-        & $installer -Destination $destination -NoBuild -SkipVerify
+        & $installer -Destination $destination -NoBuild -SourceBinary (Join-Path $targetRoot 'release\codeness.exe') -SkipVerify
         Assert-True ((Get-Location).Path -eq $testRoot) 'installer changed the calling directory'
     }
     finally {
@@ -111,6 +126,12 @@ try {
     Assert-True ($env:npm_config_cache -eq $beforeNpmCache) 'installer did not restore the npm cache'
     Assert-True ((Get-FileHash -LiteralPath (Join-Path $destination 'codeness.exe')).Hash -eq (Get-FileHash -LiteralPath (Join-Path $targetRoot 'release\codeness.exe')).Hash) 'installed bytes differ from the source'
     Write-Host 'PASS: -NoBuild resolves metadata from another directory and scopes/restores writable paths'
+    $global:InstallLocalTestCargoCalls.Clear()
+    Assert-Throws { & $installer -Destination $destination -NoBuild -SkipVerify } '-NoBuild requires -SourceBinary'
+    Assert-Throws { & $installer -Destination $destination -NoBuild -SourceBinary $outside -SkipVerify } 'refusing to write outside'
+    Assert-Throws { & $installer -Destination $destination -SourceBinary $qualifiedBinary -SkipVerify } '-SourceBinary is supported only with -NoBuild'
+    Assert-True ($global:InstallLocalTestCargoCalls.Count -eq 0) 'Ambiguous NoBuild started Cargo'
+    Write-Host 'PASS: -NoBuild requires an explicit executable instead of guessing target configuration'
 
     $global:InstallLocalTestCargoCalls.Clear()
     $global:InstallLocalTestReportedTarget = $outside
@@ -128,7 +149,42 @@ try {
     $manifestIndex = [Array]::IndexOf($build.Arguments, '--manifest-path')
     Assert-True ($targetIndex -ge 0 -and $build.Arguments[$targetIndex + 1] -eq $targetRoot) 'build did not pin --target-dir'
     Assert-True ($manifestIndex -ge 0 -and $build.Arguments[$manifestIndex + 1] -eq (Join-Path $repoRoot 'Cargo.toml')) 'build did not pin --manifest-path'
-    Write-Host 'PASS: build pins the repository manifest and allowed target directory'
+    Assert-True ($build.Arguments -contains '--message-format=json-render-diagnostics') 'build did not request executable artifact evidence'
+    $installed = Join-Path $destination 'codeness.exe'
+    Assert-True ((Get-FileHash -LiteralPath $installed).Hash -eq (Get-FileHash -LiteralPath $qualifiedBinary).Hash) 'Installer copied the stale unqualified executable instead of Cargo artifact'
+    Assert-True ((Get-FileHash -LiteralPath $installed).Hash -ne (Get-FileHash -LiteralPath (Join-Path $targetRoot 'release\codeness.exe')).Hash) 'Target-qualified build selected stale unqualified bytes'
+    Write-Host 'PASS: build pins manifest/target and installs Cargo target-qualified executable artifact'
+
+    $installedHash = (Get-FileHash -LiteralPath $installed).Hash
+    $validArtifact = $global:InstallLocalTestArtifacts[0]
+    $siblingBinary = Join-Path $testRoot 'outside-target\codeness.exe'
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $siblingBinary) | Out-Null
+    Set-Content -LiteralPath $siblingBinary -Value 'ambiguous executable; never executed' -Encoding Ascii
+    foreach ($case in @(
+        @{ Artifacts = @(); Pattern = 'did not report exactly one executable' },
+        @{ Artifacts = @(@{ reason = 'compiler-artifact'; package_id = 'another-package'; target = @{ name = 'codeness'; kind = @('bin') }; executable = $qualifiedBinary }); Pattern = 'did not report exactly one executable' },
+        @{ Artifacts = @(@{ reason = 'compiler-artifact'; package_id = $global:InstallLocalTestPackageId; target = @{ name = 'another-bin'; kind = @('bin') }; executable = $qualifiedBinary }); Pattern = 'did not report exactly one executable' },
+        @{ Artifacts = @(@{ reason = 'compiler-artifact'; package_id = $global:InstallLocalTestPackageId; target = @{ name = 'codeness'; kind = @('lib') }; executable = $qualifiedBinary }); Pattern = 'did not report exactly one executable' },
+        @{ Artifacts = @(@{ reason = 'compiler-artifact'; package_id = $global:InstallLocalTestPackageId; target = @{ name = 'codeness'; kind = @('bin') }; executable = 'C:\outside\codeness.exe' }); Pattern = 'refusing to write outside' },
+        @{ Artifacts = @(@{ reason = 'compiler-artifact'; package_id = $global:InstallLocalTestPackageId; target = @{ name = 'codeness'; kind = @('bin') }; executable = $siblingBinary }); Pattern = 'outside the pinned target directory' },
+        @{ Artifacts = @(@{ reason = 'compiler-artifact'; package_id = $global:InstallLocalTestPackageId; target = @{ name = 'codeness'; kind = @('bin') }; executable = (Join-Path $targetRoot 'missing\codeness.exe') }); Pattern = 'binary is missing' }
+    )) {
+        $global:InstallLocalTestArtifacts = $case.Artifacts
+        Assert-Throws { & $installer -Destination $destination -SkipVerify } $case.Pattern
+        Assert-True ((Get-FileHash -LiteralPath $installed).Hash -eq $installedHash) 'Rejected artifact replaced installed bytes'
+        Assert-True (@(Get-ChildItem -LiteralPath $destination -Filter 'codeness.exe.new-*').Count -eq 0) 'Rejected artifact left a staged executable'
+    }
+    $secondBinary = Join-Path $targetRoot 'second\codeness.exe'
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $secondBinary) | Out-Null
+    Set-Content -LiteralPath $secondBinary -Value 'second executable; never executed' -Encoding Ascii
+    $global:InstallLocalTestArtifacts = @($validArtifact, @{
+        reason = 'compiler-artifact'; package_id = $global:InstallLocalTestPackageId
+        target = @{ name = 'codeness'; kind = @('bin') }; executable = $secondBinary
+    })
+    Assert-Throws { & $installer -Destination $destination -SkipVerify } 'did not report exactly one executable'
+    Assert-True ((Get-FileHash -LiteralPath $installed).Hash -eq $installedHash) 'Ambiguous artifact replaced installed bytes'
+    $global:InstallLocalTestArtifacts = @($validArtifact)
+    Write-Host 'PASS: missing, wrong-package/bin/kind, outside, target-escaping and ambiguous artifacts preserve installed bytes'
 
     $global:InstallLocalTestCargoCalls.Clear()
     $global:InstallLocalTestBuildExitCode = 37
@@ -136,6 +192,7 @@ try {
     Assert-True ($env:TEMP -eq $beforeTemp) 'failed build did not restore TEMP'
     Assert-True ($env:npm_config_cache -eq $beforeNpmCache) 'failed build did not restore the npm cache'
     Write-Host 'PASS: failed builds restore the calling environment'
+    $testSucceeded = $true
 }
 finally {
     foreach ($name in $originalEnvironment.Keys) {
@@ -154,13 +211,16 @@ finally {
     else {
         Remove-Item -LiteralPath 'Function:\cargo' -ErrorAction SilentlyContinue
     }
-    Remove-Variable -Name InstallLocalTestCargoCalls, InstallLocalTestReportedTarget, InstallLocalTestBuildExitCode -Scope Global
+    Remove-Variable -Name InstallLocalTestCargoCalls, InstallLocalTestReportedTarget, InstallLocalTestBuildExitCode, InstallLocalTestPackageId, InstallLocalTestArtifacts -Scope Global
     $resolvedTestRoot = [IO.Path]::GetFullPath($testRoot)
     $workspacePrefix = [IO.Path]::GetFullPath($repoRoot).TrimEnd('\') + '\'
     if (-not $resolvedTestRoot.StartsWith($workspacePrefix, [StringComparison]::OrdinalIgnoreCase)) {
         throw "refusing to remove a test directory outside the repository: $resolvedTestRoot"
     }
-    if (Test-Path -LiteralPath $resolvedTestRoot) {
+    if ($testSucceeded -and (Test-Path -LiteralPath $resolvedTestRoot)) {
         Remove-Item -LiteralPath $resolvedTestRoot -Recurse -Force
+    }
+    elseif (Test-Path -LiteralPath $resolvedTestRoot) {
+        Write-Warning "Failed installer fixture evidence retained at $resolvedTestRoot"
     }
 }

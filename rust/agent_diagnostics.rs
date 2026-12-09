@@ -228,6 +228,7 @@ impl AgentDiagnostics {
         }
 
         output.push_str("Execution Metrics:\n");
+        output.push_str(&format!("  Requests: {}\n", self.metrics.total_requests));
         output.push_str(&format!(
             "  Turns: {} ({:.1}% success)\n",
             self.metrics.total_turns, self.metrics.turn_success_rate
@@ -645,12 +646,37 @@ impl AgentRunMonitor {
         self.with_context(AgentExecutionContext::begin_turn)
     }
 
+    /// Complete a logical turn, including the cost of its final request.
     pub fn complete_turn(
         &self,
         tokens_in: u64,
         tokens_out: u64,
         duration: Duration,
         success: bool,
+    ) -> Result<()> {
+        self.complete_request(tokens_in, tokens_out, duration, Some(success))
+    }
+
+    /// Bill a response that requires bounded output/final-answer recovery.
+    ///
+    /// This does not authorize another logical turn or relax token, duration,
+    /// memory or health limits. The caller must enforce its recovery bound;
+    /// `begin_turn` still checks all run limits before the next request.
+    pub fn complete_continuation_request(
+        &self,
+        tokens_in: u64,
+        tokens_out: u64,
+        duration: Duration,
+    ) -> Result<()> {
+        self.complete_request(tokens_in, tokens_out, duration, None)
+    }
+
+    fn complete_request(
+        &self,
+        tokens_in: u64,
+        tokens_out: u64,
+        duration: Duration,
+        completed_turn: Option<bool>,
     ) -> Result<()> {
         self.with_runtime(|runtime| {
             let context = runtime
@@ -660,20 +686,42 @@ impl AgentRunMonitor {
             let mut context = context
                 .lock()
                 .map_err(|_| anyhow::anyhow!("agent execution context lock is poisoned"))?;
-            context.record_turn_with_duration(tokens_in, tokens_out, duration);
-            runtime
+            if completed_turn.is_some() {
+                context.record_turn_with_duration(tokens_in, tokens_out, duration);
+            } else {
+                context.record_continuation_request_with_duration(tokens_in, tokens_out, duration);
+            }
+            let metrics = runtime
                 .metrics
                 .get_metrics(&self.agent_id)
-                .with_context(|| format!("metrics for {} are missing", self.agent_id))?
-                .lock()
-                .map_err(|_| anyhow::anyhow!("agent metrics lock is poisoned"))?
-                .record_turn(success, tokens_in, tokens_out);
+                .with_context(|| format!("metrics for {} are missing", self.agent_id))?;
+            {
+                let mut metrics = metrics
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("agent metrics lock is poisoned"))?;
+                if let Some(success) = completed_turn {
+                    metrics.record_turn(success, tokens_in, tokens_out);
+                } else {
+                    metrics.record_request(tokens_in, tokens_out);
+                }
+            }
             ensure_limits_and_health(runtime, &self.agent_id, &mut context)
         })
     }
 
     pub fn begin_tool_call(&self) -> Result<()> {
         self.with_context(AgentExecutionContext::begin_tool_call)
+    }
+
+    /// Calls that may still be dispatched by this run. Parallel batches must
+    /// be capped before execution, since completion records each call later.
+    pub fn remaining_tool_calls(&self) -> Result<Option<u32>> {
+        self.with_context(|context| {
+            Ok(context
+                .limits
+                .max_tool_calls
+                .map(|limit| limit.saturating_sub(context.usage.tool_calls)))
+        })
     }
 
     pub fn tool_timeout(&self) -> Duration {
@@ -1370,5 +1418,263 @@ mod tests {
                 .iter()
                 .any(|r| r.contains("success rate"))
         );
+    }
+    #[test]
+    fn continuation_request_is_billed_without_spending_a_logical_turn() {
+        let runtime = Arc::new(Mutex::new(AgentRuntimeMonitor::new().with_resource_limits(
+            ResourceLimits {
+                max_turns: Some(1),
+                max_input_tokens: Some(20),
+                max_output_tokens: Some(12),
+                max_memory_mb: None,
+                ..ResourceLimits::default()
+            },
+        )));
+        let monitor =
+            AgentRuntimeMonitor::start(&runtime, &request("recovery-accounting")).unwrap();
+        monitor.begin_turn().unwrap();
+        monitor
+            .complete_continuation_request(7, 12, Duration::from_millis(5))
+            .unwrap();
+        monitor
+            .begin_turn()
+            .expect("the same logical turn may continue");
+        monitor
+            .complete_turn(18, 2, Duration::from_millis(7), true)
+            .unwrap();
+        let error = monitor
+            .begin_turn()
+            .expect_err("a second logical turn is forbidden");
+        assert_eq!(
+            crate::agent_execution::limit_exceeded(&error)
+                .unwrap()
+                .limit(),
+            &crate::agent_execution::ResourceLimitExceeded::MaxTurns { limit: 1, used: 1 }
+        );
+        let context = runtime
+            .lock()
+            .unwrap()
+            .executor
+            .get("recovery-accounting")
+            .unwrap();
+        let context = context.lock().unwrap();
+        assert_eq!(context.usage.turns, 1);
+        assert_eq!(context.usage.requests, 2);
+        assert_eq!(context.usage.input_tokens, 25);
+        assert_eq!(context.usage.output_tokens, 14);
+        assert_eq!(context.usage.last_turn_input_tokens, 18);
+        assert_eq!(context.usage.last_turn_output_tokens, 2);
+        let latency = context.metrics.lock().unwrap();
+        assert_eq!(latency.turns_completed, 1);
+        assert_eq!(latency.requests_completed, 2);
+        assert_eq!(latency.total_turn_duration, Duration::from_millis(12));
+        assert_eq!(latency.last_turn_duration, Some(Duration::from_millis(7)));
+        drop(latency);
+        drop(context);
+        let metrics = runtime
+            .lock()
+            .unwrap()
+            .metrics
+            .get_metrics("recovery-accounting")
+            .unwrap();
+        let snapshot = metrics.lock().unwrap().snapshot();
+        assert_eq!(snapshot.total_requests, 2);
+        assert_eq!(snapshot.total_turns, 1);
+        assert_eq!(snapshot.successful_turns, 1);
+        assert_eq!(snapshot.failed_turns, 0);
+        assert!(
+            !snapshot.has_errors,
+            "a bounded continuation is not a failed turn"
+        );
+        assert_eq!(snapshot.input_tokens, 25);
+        assert_eq!(snapshot.output_tokens, 14);
+        monitor
+            .finish(AgentTerminalOutcome::Completed, None)
+            .unwrap();
+    }
+
+    #[test]
+    fn continuation_request_enforces_input_and_output_bounds_before_another_request() {
+        use crate::agent_execution::{ResourceLimitExceeded, limit_exceeded};
+        for (max_input_tokens, max_output_tokens, expected) in [
+            (
+                Some(8),
+                None,
+                ResourceLimitExceeded::MaxInputTokens { limit: 8, used: 9 },
+            ),
+            (
+                None,
+                Some(6),
+                ResourceLimitExceeded::MaxOutputTokens { limit: 6, used: 7 },
+            ),
+        ] {
+            let runtime = Arc::new(Mutex::new(AgentRuntimeMonitor::new().with_resource_limits(
+                ResourceLimits {
+                    max_turns: Some(1),
+                    max_input_tokens,
+                    max_output_tokens,
+                    max_memory_mb: None,
+                    ..ResourceLimits::default()
+                },
+            )));
+            let monitor =
+                AgentRuntimeMonitor::start(&runtime, &request("recovery-token-cap")).unwrap();
+            monitor.begin_turn().unwrap();
+            let error = monitor
+                .complete_continuation_request(9, 7, Duration::from_millis(2))
+                .unwrap_err();
+            assert_eq!(limit_exceeded(&error).unwrap().limit(), &expected);
+            let next = monitor
+                .begin_turn()
+                .expect_err("a continuation cannot bypass its token bound");
+            assert_eq!(limit_exceeded(&next).unwrap().limit(), &expected);
+            monitor
+                .with_context(|context| {
+                    assert_eq!(context.usage.turns, 0);
+                    assert_eq!(context.usage.requests, 1);
+                    assert_eq!(context.usage.input_tokens, 9);
+                    assert_eq!(context.usage.output_tokens, 7);
+                    Ok(())
+                })
+                .unwrap();
+            monitor
+                .finish(AgentTerminalOutcome::Failed, Some(error.to_string()))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn continuation_request_keeps_cancellation_and_deadline_admission_checks() {
+        for cancel in [true, false] {
+            let runtime = Arc::new(Mutex::new(AgentRuntimeMonitor::new().with_resource_limits(
+                ResourceLimits {
+                    max_turns: Some(1),
+                    max_memory_mb: None,
+                    ..ResourceLimits::default()
+                },
+            )));
+            let monitor =
+                AgentRuntimeMonitor::start(&runtime, &request("recovery-admission")).unwrap();
+            monitor.begin_turn().unwrap();
+            monitor
+                .complete_continuation_request(3, 4, Duration::from_millis(1))
+                .unwrap();
+            monitor
+                .with_context(|context| {
+                    if cancel {
+                        context.request_cancel();
+                    } else {
+                        context.set_deadline(std::time::Instant::now() - Duration::from_secs(1));
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            let error = monitor
+                .begin_turn()
+                .expect_err("recovery must not skip admission checks");
+            assert!(
+                error.to_string().contains(if cancel {
+                    "cancelled"
+                } else {
+                    "deadline exceeded"
+                }),
+                "{error:#}"
+            );
+            monitor
+                .with_context(|context| {
+                    assert_eq!(context.usage.requests, 1);
+                    assert_eq!(context.usage.turns, 0);
+                    Ok(())
+                })
+                .unwrap();
+            monitor
+                .finish(AgentTerminalOutcome::Failed, Some(error.to_string()))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn continuation_request_checks_wallclock_after_billing_its_response() {
+        let runtime = Arc::new(Mutex::new(AgentRuntimeMonitor::new().with_resource_limits(
+            ResourceLimits {
+                max_turns: Some(1),
+                max_duration: Some(Duration::from_secs(60)),
+                max_memory_mb: None,
+                ..ResourceLimits::default()
+            },
+        )));
+        let monitor = AgentRuntimeMonitor::start(&runtime, &request("recovery-duration")).unwrap();
+        monitor.begin_turn().unwrap();
+        monitor
+            .with_context(|context| {
+                context.start_time = std::time::Instant::now() - Duration::from_secs(61);
+                context.set_deadline(std::time::Instant::now() - Duration::from_secs(1));
+                Ok(())
+            })
+            .unwrap();
+        let error = monitor
+            .complete_continuation_request(5, 6, Duration::from_secs(61))
+            .unwrap_err();
+        assert!(matches!(
+            crate::agent_execution::limit_exceeded(&error)
+                .unwrap()
+                .limit(),
+            crate::agent_execution::ResourceLimitExceeded::MaxDuration { .. }
+        ));
+        monitor
+            .with_context(|context| {
+                assert_eq!(context.usage.requests, 1);
+                assert_eq!(context.usage.turns, 0);
+                assert_eq!(context.usage.input_tokens, 5);
+                assert_eq!(context.usage.output_tokens, 6);
+                Ok(())
+            })
+            .unwrap();
+        monitor
+            .begin_turn()
+            .expect_err("no continuation after the run deadline");
+        monitor
+            .finish(AgentTerminalOutcome::Failed, Some(error.to_string()))
+            .unwrap();
+    }
+
+    #[test]
+    fn continuation_request_keeps_memory_enforcement_after_billing() {
+        let runtime = Arc::new(Mutex::new(AgentRuntimeMonitor::new().with_resource_limits(
+            ResourceLimits {
+                max_turns: Some(1),
+                max_memory_mb: None,
+                ..ResourceLimits::default()
+            },
+        )));
+        let monitor = AgentRuntimeMonitor::start(&runtime, &request("recovery-memory")).unwrap();
+        monitor.begin_turn().unwrap();
+        monitor
+            .with_context(|context| {
+                // Inject a known peak, avoiding dependence on host memory or sleeps.
+                context.limits.max_memory_mb = Some(1);
+                context.usage.peak_memory_mb = 2;
+                Ok(())
+            })
+            .unwrap();
+        let error = monitor
+            .complete_continuation_request(3, 4, Duration::from_millis(1))
+            .unwrap_err();
+        assert!(matches!(
+            crate::agent_execution::limit_exceeded(&error).unwrap().limit(),
+            crate::agent_execution::ResourceLimitExceeded::MaxMemory { limit: 1, used } if *used >= 2
+        ));
+        monitor
+            .with_context(|context| {
+                assert_eq!(context.usage.requests, 1);
+                assert_eq!(context.usage.turns, 0);
+                assert_eq!(context.usage.input_tokens, 3);
+                assert_eq!(context.usage.output_tokens, 4);
+                Ok(())
+            })
+            .unwrap();
+        monitor
+            .finish(AgentTerminalOutcome::Failed, Some(error.to_string()))
+            .unwrap();
     }
 }

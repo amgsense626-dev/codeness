@@ -115,14 +115,8 @@ fn a_mid_turn_drain_consumes_prompts_and_defers_notifications() {
     assert!(queue.is_empty());
 }
 
-/// (a/d) The between-rounds drain leaves slash commands, `bash` mode and
-/// subagent-addressed entries in the queue: `query.ts:1573` (`isSlashCommand`
-/// skip), `:1574` (`agentId === undefined` gate) and the host ownership
-/// documented at `queueProcessor.ts:66-92`. A slash-looking command carrying
-/// `skipSlashCommands: true` (the SDK bridge shape, `print.ts:3923-3928`) is
-/// consumed as plain text instead.
 #[test]
-fn a_mid_turn_drain_skips_slash_bash_and_subagent_threads() {
+fn a_mid_turn_drain_stops_at_host_barriers_and_preserves_subagent_threads() {
     let queue = TurnQueue::new();
     queue.enqueue_user_prompt("plain").unwrap();
     queue.enqueue_user_prompt("/model").unwrap();
@@ -142,8 +136,8 @@ fn a_mid_turn_drain_skips_slash_bash_and_subagent_threads() {
     let texts: Vec<String> = drained.iter().map(|c| c.value.extract_text()).collect();
     assert_eq!(
         texts,
-        vec!["plain", "/not-a-command"],
-        "only the main-thread prompt/task-notification members are consumed"
+        vec!["plain"],
+        "later literal model input must not cross the earlier host barrier"
     );
     let left: Vec<String> = queue
         .snapshot()
@@ -152,9 +146,26 @@ fn a_mid_turn_drain_skips_slash_bash_and_subagent_threads() {
         .collect();
     assert_eq!(
         left,
-        vec!["/model", "ls -la", "for a subagent"],
-        "slash, bash and subagent entries stay queued for the host"
+        vec!["/model", "ls -la", "for a subagent", "/not-a-command"],
+        "host and blocked model entries retain their original insertion order"
     );
+    assert_eq!(
+        queue.take_host_command().unwrap().value.extract_text(),
+        "/model"
+    );
+    assert!(queue.take_between_rounds(QueuePriority::Next).is_empty());
+    let bash = queue.take_host_command().unwrap();
+    assert_eq!(bash.value.extract_text(), "ls -la");
+    assert_eq!(bash.mode, PromptInputMode::Bash);
+    let literal = queue.take_between_rounds(QueuePriority::Next);
+    assert_eq!(literal.len(), 1);
+    assert_eq!(literal[0].value.extract_text(), "/not-a-command");
+    assert_eq!(literal[0].skip_slash_commands, Some(true));
+    assert!(queue.take_host_command().is_none());
+    let remaining = queue.snapshot();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].value.extract_text(), "for a subagent");
+    assert_eq!(remaining[0].agent_id.as_deref(), Some("A1"));
 }
 
 /// (c) The between-rounds drain preserves *array* (insertion) order, not
@@ -314,12 +325,8 @@ fn b_turn_end_batches_stopped_by_a_notification_front() {
     assert!(queue.is_empty());
 }
 
-/// (b) Slash commands and bash-mode entries are left queued for the host at
-/// turn end too (`print.ts:1936-1944` throws for `bash` only *after* dequeuing
-/// a head — `take_turn_end` never selects one; `queueProcessor.ts:66-92`
-/// routes both through `executeInput`).
 #[test]
-fn b_turn_end_leaves_slash_and_bash_queued() {
+fn b_turn_end_waits_for_ranked_host_commands_before_consuming_later_model_work() {
     let queue = TurnQueue::new();
     queue.enqueue_user_prompt("/help").unwrap();
     queue.enqueue_user_prompt("real prompt").unwrap();
@@ -330,15 +337,25 @@ fn b_turn_end_leaves_slash_and_bash_queued() {
         None,
     ));
 
+    let before = serde_json::to_value(queue.snapshot()).unwrap();
+    assert!(queue.take_turn_end().is_empty());
+    assert_eq!(serde_json::to_value(queue.snapshot()).unwrap(), before);
+    assert_eq!(queue.len(), 3);
+    assert_eq!(queue.snapshot()[0].value.extract_text(), "/help");
+    assert_eq!(queue.snapshot()[2].mode, PromptInputMode::Bash);
+    let bash = queue.take_host_command().unwrap();
+    assert_eq!(bash.value.extract_text(), "echo hi");
+    assert_eq!(bash.mode, PromptInputMode::Bash);
+    assert!(queue.take_turn_end().is_empty());
+    assert_eq!(queue.len(), 2);
+    assert_eq!(
+        queue.take_host_command().unwrap().value.extract_text(),
+        "/help"
+    );
     let batches = queue.take_turn_end();
     assert_eq!(batches.len(), 1);
     assert_eq!(batches[0].command.value.extract_text(), "real prompt");
-    assert_eq!(queue.len(), 2, "slash + bash survive for the host");
-    assert_eq!(queue.snapshot()[0].value.extract_text(), "/help");
-    assert_eq!(queue.snapshot()[1].mode, PromptInputMode::Bash);
-    // Even with the `Now` bash head left over, a re-drain never takes it.
-    assert!(queue.take_turn_end().is_empty());
-    assert_eq!(queue.len(), 2);
+    assert!(queue.is_empty());
 }
 
 /// (c) The raw priority-ordering contract every consumer inherits:

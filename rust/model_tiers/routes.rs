@@ -111,17 +111,54 @@ impl AgentModelRoutes {
             (Some(tier), None) => self.resolve_tier_for_kind(tier, parent, kind)?,
             (None, id) => self.resolve(id, parent, kind, model_from_agent_selector)?,
         };
+        self.check_model_policy(&model, parent, kind, config_dir, false)?;
+        Ok(model)
+    }
+
+    /// A persisted model is the deployment selected by a prior run, not a new
+    /// selector. Preserve its exact spelling even if it names a reserved family,
+    /// a tier, or a newly configured alias; still enforce the current policy.
+    pub(crate) fn select_exact(
+        &self,
+        model: &str,
+        parent: &str,
+        kind: ProviderKind,
+        config_dir: &Path,
+    ) -> Result<String> {
+        if model.is_empty() || model.chars().any(char::is_whitespace) {
+            bail!("saved Agent deployment must be nonempty and must not contain whitespace");
+        }
+        self.check_model_policy(model, parent, kind, config_dir, true)?;
+        Ok(model.to_owned())
+    }
+
+    fn check_model_policy(
+        &self,
+        model: &str,
+        parent: &str,
+        kind: ProviderKind,
+        config_dir: &Path,
+        exact: bool,
+    ) -> Result<()> {
         if model != parent {
             let allowed = if kind.is_anthropic_messages() {
-                crate::model_runtime::user_model_allowed(&model, &self.settings, kind, config_dir)
+                // An exact deployment may have acquired an alias since its
+                // original run. That alias must not turn a different literal
+                // into an allowed deployment through the native equivalence
+                // check. Retain native family/modelOverrides policy semantics.
+                let mut policy = std::borrow::Cow::Borrowed(&self.settings);
+                if exact && let Some(object) = policy.to_mut().as_object_mut() {
+                    object.remove("modelAliases");
+                }
+                crate::model_runtime::user_model_allowed(model, &policy, kind, config_dir)
             } else {
-                crate::model_runtime::compat_deployment_allowed(&model, &self.settings)
+                crate::model_runtime::compat_deployment_allowed(model, &self.settings)
             };
             if !allowed {
                 bail!("Agent model '{model}' is not allowed by the session's model policy");
             }
         }
-        Ok(model)
+        Ok(())
     }
 
     pub(crate) fn without_parent(
@@ -405,6 +442,65 @@ mod tests {
                 .unwrap(),
             "balance"
         );
+    }
+
+    #[test]
+    fn exact_deployments_keep_reserved_and_alias_spellings() {
+        let _migration = crate::env_guard::EnvGuard::remove("CODENESS_LEGACY_MODEL_MIGRATION");
+        let routes = AgentModelRoutes::from_settings(
+            &json!({
+                "modelAliases":{"haiku":"changed", "opaque":"quality"},
+                "modelSelection":{"quality":"different"}
+            }),
+            &settings(),
+        );
+        for kind in [ProviderKind::Anthropic, ProviderKind::OpenAiChat] {
+            for deployment in ["haiku", "sonnet[1m]", "quality", "opaque", "inherit", "Lab/Opaque:V2"] {
+                assert_eq!(
+                    routes.select_exact(deployment, "current-parent", kind, Path::new("")).unwrap(),
+                    deployment,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn exact_deployments_enforce_current_policy_without_alias_authorization() {
+        let routes = AgentModelRoutes::from_settings(
+            &json!({
+                "availableModels":["Lab/Allowed"],
+                "modelAliases":{"Lab/Blocked":"Lab/Allowed"},
+                "modelOverrides":{"Lab/Blocked":"Lab/Allowed"}
+            }),
+            &settings(),
+        );
+        for kind in [ProviderKind::OpenAiChat, ProviderKind::OpenAiResponses, ProviderKind::Gemini] {
+            assert_eq!(
+                routes.select_exact("Lab/Allowed", "current-parent", kind, Path::new("")).unwrap(),
+                "Lab/Allowed",
+            );
+            for blocked in ["Lab/Blocked", "lab/allowed", "Lab/Allowed-v2"] {
+                assert!(routes.select_exact(blocked, "current-parent", kind, Path::new("")).is_err());
+            }
+            // Match the normal selector's parent inheritance exemption; a saved
+            // child gets this only when it is still the current parent model.
+            assert_eq!(
+                routes.select_exact("current-parent", "current-parent", kind, Path::new("")).unwrap(),
+                "current-parent",
+            );
+        }
+        let native = AgentModelRoutes::from_settings(
+            &json!({
+                "availableModels":["AllowedDeployment"],
+                "modelAliases":{"BlockedDeployment":"AllowedDeployment"}
+            }),
+            &settings(),
+        );
+        assert!(native.select_exact("BlockedDeployment", "current-parent", ProviderKind::Anthropic, Path::new("")).is_err());
+        assert_eq!(native.select_exact("AllowedDeployment", "current-parent", ProviderKind::Anthropic, Path::new("")).unwrap(), "AllowedDeployment");
+        for invalid in ["", "bad model", "\n"] {
+            assert!(native.select_exact(invalid, "current-parent", ProviderKind::Anthropic, Path::new("")).is_err());
+        }
     }
 
     #[test]

@@ -2282,6 +2282,7 @@ fn rich_message_turn(message: &crate::api::RichMessage) -> TurnMessage {
             // Legacy `isThinkingBlock` (`messages.ts:4776-4780`) covers both
             // signed kinds as well as this port's unsigned reasoning.
             ContentBlock::Reasoning(_)
+            | ContentBlock::ResponsesReasoning(_)
             | ContentBlock::Thinking { .. }
             | ContentBlock::RedactedThinking { .. } => TurnBlock::Thinking,
             _ => TurnBlock::Other,
@@ -5417,7 +5418,10 @@ pub fn queued_command_to_attachment(command: &crate::command_queue::QueuedComman
             PromptValue::Blocks(blocks) => QueuedPrompt::Blocks(blocks.clone()),
         }
     } else {
-        let mut blocks = vec![json!({"type": "text", "text": command.value.extract_text()})];
+        let mut blocks = match &command.value {
+            PromptValue::Text(text) => vec![json!({"type": "text", "text": text})],
+            PromptValue::Blocks(blocks) => blocks.clone(),
+        };
         blocks.extend(images);
         QueuedPrompt::Blocks(blocks)
     };
@@ -5450,6 +5454,23 @@ pub fn queued_command_blocks(
     commands
         .iter()
         .flat_map(|command| attachment_content_blocks(&queued_command_to_attachment(command), &env))
+        .collect()
+}
+
+pub(crate) fn queued_prompt_image_blocks(
+    command: &crate::command_queue::QueuedCommand,
+) -> Vec<crate::api::ContentBlock> {
+    let Attachment::QueuedCommand {
+        prompt: QueuedPrompt::Blocks(blocks),
+        ..
+    } = queued_command_to_attachment(command)
+    else {
+        return Vec::new();
+    };
+    blocks
+        .iter()
+        .filter_map(image_block_data_url)
+        .map(crate::api::ContentBlock::Image)
         .collect()
 }
 
@@ -12360,9 +12381,9 @@ mod read_snapshot_bridge_tests {
         inject_prompt_attachments_with_state, is_env_defined_falsy,
         is_plan_mode_interview_phase_enabled, js_prop_str, normalize_path, path_stat,
         pewter_ledger_variant, plan_mode_instructions, prompt_turn_attachments_with_state,
-        queued_command_blocks, queued_command_to_attachment, read_only_tool_names,
-        read_snapshot_key, relevant_memories_prefetch_dirs, relevant_memories_turn_attachments,
-        task_reminder_text, wrap_in_system_reminder,
+        queued_command_blocks, queued_command_to_attachment, queued_prompt_image_blocks,
+        read_only_tool_names, read_snapshot_key, relevant_memories_prefetch_dirs,
+        relevant_memories_turn_attachments, task_reminder_text, wrap_in_system_reminder,
     };
     use crate::api::RichMessage;
     use serde_json::json;
@@ -13307,6 +13328,29 @@ mod read_snapshot_bridge_tests {
             }
             other => panic!("expected the image block, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn queued_prompt_keeps_embedded_and_stored_images_in_source_order() {
+        let command = crate::command_queue::QueuedCommand {
+            value: crate::command_queue::PromptValue::Blocks(vec![
+                json!({"type":"text","text":"inspect embedded and [Image #1]"}),
+                json!({"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"EMBEDDED"}}),
+            ]),
+            ..crate::command_queue::QueuedCommand::prompt("").with_pasted_contents(vec![
+                json!({"id":1,"type":"image","mediaType":"image/png","content":"STORED"}),
+            ])
+        };
+        let images = queued_prompt_image_blocks(&command);
+        assert_eq!(
+            images,
+            vec![
+                crate::api::ContentBlock::Image("data:image/jpeg;base64,EMBEDDED".into()),
+                crate::api::ContentBlock::Image("data:image/png;base64,STORED".into()),
+            ]
+        );
+        let mid_turn = queued_command_blocks(&[command]);
+        assert_eq!(&mid_turn[1..], images.as_slice());
     }
 
     /// `getQueuedCommandAttachments` (`attachments.ts:1059-1075`) on the

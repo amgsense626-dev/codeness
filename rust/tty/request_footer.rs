@@ -266,7 +266,7 @@ mod tests {
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(before.contains("上下文 —%"), "{before}");
+        assert!(before.contains("—%"), "{before}");
 
         identity.commit_turn_usage(&band, finished);
         let after = identity
@@ -276,7 +276,7 @@ mod tests {
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(after.contains("上下文 1%"), "{after}");
+        assert!(after.contains("1%"), "{after}");
         assert!(!after.contains("Output avg"), "{after}");
         assert_eq!(
             identity.request_footer().usage.snapshot(finished),
@@ -340,6 +340,69 @@ mod tests {
     }
 
     #[test]
+    fn same_model_refreshes_a_discovered_window_without_restarting_usage() {
+        let _env = crate::env_guard::EnvGuard::set_multiple(&[
+            ("CLAUDE_CODE_MAX_CONTEXT_TOKENS", ""),
+            ("CLAUDE_CODE_DISABLE_1M_CONTEXT", "0"),
+            ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", ""),
+            ("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE", ""),
+            ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", ""),
+        ]);
+        let model = "footer/same-model-discovered-window";
+        let origin = "https://footer-refresh.example/v1\0openai";
+        let publish = |window| {
+            crate::deployment_limits::register(
+                origin,
+                model,
+                crate::deployment_limits::DeploymentLimits {
+                    context_window: Some(window),
+                    max_output: Some(128_000),
+                },
+            );
+        };
+        publish(200_000);
+        let mut footer = RequestFooter::new(model, ProviderKind::OpenAiChat);
+        let usage = footer.usage.clone();
+        let started = Instant::now();
+        let observed = started + std::time::Duration::from_secs(2);
+        footer.usage.begin_request(started);
+        footer.observe(
+            &json!({"prompt_tokens":199_980,"completion_tokens":20}),
+            observed,
+        );
+        footer.usage.finish(observed);
+        let before_usage = footer.usage.snapshot(observed);
+        let theme = Theme::from_name("dark");
+        let rendered = |footer: &RequestFooter| {
+            footer.rows(&EffortReport::Auto, observed, 100, 1, &theme)[0].to_string()
+        };
+        assert_eq!(footer.capacity, "200000");
+        assert!(rendered(&footer).contains("100% 200k"));
+
+        // Metadata can be refreshed without changing the model id or wire.
+        // The denominator must follow that fact while request timing survives.
+        publish(1_000_000);
+        footer.set_model(model, ProviderKind::OpenAiChat);
+        assert_eq!(footer.capacity, "1000000");
+        let text = rendered(&footer);
+        assert!(text.contains("20% 1M"), "{text}");
+        assert!(!text.contains("200k"), "{text}");
+        assert!(Arc::ptr_eq(&usage.0, &footer.usage.0));
+        assert_eq!(footer.usage.snapshot(observed), before_usage);
+        assert_eq!(before_usage, (Some(200_000), Some(10.0)));
+        let state = footer.usage.0.lock().unwrap();
+        assert_eq!(state.request_started, Some(started));
+        assert_eq!(state.last_output_observed, Some(observed));
+        drop(state);
+        assert_eq!(crate::compact::model_context_window(model), 1_000_000);
+        assert_eq!(
+            crate::compact::auto_compact_threshold_for_process(model),
+            1_000_000 - 20_000 - 13_000,
+            "compaction and the refreshed footer must use the same window"
+        );
+    }
+
+    #[test]
     fn compact_footer_keeps_effort_next_to_model_and_wraps_only_when_needed() {
         let now = Instant::now();
         let theme = Theme::from_name("dark");
@@ -348,7 +411,7 @@ mod tests {
         footer.usage.begin_request(now);
         let observed = now + std::time::Duration::from_secs(2);
         footer.observe(&json!({"input_tokens":7,"output_tokens":6}), observed);
-        for (width, budget) in [(125, 1), (48, 2), (30, 2)] {
+        for (width, budget) in [(125, 1), (48, 2), (24, 2), (23, 2)] {
             let rows = footer.rows(&effort, observed, width, budget, &theme);
             let text = rows
                 .iter()
@@ -356,7 +419,7 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n");
             assert!(rows.len() <= budget && rows.iter().all(|row| row.width() <= width as usize));
-            for expected in ["部署[128k] max", "上下文 1% 128k"] {
+            for expected in ["部署[128k] max", "1% 128k"] {
                 assert!(
                     text.contains(expected),
                     "{expected} missing at {width}: {text}"
@@ -369,10 +432,62 @@ mod tests {
                 "Effort ",
                 "requested",
                 "13/",
+                "上下文",
+                " · ",
             ] {
                 assert!(!text.contains(obsolete), "{obsolete}: {text}");
             }
-            assert_eq!(rows.len(), if width >= 48 { 1 } else { 2 });
+            let inset = super::super::ui::design::content_inset(width);
+            let fits = inset + band_width("1% 128k") + 2 + band_width("部署[128k] max")
+                <= usize::from(width);
+            assert_eq!(rows.len(), if fits { 1 } else { 2 });
+            assert!(rows[0].to_string().trim_start().starts_with("1% 128k"));
+            let identity = rows.last().unwrap();
+            assert!(identity.to_string().ends_with("部署[128k] max"), "{text}");
+            assert_eq!(identity.width(), usize::from(width), "{text}");
+        }
+    }
+
+    #[test]
+    fn compact_footer_keeps_identity_at_the_right_edge_across_resizes() {
+        let now = Instant::now();
+        let theme = Theme::from_name("dark");
+        let footer = RequestFooter::new("scnet/SCNet-Max[1m]", ProviderKind::OpenAiChat);
+        let effort = EffortReport::Requested("max".into());
+        for width in [125, 48, 32, 18, 12, 32, 48, 125] {
+            for budget in [1, 2] {
+                let rows = footer.rows(&effort, now, width, budget, &theme);
+                assert!(rows.len() <= budget);
+                assert!(rows.iter().all(|row| row.width() <= usize::from(width)));
+                assert!(rows[0].to_string().trim_start().starts_with("—% 1M"));
+                let last = rows.last().unwrap();
+                assert!(last.to_string().ends_with(" max"), "{width}: {rows:?}");
+                assert_eq!(last.width(), usize::from(width), "{width}: {rows:?}");
+                if width >= 32 {
+                    assert!(last.to_string().ends_with("scnet/SCNet-Max[1m] max"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compact_footer_keeps_context_and_identity_together_at_the_right_edge() {
+        let now = Instant::now();
+        let theme = Theme::from_name("dark");
+        let footer = RequestFooter::new("部署[1m]", ProviderKind::OpenAiChat);
+        let effort = EffortReport::Requested("max".into());
+        let group = "—% 1M  部署[1m] max";
+        for width in [125, 80, 40, 24, 40, 125] {
+            let rows = footer.rows(&effort, now, width, 2, &theme);
+            assert_eq!(rows.len(), 1, "{width}: {rows:?}");
+            let text = rows[0].to_string();
+            assert_eq!(text.trim_start(), group, "{width}: {text:?}");
+            assert_eq!(rows[0].width(), usize::from(width));
+            assert_eq!(
+                band_width(text.split_once('—').unwrap().0),
+                usize::from(width) - band_width(group),
+                "capacity must move with the right-hand group"
+            );
         }
     }
 
@@ -411,7 +526,7 @@ mod tests {
                 rows.iter().all(|row| row.width() <= usize::from(width)),
                 "{width}: {text:?}"
             );
-            assert!(text.contains("上下文 100% 1M"), "{width}: {text:?}");
+            assert!(text.contains("100% 1M"), "{width}: {text:?}");
             if width >= 40 {
                 assert!(text.contains("max"), "{width}: {text:?}");
             }
@@ -433,7 +548,7 @@ mod tests {
             );
             let text = rows[0].to_string();
             assert!(
-                text.contains("…") || text.contains("上下文 —% 128k"),
+                text.contains("…") || text.contains("—% 128k"),
                 "{width}: {text:?}"
             );
         }
@@ -456,15 +571,18 @@ mod tests {
         ] {
             footer.usage.0.lock().unwrap().used = used;
             let rows = footer.rows(&EffortReport::Auto, now, 100, 1, &theme);
-            assert_eq!(
-                rows[0].to_string().trim(),
-                format!("deployment auto · 上下文 {expected} 1M")
+            let text = rows[0].to_string();
+            assert!(
+                text.trim_start().starts_with(&format!("{expected} 1M  ")),
+                "{text}"
             );
+            assert!(text.ends_with("deployment auto"), "{text}");
+            assert_eq!(rows[0].width(), 100);
         }
         for capacity in ["0", "—", "not-a-number"] {
             footer.capacity = capacity.into();
             let rows = footer.rows(&EffortReport::Auto, now, 100, 1, &theme);
-            assert!(rows[0].to_string().contains("上下文 —%"), "{rows:?}");
+            assert!(rows[0].to_string().contains("—%"), "{rows:?}");
         }
     }
 
@@ -491,10 +609,13 @@ mod tests {
             (EffortReport::Unavailable, "unavailable"),
         ] {
             let rows = footer.rows(&effort, now, 100, 2, &theme);
-            assert_eq!(
-                rows[0].to_string().trim(),
-                format!("模型部署[1m] {expected} · 上下文 —% 1M")
+            let text = rows[0].to_string();
+            assert!(text.trim_start().starts_with("—% 1M  "), "{text}");
+            assert!(
+                text.ends_with(&format!("模型部署[1m] {expected}")),
+                "{text}"
             );
+            assert_eq!(rows[0].width(), 100);
             for width in 0..=80 {
                 for budget in 0..=2 {
                     let rows = footer.rows(&effort, now, width, budget, &theme);
@@ -518,7 +639,7 @@ pub(super) struct RequestFooter {
 }
 
 impl RequestFooter {
-    pub(super) fn new(model: &str, wire: ProviderKind) -> Self {
+    fn capacity_for_model(model: &str) -> String {
         let local = crate::compact::model_context_window(model).max(0) as u64;
         // An explicit `[<n>k]`/`[<n>m]` suffix is the user's own number and wins
         // over the table. It is read from the marker itself, NOT from
@@ -539,7 +660,7 @@ impl RequestFooter {
             .ok()
             .and_then(|s| crate::compact::js_parse_int_radix10(&s))
             .is_some_and(|n| n > 0);
-        let capacity = if has_override {
+        if has_override {
             local.to_string()
         } else if let Some(tokens) = crate::model_tiers::context_suffix_tokens(model) {
             // The marker is the user's own number and stays authoritative even
@@ -562,11 +683,14 @@ impl RequestFooter {
             }
         } else {
             format!("~{local}")
-        };
+        }
+    }
+
+    pub(super) fn new(model: &str, wire: ProviderKind) -> Self {
         Self {
             model: model.to_owned(),
             wire,
-            capacity,
+            capacity: Self::capacity_for_model(model),
             usage: RequestUsage::default(),
         }
     }
@@ -578,6 +702,11 @@ impl RequestFooter {
             next.usage.begin_request(Instant::now());
             next.usage.restore(None, wire);
             *self = next;
+        } else {
+            // Discovery or cache refresh can change a deployment's window
+            // without changing its id. Refresh only the capacity: a same-model
+            // identity update must not discard usage or restart rate timing.
+            self.capacity = Self::capacity_for_model(model);
         }
     }
 
@@ -587,6 +716,10 @@ impl RequestFooter {
 
     pub(super) fn wire(&self) -> ProviderKind {
         self.wire
+    }
+
+    pub(super) fn model(&self) -> &str {
+        &self.model
     }
 
     pub(super) fn rows(
@@ -617,7 +750,7 @@ impl RequestFooter {
                     format!("{}%", if used == 0 { 0 } else { percent.max(1) })
                 },
             );
-        let context = format!("上下文 {percentage} {capacity}");
+        let context = format!("{percentage} {capacity}");
         let effort = match effort {
             EffortReport::Requested(level) | EffortReport::RequestedWithBudget { level, .. } => {
                 level.clone()
@@ -638,17 +771,27 @@ impl RequestFooter {
                 format!("{} {effort}", truncate_to_width(&model, model_room))
             }
         };
-        let full = format!("{model} {effort} · {context}");
-        let rows = if band_width(&full) <= room {
-            vec![full]
+        let right_aligned = |text: String| {
+            format!(
+                "{}{text}",
+                " ".repeat(room.saturating_sub(band_width(&text)))
+            )
+        };
+        let rail = |right: String| right_aligned(format!("{context}  {right}"));
+        let full_identity = format!("{model} {effort}");
+        let rows = if band_width(&context) + 2 + band_width(&full_identity) <= room {
+            vec![rail(full_identity)]
         } else if budget >= 2 {
-            vec![identity(room), truncate_to_width(&context, room)]
+            vec![
+                right_aligned(truncate_to_width(&context, room)),
+                right_aligned(identity(room)),
+            ]
         } else {
-            let available = room.saturating_sub(band_width(&context) + 3);
-            if available >= band_width(&effort) {
-                vec![format!("{} · {context}", identity(available))]
+            let available = room.saturating_sub(band_width(&context) + 2);
+            if available > 0 && available >= band_width(&effort) {
+                vec![rail(identity(available))]
             } else {
-                vec![truncate_to_width(&context, room)]
+                vec![right_aligned(truncate_to_width(&context, room))]
             }
         };
         rows.into_iter()

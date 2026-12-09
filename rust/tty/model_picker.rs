@@ -52,6 +52,7 @@ pub enum EffortLevel {
     Low,
     Medium,
     High,
+    Xhigh,
     Max,
 }
 
@@ -62,6 +63,7 @@ impl EffortLevel {
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
+            Self::Xhigh => "xhigh",
             Self::Max => "max",
         }
     }
@@ -72,6 +74,7 @@ impl EffortLevel {
             Some("low") => Self::Low,
             Some("medium") => Self::Medium,
             Some("high") => Self::High,
+            Some("xhigh") => Self::Xhigh,
             Some("max") => Self::Max,
             _ if internal_user => match value.as_f64() {
                 Some(number) if number <= 50.0 => Self::Low,
@@ -436,7 +439,7 @@ impl ModelPickerState {
         match level {
             Some(EffortLevel::Low | EffortLevel::None) | None => '\u{25cb}',
             Some(EffortLevel::Medium) => '\u{25d0}',
-            Some(EffortLevel::Max) => '\u{25c9}',
+            Some(EffortLevel::Xhigh | EffortLevel::Max) => '\u{25c9}',
             Some(EffortLevel::High) => '\u{25cf}',
         }
     }
@@ -1323,6 +1326,14 @@ mod tests {
         );
         picker.apply(PickerInput::IncreaseEffort);
         assert_eq!(picker.effort, Some(EffortLevel::Low));
+    }
+
+    #[test]
+    fn explicit_xhigh_survives_picker_value_conversion() {
+        let effort = EffortLevel::from_value(&json!("xhigh"), false);
+        assert_eq!(effort, EffortLevel::Xhigh);
+        assert_eq!(effort.as_str(), "xhigh");
+        assert_eq!(ModelPickerState::effort_symbol(Some(effort)), '\u{25c9}');
     }
 
     #[test]

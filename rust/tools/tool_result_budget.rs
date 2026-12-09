@@ -33,10 +33,7 @@ use serde_json::{Value, json};
 
 use crate::{
     api::{ContentBlock, RichMessage},
-    mcp::{
-        MAX_TOOL_RESULTS_PER_MESSAGE_CHARS, PERSISTED_OUTPUT_TAG, build_large_tool_result_message,
-        persist_tool_result,
-    },
+    mcp::{MAX_TOOL_RESULTS_PER_MESSAGE_CHARS, PERSISTED_OUTPUT_TAG, persist_tool_result},
     session_memory::utf16_len,
     tools::ToolResult,
 };
@@ -370,7 +367,9 @@ fn select_fresh_to_replace(
 fn build_replacement(content: &Value, tool_use_id: &str, directory: &Path) -> Option<String> {
     persist_tool_result(content, tool_use_id, directory)
         .ok()
-        .map(|persisted| build_large_tool_result_message(&persisted))
+        .map(|persisted| {
+            super::tool_result_offload::build_persisted_result_message(content, &persisted)
+        })
 }
 
 /// `enforceToolResultBudget` (`toolResultStorage.ts:769-904`).
@@ -659,6 +658,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::mcp::build_large_tool_result_message;
     use crate::session::Session;
     use crate::tools::ToolCall;
 
@@ -724,6 +724,78 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn incomplete_shell_capture_survives_failed_per_tool_offload_and_aggregate_replacement() {
+        let directory = fixture_dir("incomplete-shell-aggregate");
+        let blocker = directory.join("blocked-per-tool");
+        std::fs::write(&blocker, "regular file, not a directory").unwrap();
+        for name in ["Bash", "PowerShell"] {
+            for failed in [false, true] {
+                let id = format!("incomplete-{name}-{failed}");
+                let original = format!(
+                    "{}\nExit code {}\nRaw capture is incomplete; only the bounded inline prefix follows.\n{}",
+                    super::super::shell_tools::INCOMPLETE_CAPTURE_NOTICE,
+                    if failed { 7 } else { 0 },
+                    "recoverable inline evidence\n".repeat(4_000),
+                );
+                let original_result = ToolResult::sent(&id, &original, failed);
+                let after_per_tool =
+                    super::super::tool_result_offload::maybe_persist_large_tool_result(
+                        name,
+                        original_result.clone(),
+                        || Some(blocker.clone()),
+                    );
+                assert_eq!(after_per_tool, original_result);
+                let mut messages = vec![
+                    assistant_tool_use(&id, name),
+                    result_message(vec![after_per_tool]),
+                ];
+                let mut state = create_content_replacement_state();
+                let report = enforce_tool_result_budget(
+                    &mut messages,
+                    &mut state,
+                    &no_skip(),
+                    10_000,
+                    Some(&directory),
+                );
+                assert_eq!(report.newly_replaced.len(), 1);
+                assert_eq!(report.failed_persists, 0);
+                let ContentBlock::ToolResult(result) = &messages[1].content[0] else {
+                    panic!("tool result remains paired");
+                };
+                assert_eq!(result.id, id);
+                assert_eq!(result.is_error, failed);
+                assert_eq!(result.error_flag, Some(failed));
+                assert!(result.content.starts_with(PERSISTED_OUTPUT_TAG));
+                assert!(result.content.contains("Raw process output is incomplete"));
+                assert!(
+                    result
+                        .content
+                        .contains("Captured tool-result text saved to:")
+                );
+                assert!(result.content.contains(if failed {
+                    "Exit code 7"
+                } else {
+                    "Exit code 0"
+                }));
+                assert!(!result.content.contains("Full output saved to:"));
+                assert_eq!(
+                    std::fs::read_to_string(directory.join(format!("{id}.txt"))).unwrap(),
+                    original
+                );
+                let replacement = result.content.clone();
+                let mut resumed = vec![
+                    assistant_tool_use(&id, name),
+                    result_message(vec![original_result]),
+                ];
+                let reapplied =
+                    enforce_tool_result_budget(&mut resumed, &mut state, &no_skip(), 10_000, None);
+                assert_eq!(reapplied.reapplied, 1);
+                assert_eq!(block_ids(&resumed), vec![(id, replacement)]);
+            }
+        }
     }
 
     #[test]

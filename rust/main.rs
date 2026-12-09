@@ -1,6 +1,16 @@
 #[cfg(not(target_os = "windows"))]
 compile_error!("CodeNess is Windows-only; macOS/Linux builds are unsupported.");
 
+// Evaluate formatting expressions once, and journal interactive host notices.
+macro_rules! println {
+    () => { crate::tty::print_host_line(format_args!(""), false) };
+    ($($arg:tt)*) => { crate::tty::print_host_line(format_args!($($arg)*), false) };
+}
+macro_rules! eprintln {
+    () => { crate::tty::print_host_line(format_args!(""), true) };
+    ($($arg:tt)*) => { crate::tty::print_host_line(format_args!($($arg)*), true) };
+}
+
 mod agent_diagnostics;
 mod agent_execution;
 mod agent_health;
@@ -3718,6 +3728,32 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
                         client: tui_client_identity(&client, &options, &display_routes, &registry),
                     })
                 }
+                tty::InteractiveRequest::QueuedPrompt(command) => {
+                    let prompt = command.value.extract_text();
+                    if !turn_credentials_present(&options, &client) {
+                        refuse_turn(&options, &session_state, &prompt)?;
+                    } else {
+                        ask_with_cancel_and_sdk_permission(
+                            &client,
+                            &mut messages,
+                            &mut session_state,
+                            &writer,
+                            &mut registry,
+                            &permissions,
+                            &prompt,
+                            Some(&shutdown),
+                            &queue,
+                            None,
+                            None,
+                            Some(&command),
+                        )?;
+                    }
+                    refresh_busy_effort(&client, &registry);
+                    Ok(tty::InteractiveReply::ActionApplied {
+                        mode: Some(live_controls.mode()),
+                        client: tui_client_identity(&client, &options, &display_routes, &registry),
+                    })
+                }
                 tty::InteractiveRequest::ThinkingMode { toggle } => {
                     if toggle {
                         let mode = match registry.thinking_mode.as_deref() {
@@ -4310,6 +4346,19 @@ fn bind_session_task_outputs(registry: &mut ToolRegistry, state: &SessionState) 
     Ok(())
 }
 
+fn session_task_notification_sink(
+    queue: &TurnQueue,
+) -> api::subagent_runner::TaskNotificationSink {
+    let sink_queue = queue.clone();
+    let session = queue.notification_session();
+    Arc::new(move |value: &str| {
+        // Detached workers can outlive /clear, /resume, and /branch. The
+        // queue checks this captured identity under the same lock that resets
+        // it, so a completion from an abandoned session is discarded.
+        sink_queue.enqueue_task_notification_for_session(&session, value, None);
+    })
+}
+
 fn install_child_runner(
     registry: &mut ToolRegistry,
     client: &ApiClient,
@@ -4380,6 +4429,9 @@ fn install_child_runner(
     template.clear_subagent_runner();
     let host = Arc::new(
         api::subagent_runner::LocalToolsHost::new(Arc::new(std::sync::Mutex::new(template)))
+            // Pin --settings (including claudeMdExcludes) and parent homes.
+            // Each child re-resolves only cwd against its own Workspace root.
+            .with_lazy_paths(paths.clone(), config::env_truthy("CLAUDE_CODE_SIMPLE"))
             // Legacy's `isLspConnected()` is process-global, so a child whose
             // tool list is re-computed sees the LSP tool. The pool itself is
             // already shared by the `LocalTools` clone above; this carries the
@@ -4434,14 +4486,7 @@ fn install_child_runner(
         // drains -- main-thread notifications cannot be stranded on a second
         // queue. The sink receives only the rendered notification string;
         // it never sees a credential or provider payload by construction.
-        .with_notification_sink({
-            let sink_queue = queue.clone();
-            let notifier: api::subagent_runner::TaskNotificationSink =
-                Arc::new(move |value: &str| {
-                    sink_queue.enqueue_task_notification(value, None);
-                });
-            notifier
-        })
+        .with_notification_sink(session_task_notification_sink(queue))
         .with_client_factory(child_factory),
     );
     registry.summary_state.model_settings = model_settings;
@@ -7555,7 +7600,7 @@ fn handle_action(
                 .iter()
                 .take_while(|message| message.role == "system")
                 .count();
-            let transcript = compact_transcript(&original, prefix_count);
+            let transcript = compact_transcript(&original, prefix_count)?;
             let cancel = api::CancellationToken::from_shutdown(&shutdown.cancellation_token());
             // `PreCompact` runs before the summarization request so a hook can
             // refuse a compaction it does not want (legacy blocks the same way).
@@ -7641,7 +7686,7 @@ fn handle_action(
         }
         slash::Action::Effort(argument) => {
             let argument = argument.trim();
-            const USAGE: &str = "Usage: /effort [none|low|medium|high|max|auto|status]\nUse /effort status to see the active setting and reported token usage for the last response and its tool rounds. With auto, the provider chooses the level.";
+            const USAGE: &str = "Usage: /effort [none|low|medium|high|xhigh|max|auto|status]\nUse /effort status to see the active setting and reported token usage for the last response and its tool rounds. With auto, the provider chooses the level.";
             let lower = argument.to_ascii_lowercase();
             let env = model_runtime::EffortEnv::from_env();
             let describe = |registry: &ToolRegistry| {
@@ -7678,7 +7723,7 @@ fn handle_action(
                         println!("Effort level set to auto. {}", describe(registry));
                     }
                 }
-                "none" | "low" | "medium" | "high" | "max" => {
+                "none" | "low" | "medium" | "high" | "xhigh" | "max" => {
                     let saved = models.set_effort_level(options, Some(&lower))?;
                     registry.effort = models.request_effort();
                     registry.rich = true;
@@ -7695,7 +7740,7 @@ fn handle_action(
                     }
                 }
                 _ => println!(
-                    "Invalid argument: {argument}. Valid options are: none, low, medium, high, max, auto"
+                    "Invalid argument: {argument}. Valid options are: none, low, medium, high, xhigh, max, auto"
                 ),
             }
             Ok(())
@@ -7817,6 +7862,7 @@ fn handle_action(
             // stale value makes the next proactive check compact a
             // conversation the user just rewound.
             registry.last_usage = None;
+            registry.last_request_overhead_tokens = None;
             registry.last_input_tokens = None;
             state.save()?;
             println!("Rewound session to {count} messages.");
@@ -7973,6 +8019,7 @@ fn handle_action(
             state.clear_conversation(messages, &mut registry.history)?;
             registry.prompt_usage = Default::default();
             registry.last_usage = None;
+            registry.last_request_overhead_tokens = None;
             registry.last_input_tokens = None;
             // The attachment tag log described the conversation just discarded;
             // aligning it against the new one would attach old session tags to
@@ -8313,6 +8360,28 @@ fn input_tokens_from_usage(usage: Option<&serde_json::Value>) -> Option<u64> {
         .and_then(serde_json::Value::as_u64)
 }
 
+fn usage_has_input_tokens(usage: Option<&serde_json::Value>) -> bool {
+    let Some(usage) = usage else {
+        return false;
+    };
+    [
+        "input_tokens",
+        "prompt_tokens",
+        "promptTokenCount",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+        "cached_tokens",
+    ]
+    .into_iter()
+    .any(|key| {
+        usage
+            .get(key)
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+            > 0
+    })
+}
+
 /// Estimate a request history while counting system-role prompt blocks.
 ///
 /// `compact::estimate_rich_messages_tokens` intentionally ignores system
@@ -8328,6 +8397,57 @@ fn estimate_request_history_tokens(request_history: &[RichMessage]) -> i64 {
         }
     }
     compact::estimate_rich_messages_tokens(&countable)
+}
+
+fn estimate_request_tool_tokens(tools: &[ToolDefinition]) -> i64 {
+    if tools.is_empty() {
+        return 0;
+    }
+    let serialized =
+        serde_json::Value::Array(tools.iter().map(ToolDefinition::as_json).collect()).to_string();
+    compact::pad_token_estimate(compact::rough_token_count(&serialized))
+}
+
+fn estimate_request_overhead_tokens(
+    registry: &ToolRegistry,
+    request_tools: &[ToolDefinition],
+    request_additions: &[RichMessage],
+    provider: api::ProviderKind,
+) -> i64 {
+    let mut request = registry.request_history_with_tools(&[], request_tools);
+    request.extend_from_slice(request_additions);
+    if registry.search_enabled {
+        tool_discovery::insert_catalog(&mut request, &registry.search_pool, provider);
+    }
+    estimate_request_history_tokens(&request)
+        .saturating_add(estimate_request_tool_tokens(request_tools))
+}
+
+fn request_plan_for_turn(
+    definitions: &[ToolDefinition],
+    deferred_tools: &HashSet<String>,
+    conversation: &[RichMessage],
+    carried: &HashSet<String>,
+    search_enabled: bool,
+    permissions: &Permissions,
+    options: &api::RichOptions,
+    final_answer: &query_helpers::FinalAnswerRecovery,
+    continuation: &query_helpers::OutputContinuation,
+    has_completed_tools: bool,
+) -> (api::RichOptions, Vec<RichMessage>) {
+    let mut options = options.clone();
+    options.tools = tool_discovery::request_tools(
+        definitions,
+        deferred_tools,
+        conversation,
+        carried,
+        search_enabled,
+        permissions,
+    );
+    let mut request_additions = Vec::new();
+    continuation.append_to_request(&mut request_additions);
+    final_answer.prepare(&mut request_additions, &mut options, has_completed_tools);
+    (options, request_additions)
 }
 
 /// Tokens the model is actually holding in context right now.
@@ -8351,6 +8471,8 @@ fn context_tokens_in_use(
     registry: &ToolRegistry,
     conversation: &[RichMessage],
     provider: api::ProviderKind,
+    request_tools: &[ToolDefinition],
+    request_additions: &[RichMessage],
 ) -> i64 {
     let Some(tokens) = registry
         .last_usage
@@ -8364,12 +8486,16 @@ fn context_tokens_in_use(
         // transcript estimate. The token estimator intentionally ignores
         // system-role messages, so treat those prompt blocks as ordinary text
         // for this conservative estimate only.
-        let mut request = registry.request_history(conversation);
+        let mut request = registry.request_history_with_tools(conversation, request_tools);
+        request.extend_from_slice(request_additions);
         if registry.search_enabled {
             tool_discovery::insert_catalog(&mut request, &registry.search_pool, provider);
         }
-        return estimate_request_history_tokens(&request);
+        return estimate_request_history_tokens(&request)
+            .saturating_add(estimate_request_tool_tokens(request_tools));
     };
+    let request_overhead_tokens =
+        estimate_request_overhead_tokens(registry, request_tools, request_additions, provider);
     // `tokenCountWithEstimation` (`tokens.ts:214-261`, the input
     // `autoCompact.ts:225` reads) is the newest response's full context PLUS a
     // rough estimate of every message appended after it. This port's usage is
@@ -8385,7 +8511,11 @@ fn context_tokens_in_use(
         .rposition(|message| message.role == "assistant")
         .map_or(0, |index| index.saturating_add(1));
     let tail = compact::estimate_rich_messages_tokens(&conversation[tail_start..]);
-    tokens.saturating_add(tail)
+    let previous_overhead_tokens = registry.last_request_overhead_tokens.unwrap_or_default();
+    let request_overhead_delta = request_overhead_tokens.saturating_sub(previous_overhead_tokens);
+    tokens
+        .saturating_add(tail)
+        .saturating_add(request_overhead_delta)
 }
 
 /// Transcript path for a session, used for the `read the full transcript at:`
@@ -8441,7 +8571,7 @@ fn end_queue_audit_session(queue: &TurnQueue) {
     queue.replace_audit_sink(None);
 }
 
-fn compact_transcript(session: &Session, prefix_count: usize) -> String {
+fn compact_transcript(session: &Session, prefix_count: usize) -> Result<String> {
     let system_count = session
         .messages
         .iter()
@@ -8462,7 +8592,7 @@ fn compact_transcript(session: &Session, prefix_count: usize) -> String {
 /// shown. Falling back to the text projection is still correct for a legacy
 /// session that never had a rich track, and for a mid-turn interruption whose
 /// two tracks disagree (the alignment check refuses those).
-fn compact_transcript_range(session: &Session, start: usize, end: usize) -> String {
+fn compact_transcript_range(session: &Session, start: usize, end: usize) -> Result<String> {
     let start = start.min(session.messages.len());
     let end = end.min(session.messages.len()).max(start);
     if let Some(rich) =
@@ -8481,32 +8611,17 @@ fn compact_transcript_range(session: &Session, start: usize, end: usize) -> Stri
         transcript.push_str(message.content.trim());
         transcript.push_str("\n\n");
     }
-    cap_compact_transcript(transcript)
+    Ok(cap_compact_transcript(transcript))
 }
 
-/// Hold a compaction transcript to [`MAX_COMPACT_TRANSCRIPT_TOKENS`], keeping the
-/// START and the END of the conversation.
-///
-/// Keeping only the tail (what this used to do) threw away the goals, the
-/// constraints and the first file paths — precisely the facts a handoff summary
-/// is supposed to preserve — while keeping the most recent tool chatter. The
-/// head/tail split keeps the opening instructions and the current work item and
-/// drops the middle, which is where repeated file dumps live.
+/// Plain legacy-history fallback: 240,000 final UTF-16 units, including the
+/// middle omission marker. Rich histories use the shared record-aware cap.
 fn cap_compact_transcript(transcript: String) -> String {
-    if crate::compact::rough_token_count(&transcript) <= MAX_COMPACT_TRANSCRIPT_TOKENS as i64 {
-        return transcript;
-    }
-    let chars: Vec<char> = transcript.chars().collect();
-    // Roughly 4 chars per token for prose and code; use the same rule the
-    // estimator uses so the two agree about when the cap is hit.
-    let keep_chars = (MAX_COMPACT_TRANSCRIPT_TOKENS * 4).min(chars.len());
-    let head_chars = keep_chars / 4;
-    let tail_chars = keep_chars - head_chars;
-    let head: String = chars[..head_chars].iter().collect();
-    let tail: String = chars[chars.len() - tail_chars..].iter().collect();
-    format!(
-        "{head}\n\n[middle of the conversation truncated to fit the summarizer's input budget]\n\n{tail}"
-    )
+    debug_assert_eq!(
+        compact::COMPACT_TRANSCRIPT_UTF16,
+        MAX_COMPACT_TRANSCRIPT_TOKENS * 4
+    );
+    compact::cap_plain_compact_transcript(transcript)
 }
 
 fn request_compact_summary(
@@ -8590,7 +8705,7 @@ fn request_summary_text(
         // (`:1639-1643`). The plain `send_cancelable` has no way to say so — it
         // never sees a `RichOptions` — so the aux intent carries it. See
         // `AuxThinking`.
-        client.send_cancelable_aux(messages, cancel, api::AuxThinking::Disabled)
+        client.send_complete_cancelable_aux(messages, cancel, api::AuxThinking::Disabled)
     })
     .map_err(
         |error| match compact::compact_summary_failure_text(&error) {
@@ -8681,6 +8796,7 @@ fn apply_rewind_request(
             // removed turn would otherwise be zipped onto an older human turn.
             registry.turn_history.clear();
             registry.last_usage = None;
+            registry.last_request_overhead_tokens = None;
             registry.last_input_tokens = None;
             session.metadata.last_usage = None;
             state.session = Some(session);
@@ -8732,7 +8848,7 @@ fn apply_rewind_request(
         }
         HookOutcome::Allow | HookOutcome::Modified { .. } => {}
     }
-    let transcript = compact_transcript_range(&session, request.index, session.messages.len());
+    let transcript = compact_transcript_range(&session, request.index, session.messages.len())?;
     // `customInstructions = 'User context: ' + feedback` when no hook
     // supplied its own (`compact.ts:829-852`).
     let instructions = request
@@ -8787,6 +8903,7 @@ fn apply_rewind_request(
     // the tag log and the usage snapshot both described the removed tail.
     registry.turn_history.clear();
     registry.last_usage = None;
+    registry.last_request_overhead_tokens = None;
     registry.last_input_tokens = None;
     session.metadata.last_usage = None;
     state.session = Some(session);
@@ -8818,7 +8935,7 @@ fn compact_command(
         .iter()
         .take_while(|message| message.role == "system")
         .count();
-    let transcript = compact_transcript(&session, prefix_count);
+    let transcript = compact_transcript(&session, prefix_count)?;
     let cancel = api::CancellationToken::from_shutdown(&shutdown.cancellation_token());
     let summary = request_compact_summary(&client, &transcript, &instructions, &cancel)?;
     let transcript_path = locator
@@ -10191,9 +10308,48 @@ mod fast_path_tests {
             ..Session::new(None)
         };
         assert!(too_short.compact_prefix_count().is_err());
-        let transcript = compact_transcript(&session, 3);
+        let transcript = compact_transcript(&session, 3).unwrap();
         assert!(transcript.contains("old"));
         assert!(!transcript.contains("latest"));
+    }
+
+    #[test]
+    fn compact_projection_refusal_prevents_summary_capture_and_preserves_history() {
+        let messages = vec![RichMessage::tool_results([tools::ToolResult::success(
+            "orphan", "body",
+        )])];
+        let before = serde_json::to_value(&messages).unwrap();
+        let captures = std::cell::Cell::new(0usize);
+        let outcome = rich_conversation_transcript(&messages).map(|transcript| {
+            captures.set(captures.get() + 1);
+            transcript
+        });
+        assert!(
+            outcome
+                .unwrap_err()
+                .downcast_ref::<compact::CompactProjectionError>()
+                .is_some()
+        );
+        assert_eq!(captures.get(), 0);
+        assert_eq!(serde_json::to_value(&messages).unwrap(), before);
+    }
+
+    #[test]
+    fn compact_projection_wrapper_preserves_rules_and_shared_budget() {
+        let messages = [RichMessage {
+            role: "user".into(),
+            content: vec![api::ContentBlock::InstructionAttachment {
+                path: "fixture/CLAUDE.md".into(),
+                content: format!("HEAD_RULE{}TAIL_RULE", "😀".repeat(8_000)),
+            }],
+            is_meta: None,
+        }];
+        let transcript = rich_conversation_transcript(&messages).unwrap();
+        assert!(transcript.contains("HEAD_RULE") && transcript.contains("TAIL_RULE"));
+        for line in transcript.split_inclusive('\n') {
+            assert!(line.encode_utf16().count() <= compact::COMPACT_RECORD_UTF16);
+            let _: serde_json::Value = serde_json::from_str(line).unwrap();
+        }
     }
 
     #[test]
@@ -11014,7 +11170,7 @@ impl DefaultPrompt {
     /// A no-op when neither value moved, so an unchanged turn re-sends the exact
     /// bytes the previous request cached rather than a re-rendered copy.
     fn refresh_live_environment(&mut self, cwd: &std::path::Path, is_worktree: bool) {
-        let cwd = cwd.to_string_lossy().into_owned();
+        let cwd = prompt_environment::display_path(cwd);
         // `--bare` renders `CWD: {cwd}` on every request
         // (`src/constants/prompts.ts:452`), so its prompt reads the live value
         // even though it has no environment section to re-render.
@@ -11412,6 +11568,86 @@ fn apply_resumed_runtime_configuration(options: &mut Options, session: Option<&S
     }
 }
 
+fn prepare_session_system_prompt_tracks(
+    messages: &[Message],
+    history: &[RichMessage],
+    current: Option<&Session>,
+    format: ApiFormat,
+    custom: Option<&str>,
+) -> Result<(Vec<Message>, Vec<RichMessage>)> {
+    let (original, saved_provider) = if let Some(current) = current {
+        if !messages
+            .iter()
+            .map(|message| (&message.role, &message.content))
+            .eq(current
+                .messages
+                .iter()
+                .map(|message| (&message.role, &message.content)))
+        {
+            bail!("session prompt replacement found mismatched saved history");
+        }
+        (&current.rich_history[..], current.metadata.rich_provider)
+    } else {
+        (history, None)
+    };
+    if original.iter().any(|message| {
+        message.role == "system"
+            && message
+                .content
+                .iter()
+                .any(|block| !matches!(block, api::ContentBlock::Text(_)))
+    }) {
+        bail!("session prompt replacement requires text-only system history");
+    }
+    let before = current.map_or(messages, |current| current.messages.as_slice());
+    let mut prepared =
+        session::replay_history_for_provider(before, original, saved_provider, format)?;
+    let all_text = original
+        .iter()
+        .flat_map(|message| &message.content)
+        .all(|block| matches!(block, api::ContentBlock::Text(_)));
+    let legacy_unsigned_chat = saved_provider == Some(ApiFormat::Openai)
+        && format == ApiFormat::Openai
+        && original
+            .iter()
+            .flat_map(|message| &message.content)
+            .all(|block| {
+                matches!(
+                    block,
+                    api::ContentBlock::Text(_) | api::ContentBlock::Reasoning(_)
+                )
+            });
+    if !all_text
+        && !legacy_unsigned_chat
+        && serde_json::to_value(&prepared)? != serde_json::to_value(original)?
+    {
+        bail!("session prompt replacement requires aligned rich history");
+    }
+    let mut replaced: Vec<Message> = messages
+        .iter()
+        .filter(|message| message.role != "system")
+        .cloned()
+        .collect();
+    prepared.retain(|message| message.role != "system");
+    if let Some(custom) = custom {
+        replaced.insert(0, Message::system(custom.to_owned()));
+        prepared.insert(
+            0,
+            RichMessage {
+                role: "system".to_owned(),
+                content: vec![api::ContentBlock::Text(custom.to_owned())],
+                is_meta: None,
+            },
+        );
+    }
+    let checked =
+        session::replay_history_for_provider(&replaced, &prepared, saved_provider, format)?;
+    if serde_json::to_value(&checked)? != serde_json::to_value(&prepared)? {
+        bail!("session prompt replacement produced unaligned rich history");
+    }
+    Ok((replaced, prepared))
+}
+
 fn configure_session_prompt(
     options: &Options,
     client: &ApiClient,
@@ -11470,17 +11706,1141 @@ fn configure_session_prompt(
         context.add_auto_memory(&index.path, &index.content);
     }
     cancel.check()?;
-    messages.retain(|message| message.role != "system");
-    if let Some(custom) = custom {
-        messages.insert(0, Message::system(custom));
-    }
+    let (prepared_messages, prepared_history) = prepare_session_system_prompt_tracks(
+        messages,
+        &registry.history,
+        session.as_deref(),
+        client.api_format(),
+        custom.as_deref(),
+    )?;
+    cancel.check()?;
     if let Some(session) = session.as_mut() {
+        session.messages = prepared_messages.clone();
+        session.rich_history = prepared_history.clone();
         session.metadata.default_system_prompt_append = append.clone();
     }
+    *messages = prepared_messages;
+    registry.history = prepared_history;
     registry.default_prompt_append = append;
     registry.default_prompt = prompt;
     registry.context = context;
     Ok(())
+}
+
+#[cfg(test)]
+mod session_system_prompt_replacement_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn fixture() -> (tempfile::TempDir, ApiClient, ToolRegistry, Session) {
+        let directory = crate::test_support::tempdir();
+        let client = ApiClient::new(Settings {
+            api_format: ApiFormat::OpenaiResponses,
+            provider: Some(api::ProviderKind::OpenAiResponses),
+            base_url: "http://127.0.0.1:9/v1".into(),
+            model: "fixture".into(),
+            max_tokens: Some(64),
+            api_key: "controlled-fake-key".into(),
+            bearer_auth: false,
+            headers: Default::default(),
+            config_dir: directory.path().join("config"),
+            state_dir: directory.path().join("state"),
+            data_dir: directory.path().join("data"),
+        })
+        .unwrap();
+        let mut item = api::ResponsesReasoningItem::received(&json!({"type":"reasoning","id":"rs-system-replace","summary":[],"encrypted_content":"opaque-system-replace-canary"})).unwrap();
+        let source = api::ResponsesReasoningSource::new(
+            &reqwest::Url::parse("http://127.0.0.1:9/v1/responses").unwrap(),
+            "fixture",
+        )
+        .unwrap();
+        item.bind_received(&source).unwrap();
+        let mut session = Session::new(None);
+        session.record_rich_provider(ApiFormat::OpenaiResponses);
+        session.messages = vec![
+            Message::system("old system".into()),
+            Message::user("read controlled file"),
+            Message::assistant("done".into()),
+        ];
+        session.rich_history = vec![
+            RichMessage {
+                role: "system".into(),
+                content: vec![api::ContentBlock::Text("old system".into())],
+                is_meta: None,
+            },
+            RichMessage::user("read controlled file"),
+            RichMessage {
+                role: "assistant".into(),
+                content: vec![
+                    api::ContentBlock::ResponsesReasoning(item),
+                    api::ContentBlock::ToolUse(tools::ToolCall {
+                        id: "replace-read".into(),
+                        name: "Read".into(),
+                        input: json!({"file_path":"controlled.txt"}),
+                    }),
+                ],
+                is_meta: None,
+            },
+            RichMessage::tool_results([tools::ToolResult::sent(
+                "replace-read",
+                "actual-read-marker",
+                false,
+            )]),
+            RichMessage {
+                role: "assistant".into(),
+                content: vec![api::ContentBlock::Text("done".into())],
+                is_meta: None,
+            },
+        ];
+        let mut registry = crate::command_queue_turn_tests::test_registry(directory.path());
+        registry.history = session.rich_history.clone();
+        (directory, client, registry, session)
+    }
+
+    fn options(text: &str) -> Options {
+        Options::try_parse_from([
+            "codeness",
+            "--bare",
+            "--system-prompt",
+            text,
+            "-p",
+            "fixture",
+        ])
+        .unwrap()
+    }
+
+    fn run_configure(
+        options: &Options,
+        client: &ApiClient,
+        registry: &mut ToolRegistry,
+        messages: &mut Vec<Message>,
+        session: &mut Session,
+        cancel: &api::CancellationToken,
+    ) -> Result<()> {
+        let _serial = crate::test_support::process_env_guard();
+        let _environment = crate::test_support::EnvGuard::new(&["NODE_ENV"]);
+        unsafe {
+            std::env::set_var("NODE_ENV", "test");
+        }
+        configure_session_prompt(
+            options,
+            client,
+            registry,
+            messages,
+            Some(session),
+            &[],
+            cancel,
+        )
+    }
+
+    fn non_system(history: &[RichMessage]) -> serde_json::Value {
+        json!(
+            history
+                .iter()
+                .filter(|message| message.role != "system")
+                .collect::<Vec<_>>()
+        )
+    }
+
+    fn assert_tracks(
+        messages: &[Message],
+        registry: &ToolRegistry,
+        session: &Session,
+        expected: &str,
+    ) {
+        assert_eq!(messages[0].role, "system");
+        assert_eq!(messages[0].content, expected);
+        assert_eq!(json!(messages), json!(session.messages));
+        assert_eq!(json!(registry.history), json!(session.rich_history));
+        assert_eq!(
+            json!(
+                session
+                    .replay_history_for_provider(ApiFormat::OpenaiResponses)
+                    .unwrap()
+            ),
+            json!(registry.history)
+        );
+    }
+
+    #[test]
+    fn configure_startup_explicit_system_replace_preserves_native_and_tool_tracks() {
+        let (_directory, client, mut registry, mut session) = fixture();
+        let prior = non_system(&session.rich_history);
+        let mut messages = session.messages.clone();
+        run_configure(
+            &options("new explicit system"),
+            &client,
+            &mut registry,
+            &mut messages,
+            &mut session,
+            &api::CancellationToken::new(),
+        )
+        .unwrap();
+        assert_tracks(&messages, &registry, &session, "new explicit system");
+        assert_eq!(non_system(&registry.history), prior);
+    }
+
+    #[test]
+    fn configure_midresume_uses_loaded_native_session_not_stale_registry_history() {
+        let (_directory, client, mut registry, mut session) = fixture();
+        let prior = non_system(&session.rich_history);
+        registry.history = vec![RichMessage::user("unrelated previous conversation")];
+        let mut messages = session.messages.clone();
+        run_configure(
+            &options("resumed replacement"),
+            &client,
+            &mut registry,
+            &mut messages,
+            &mut session,
+            &api::CancellationToken::new(),
+        )
+        .unwrap();
+        assert_tracks(&messages, &registry, &session, "resumed replacement");
+        assert_eq!(non_system(&registry.history), prior);
+        assert!(
+            !json!(registry.history)
+                .to_string()
+                .contains("unrelated previous conversation")
+        );
+    }
+
+    #[test]
+    fn configure_new_system_and_same_system_keep_all_other_provider_items_ordered() {
+        for had_system in [false, true] {
+            let (_directory, client, mut registry, mut session) = fixture();
+            if !had_system {
+                session.messages.retain(|message| message.role != "system");
+                session
+                    .rich_history
+                    .retain(|message| message.role != "system");
+                registry.history = session.rich_history.clone();
+            }
+            let prior = non_system(&session.rich_history);
+            let mut messages = session.messages.clone();
+            run_configure(
+                &options("old system"),
+                &client,
+                &mut registry,
+                &mut messages,
+                &mut session,
+                &api::CancellationToken::new(),
+            )
+            .unwrap();
+            assert_tracks(&messages, &registry, &session, "old system");
+            assert_eq!(non_system(&registry.history), prior);
+        }
+    }
+
+    #[test]
+    fn configure_explicit_prompt_file_and_append_update_both_native_tracks() {
+        let (directory, client, mut registry, mut session) = fixture();
+        let path = directory.path().join("controlled-system.txt");
+        std::fs::write(&path, "replacement from controlled file").unwrap();
+        let mut options = options("unused");
+        options.system_prompt = None;
+        options.system_prompt_file = Some(path);
+        options.append_system_prompt = Some("controlled append".into());
+        let expected = system_prompt(&options, Some("old system"))
+            .unwrap()
+            .unwrap();
+        let prior = non_system(&session.rich_history);
+        let mut messages = session.messages.clone();
+        run_configure(
+            &options,
+            &client,
+            &mut registry,
+            &mut messages,
+            &mut session,
+            &api::CancellationToken::new(),
+        )
+        .unwrap();
+        assert_tracks(&messages, &registry, &session, &expected);
+        assert_eq!(non_system(&registry.history), prior);
+    }
+
+    #[test]
+    fn configure_mismatched_non_system_history_is_refused_before_any_track_commit() {
+        let (_directory, client, mut registry, mut session) = fixture();
+        let mut messages = session.messages.clone();
+        messages[1].content = "unrelated modified prompt".into();
+        let before = json!((
+            &messages,
+            &registry.history,
+            &session.messages,
+            &session.rich_history
+        ));
+        let error = run_configure(
+            &options("new system"),
+            &client,
+            &mut registry,
+            &mut messages,
+            &mut session,
+            &api::CancellationToken::new(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "session prompt replacement found mismatched saved history"
+        );
+        assert_eq!(
+            json!((
+                &messages,
+                &registry.history,
+                &session.messages,
+                &session.rich_history
+            )),
+            before
+        );
+    }
+
+    #[test]
+    fn configure_chat_unsigned_reasoning_legacy_fallback_remains_compatible() {
+        let (_directory, client, mut registry, mut session) = fixture();
+        let mut settings = client.settings_snapshot();
+        settings.api_format = ApiFormat::Openai;
+        settings.provider = Some(api::ProviderKind::OpenAiChat);
+        let client = ApiClient::new(settings).unwrap();
+        session.record_rich_provider(ApiFormat::Openai);
+        session.rich_history = vec![
+            RichMessage::user("old divergent Chat projection"),
+            RichMessage {
+                role: "assistant".into(),
+                content: vec![
+                    api::ContentBlock::Reasoning("legacy unsigned draft".into()),
+                    api::ContentBlock::Text("done".into()),
+                ],
+                is_meta: None,
+            },
+        ];
+        registry.history = session.rich_history.clone();
+        let mut messages = session.messages.clone();
+        run_configure(
+            &options("new explicit system"),
+            &client,
+            &mut registry,
+            &mut messages,
+            &mut session,
+            &api::CancellationToken::new(),
+        )
+        .unwrap();
+        assert_eq!(messages[0].content, "new explicit system");
+        assert_eq!(json!(messages), json!(session.messages));
+        assert_eq!(json!(registry.history), json!(session.rich_history));
+        assert_eq!(
+            json!(
+                session
+                    .replay_history_for_provider(ApiFormat::Openai)
+                    .unwrap()
+            ),
+            json!(registry.history)
+        );
+        assert!(
+            registry
+                .history
+                .iter()
+                .flat_map(|message| &message.content)
+                .all(|block| matches!(block, api::ContentBlock::Text(_)))
+        );
+    }
+
+    #[test]
+    fn configure_chat_unsigned_reasoning_with_tool_state_cannot_use_lossy_fallback() {
+        let (_directory, client, mut registry, mut session) = fixture();
+        let mut settings = client.settings_snapshot();
+        settings.api_format = ApiFormat::Openai;
+        settings.provider = Some(api::ProviderKind::OpenAiChat);
+        let client = ApiClient::new(settings).unwrap();
+        session.record_rich_provider(ApiFormat::Openai);
+        session.rich_history[2]
+            .content
+            .retain(|block| !matches!(block, api::ContentBlock::ResponsesReasoning(_)));
+        session.rich_history[2].content.insert(
+            0,
+            api::ContentBlock::Reasoning("legacy unsigned draft".into()),
+        );
+        session.rich_history[1].content =
+            vec![api::ContentBlock::Text("divergent Chat prompt".into())];
+        registry.history = session.rich_history.clone();
+        let mut messages = session.messages.clone();
+        let before = json!((
+            &messages,
+            &registry.history,
+            &session.messages,
+            &session.rich_history
+        ));
+        let error = run_configure(
+            &options("new system"),
+            &client,
+            &mut registry,
+            &mut messages,
+            &mut session,
+            &api::CancellationToken::new(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "session prompt replacement requires aligned rich history"
+        );
+        assert_eq!(
+            json!((
+                &messages,
+                &registry.history,
+                &session.messages,
+                &session.rich_history
+            )),
+            before
+        );
+    }
+
+    #[test]
+    fn configure_chat_unsigned_system_block_is_refused_before_reconcile_can_erase_it() {
+        let (_directory, client, mut registry, mut session) = fixture();
+        let mut settings = client.settings_snapshot();
+        settings.api_format = ApiFormat::Openai;
+        settings.provider = Some(api::ProviderKind::OpenAiChat);
+        let client = ApiClient::new(settings).unwrap();
+        session.record_rich_provider(ApiFormat::Openai);
+        session.rich_history = vec![RichMessage {
+            role: "system".into(),
+            content: vec![api::ContentBlock::Reasoning(
+                "must not erase system state".into(),
+            )],
+            is_meta: None,
+        }];
+        registry.history = session.rich_history.clone();
+        let mut messages = session.messages.clone();
+        let before = json!((
+            &messages,
+            &registry.history,
+            &session.messages,
+            &session.rich_history
+        ));
+        let error = run_configure(
+            &options("new system"),
+            &client,
+            &mut registry,
+            &mut messages,
+            &mut session,
+            &api::CancellationToken::new(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "session prompt replacement requires text-only system history"
+        );
+        assert_eq!(
+            json!((
+                &messages,
+                &registry.history,
+                &session.messages,
+                &session.rich_history
+            )),
+            before
+        );
+    }
+
+    #[test]
+    fn configure_text_only_legacy_divergence_keeps_existing_reconcile_compatibility() {
+        let (_directory, client, mut registry, mut session) = fixture();
+        session.metadata.rich_provider = None;
+        session.rich_history = vec![RichMessage::user("old text-only projection")];
+        registry.history = session.rich_history.clone();
+        let mut messages = session.messages.clone();
+        run_configure(
+            &options("new explicit system"),
+            &client,
+            &mut registry,
+            &mut messages,
+            &mut session,
+            &api::CancellationToken::new(),
+        )
+        .unwrap();
+        assert_tracks(&messages, &registry, &session, "new explicit system");
+        assert_eq!(messages[1].content, "read controlled file");
+        assert_eq!(registry.history.len(), messages.len());
+        assert!(
+            registry
+                .history
+                .iter()
+                .flat_map(|message| &message.content)
+                .all(|block| matches!(block, api::ContentBlock::Text(_)))
+        );
+    }
+
+    #[test]
+    fn configure_non_text_legacy_divergence_is_refused_without_committing_lossy_reconcile() {
+        let (_directory, client, mut registry, mut session) = fixture();
+        session.rich_history[2]
+            .content
+            .retain(|block| !matches!(block, api::ContentBlock::ResponsesReasoning(_)));
+        session.rich_history[1].content =
+            vec![api::ContentBlock::Text("old divergent rich prompt".into())];
+        registry.history = session.rich_history.clone();
+        let mut messages = session.messages.clone();
+        let before = json!((
+            &messages,
+            &registry.history,
+            &session.messages,
+            &session.rich_history
+        ));
+        let error = run_configure(
+            &options("new system"),
+            &client,
+            &mut registry,
+            &mut messages,
+            &mut session,
+            &api::CancellationToken::new(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "session prompt replacement requires aligned rich history"
+        );
+        assert_eq!(
+            json!((
+                &messages,
+                &registry.history,
+                &session.messages,
+                &session.rich_history
+            )),
+            before
+        );
+    }
+
+    #[test]
+    fn configure_prechanged_caller_system_is_not_accepted_as_a_replacement_source() {
+        let (_directory, client, mut registry, mut session) = fixture();
+        let mut messages = session.messages.clone();
+        messages[0].content = "unsanctioned prechange".into();
+        let before = json!((
+            &messages,
+            &registry.history,
+            &session.messages,
+            &session.rich_history
+        ));
+        let error = run_configure(
+            &options("new explicit system"),
+            &client,
+            &mut registry,
+            &mut messages,
+            &mut session,
+            &api::CancellationToken::new(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "session prompt replacement found mismatched saved history"
+        );
+        assert_eq!(
+            json!((
+                &messages,
+                &registry.history,
+                &session.messages,
+                &session.rich_history
+            )),
+            before
+        );
+    }
+
+    #[test]
+    fn configure_preexisting_non_system_rich_divergence_stays_fail_closed() {
+        let (_directory, client, mut registry, mut session) = fixture();
+        session.rich_history[1].content =
+            vec![api::ContentBlock::Text("different persisted prompt".into())];
+        registry.history = session.rich_history.clone();
+        let mut messages = session.messages.clone();
+        let before = json!((
+            &messages,
+            &registry.history,
+            &session.messages,
+            &session.rich_history
+        ));
+        let error = run_configure(
+            &options("new system"),
+            &client,
+            &mut registry,
+            &mut messages,
+            &mut session,
+            &api::CancellationToken::new(),
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("native Responses history is not aligned")
+        );
+        assert!(!error.to_string().contains("opaque-system-replace-canary"));
+        assert_eq!(
+            json!((
+                &messages,
+                &registry.history,
+                &session.messages,
+                &session.rich_history
+            )),
+            before
+        );
+    }
+
+    #[test]
+    fn configure_non_text_system_cannot_discard_native_state() {
+        let (_directory, client, mut registry, mut session) = fixture();
+        let native = session.rich_history[2].content[0].clone();
+        session.rich_history[0].content.push(native);
+        registry.history = session.rich_history.clone();
+        let mut messages = session.messages.clone();
+        let before = json!((
+            &messages,
+            &registry.history,
+            &session.messages,
+            &session.rich_history
+        ));
+        let error = run_configure(
+            &options("new system"),
+            &client,
+            &mut registry,
+            &mut messages,
+            &mut session,
+            &api::CancellationToken::new(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "session prompt replacement requires text-only system history"
+        );
+        assert_eq!(
+            json!((
+                &messages,
+                &registry.history,
+                &session.messages,
+                &session.rich_history
+            )),
+            before
+        );
+        assert!(!error.to_string().contains("opaque-system-replace-canary"));
+    }
+
+    #[test]
+    fn configure_cancelled_replacement_leaves_all_native_tracks_unchanged() {
+        let (_directory, client, mut registry, mut session) = fixture();
+        let mut messages = session.messages.clone();
+        let before = json!((
+            &messages,
+            &registry.history,
+            &session.messages,
+            &session.rich_history
+        ));
+        let cancel = api::CancellationToken::new();
+        cancel.cancel();
+        assert!(
+            run_configure(
+                &options("new system"),
+                &client,
+                &mut registry,
+                &mut messages,
+                &mut session,
+                &cancel
+            )
+            .is_err()
+        );
+        assert_eq!(
+            json!((
+                &messages,
+                &registry.history,
+                &session.messages,
+                &session.rich_history
+            )),
+            before
+        );
+    }
+
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        type HistoryCase = (u64, Vec<String>, Vec<(u8, String, bool)>);
+        type TypedRows = Vec<(String, Vec<api::ContentBlock>, Option<bool>)>;
+
+        fn text() -> impl Strategy<Value = String> {
+            prop::collection::vec(any::<char>(), 0..24)
+                .prop_map(|characters| characters.into_iter().collect())
+        }
+
+        fn history_cases() -> impl Strategy<Value = HistoryCase> {
+            (
+                any::<u64>(),
+                prop::collection::vec(text(), 0..4),
+                prop::collection::vec((any::<u8>(), text(), any::<bool>()), 1..7),
+            )
+        }
+
+        fn native_item(seed: u64, index: usize) -> api::ContentBlock {
+            let mut item = api::ResponsesReasoningItem::received(&json!({
+                "type": "reasoning",
+                "id": format!("rs-property-{seed}-{index}"),
+                "status": "completed",
+                "summary": [{"type":"summary_text","text":format!("summary-{index}")}],
+                "encrypted_content": format!("opaque-property-fixture-{seed}-{index}"),
+                "future_field": {"empty":[],"ordered":[3,1,2],"present":null}
+            }))
+            .unwrap();
+            let source = api::ResponsesReasoningSource::new(
+                &reqwest::Url::parse("http://127.0.0.1:9/v1/responses").unwrap(),
+                "fixture",
+            )
+            .unwrap();
+            item.bind_received(&source).unwrap();
+            api::ContentBlock::ResponsesReasoning(item)
+        }
+
+        fn reasoning_blocks(format: ApiFormat, seed: u64, index: usize) -> Vec<api::ContentBlock> {
+            match format {
+                ApiFormat::OpenaiResponses => vec![native_item(seed, index)],
+                ApiFormat::Openai => vec![api::ContentBlock::Reasoning(format!(
+                    "unsigned-{seed}-{index}"
+                ))],
+                ApiFormat::Anthropic => vec![
+                    api::ContentBlock::Thinking {
+                        thinking: format!("signed-text-{seed}-{index}"),
+                        signature: format!("signature-fixture-{seed}-{index}"),
+                    },
+                    api::ContentBlock::RedactedThinking {
+                        data: format!("redacted-fixture-{seed}-{index}"),
+                    },
+                ],
+            }
+        }
+
+        fn typed_rows(history: &[RichMessage]) -> TypedRows {
+            history
+                .iter()
+                .map(|message| {
+                    (
+                        message.role.clone(),
+                        message.content.clone(),
+                        message.is_meta,
+                    )
+                })
+                .collect()
+        }
+
+        fn typed_non_system(history: &[RichMessage]) -> TypedRows {
+            typed_rows(
+                &history
+                    .iter()
+                    .filter(|message| message.role != "system")
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )
+        }
+
+        fn flat_rows(messages: &[Message]) -> Vec<(String, String)> {
+            messages
+                .iter()
+                .map(|message| (message.role.clone(), message.content.clone()))
+                .collect()
+        }
+
+        fn generated_session(case: &HistoryCase, format: ApiFormat) -> Session {
+            let (seed, systems, turns) = case;
+            let mut saved = Session::new(None);
+            saved.record_rich_provider(format);
+            for (index, suffix) in systems.iter().enumerate() {
+                let prefix = format!("system-{index}:");
+                saved
+                    .messages
+                    .push(Message::system(format!("{prefix}{suffix}")));
+                saved.rich_history.push(RichMessage {
+                    role: "system".into(),
+                    content: vec![
+                        api::ContentBlock::Text(prefix),
+                        api::ContentBlock::Text(suffix.clone()),
+                    ],
+                    is_meta: (index % 2 == 0).then_some(false),
+                });
+            }
+            for (index, (flags, suffix, is_error)) in turns.iter().enumerate() {
+                let prompt = format!("user-{seed}-{index}:{suffix}");
+                let answer = format!("answer-{seed}-{index}:{suffix}");
+                saved.messages.push(Message::user(&prompt));
+                let image = if flags & 1 == 0 {
+                    "data:image/png;base64,aW1hZ2UtZml4dHVyZQ==".to_owned()
+                } else {
+                    format!("https://example.invalid/image/{seed}/{index}")
+                };
+                let mut prompt_blocks = vec![api::ContentBlock::Text(prompt)];
+                if flags & 2 == 0 {
+                    prompt_blocks.push(api::ContentBlock::Image(image.clone()));
+                }
+                prompt_blocks.push(api::ContentBlock::InstructionAttachment {
+                    path: format!("memory/{seed}/{index}.md"),
+                    content: suffix.clone(),
+                });
+                prompt_blocks.push(api::ContentBlock::Text(format!(
+                    "attachment-{index}:{suffix}"
+                )));
+                saved.rich_history.push(RichMessage {
+                    role: "user".into(),
+                    content: prompt_blocks,
+                    is_meta: (flags & 4 != 0).then_some(false),
+                });
+                let mut media = vec![
+                    api::ContentBlock::Document {
+                        media_type: "application/pdf".into(),
+                        data: "JVBERi1maXh0dXJl".into(),
+                    },
+                    api::ContentBlock::Image(image.clone()),
+                    api::ContentBlock::Text(format!("meta-{index}:{suffix}")),
+                ];
+                if flags & 8 != 0 {
+                    media.reverse();
+                }
+                saved.rich_history.push(RichMessage::meta_blocks(media));
+                let call_count = usize::from(flags % 3) + 2;
+                let mut calls = reasoning_blocks(format, *seed, index);
+                let mut results = Vec::new();
+                for call_index in 0..call_count {
+                    let id = format!("call-{seed}-{index}-{call_index}");
+                    calls.push(api::ContentBlock::ToolUse(tools::ToolCall {
+                        id: id.clone(),
+                        name: "Read".into(),
+                        input: json!({
+                            "file_path":format!("controlled/{seed}/{index}/{call_index}"),
+                            "nested":{"value":suffix,"empty":[],"null":null}
+                        }),
+                    }));
+                    if call_index + 1 == call_count {
+                        results.push(api::ContentBlock::ToolReferences {
+                            id,
+                            names: vec!["Read".into(), format!("tool-{index}")],
+                        });
+                    } else {
+                        let content = format!("result-{index}-{call_index}:{suffix}");
+                        let mut result = if call_index % 2 == 0 {
+                            tools::ToolResult::sent(&id, content, *is_error)
+                        } else {
+                            tools::ToolResult::success(&id, content)
+                        };
+                        result.content_blocks = Some(vec![
+                            json!({"type":"text","text":suffix}),
+                            json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"aW1hZ2U="}}),
+                        ]);
+                        result.data = Some(json!({
+                            "ephemeral":suffix,
+                            "call_index":call_index,
+                            "retained":true
+                        }));
+                        results.push(api::ContentBlock::ToolResult(result));
+                    }
+                }
+                if flags & 16 != 0 {
+                    calls.reverse();
+                    results.reverse();
+                }
+                saved.rich_history.push(RichMessage {
+                    role: "assistant".into(),
+                    content: calls,
+                    is_meta: (flags & 32 != 0).then_some(false),
+                });
+                results.push(api::ContentBlock::InstructionAttachment {
+                    path: format!("tool-memory/{index}.md"),
+                    content: suffix.clone(),
+                });
+                saved.rich_history.push(RichMessage {
+                    role: "user".into(),
+                    content: results,
+                    is_meta: None,
+                });
+                saved.messages.push(Message::assistant(answer.clone()));
+                saved.rich_history.push(RichMessage {
+                    role: "assistant".into(),
+                    content: vec![
+                        api::ContentBlock::Text(answer),
+                        api::ContentBlock::Text(String::new()),
+                    ],
+                    is_meta: (flags & 64 != 0).then_some(false),
+                });
+            }
+            saved
+        }
+
+        fn non_text_system_block(kind: u8, seed: u64) -> api::ContentBlock {
+            match kind {
+                0 => api::ContentBlock::Image("https://example.invalid/system.png".into()),
+                1 => api::ContentBlock::Document {
+                    media_type: "application/pdf".into(),
+                    data: "JVBERi1maXh0dXJl".into(),
+                },
+                2 => api::ContentBlock::ToolUse(tools::ToolCall {
+                    id: format!("system-call-{seed}"),
+                    name: "Read".into(),
+                    input: json!({"must_not_execute":true}),
+                }),
+                3 => api::ContentBlock::ToolResult(tools::ToolResult::success(
+                    format!("system-call-{seed}"),
+                    "must not be discarded",
+                )),
+                4 => api::ContentBlock::ToolReferences {
+                    id: format!("system-reference-{seed}"),
+                    names: vec!["Read".into()],
+                },
+                5 => api::ContentBlock::InstructionAttachment {
+                    path: "system-memory.md".into(),
+                    content: "must not be discarded".into(),
+                },
+                6 => api::ContentBlock::Reasoning("unsigned-system".into()),
+                7 => native_item(seed, usize::MAX),
+                8 => api::ContentBlock::Thinking {
+                    thinking: "signed-system".into(),
+                    signature: "signature-system-fixture".into(),
+                },
+                9 => api::ContentBlock::RedactedThinking {
+                    data: "redacted-system-fixture".into(),
+                },
+                _ => unreachable!(),
+            }
+        }
+
+        fn non_text_variant(block: &api::ContentBlock) -> Option<u8> {
+            match block {
+                api::ContentBlock::Text(_) => None,
+                api::ContentBlock::Image(_) => Some(0),
+                api::ContentBlock::Document { .. } => Some(1),
+                api::ContentBlock::ToolUse(_) => Some(2),
+                api::ContentBlock::ToolResult(_) => Some(3),
+                api::ContentBlock::ToolReferences { .. } => Some(4),
+                api::ContentBlock::InstructionAttachment { .. } => Some(5),
+                api::ContentBlock::Reasoning(_) => Some(6),
+                api::ContentBlock::ResponsesReasoning(_) => Some(7),
+                api::ContentBlock::Thinking { .. } => Some(8),
+                api::ContentBlock::RedactedThinking { .. } => Some(9),
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                cases: 128,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn prepared_system_partition_preserves_every_non_system_typed_block_exactly(
+                case in history_cases(),
+                replacement in prop::option::of(text()),
+            ) {
+                for format in [ApiFormat::OpenaiResponses, ApiFormat::Anthropic, ApiFormat::Openai] {
+                    let saved = generated_session(&case, format);
+                    let source_flat = flat_rows(&saved.messages);
+                    let source_rich = typed_rows(&saved.rich_history);
+                    let replay = saved.replay_history_for_provider(format).unwrap();
+                    prop_assert_eq!(typed_rows(&replay), source_rich.clone());
+                    let stale = vec![RichMessage::user("stale previous registry must not win")];
+                    let (flat, rich) = prepare_session_system_prompt_tracks(
+                        &saved.messages, &stale, Some(&saved), format, replacement.as_deref(),
+                    ).unwrap();
+                    prop_assert_eq!(typed_non_system(&rich), typed_non_system(&saved.rich_history));
+                    prop_assert_eq!(non_system(&rich), non_system(&saved.rich_history));
+                    let expected_flat = saved.messages.iter().filter(|message|message.role != "system").map(|message|(message.role.clone(),message.content.clone())).collect::<Vec<_>>();
+                    let actual_flat = flat.iter().filter(|message|message.role != "system").map(|message|(message.role.clone(),message.content.clone())).collect::<Vec<_>>();
+                    prop_assert_eq!(actual_flat, expected_flat);
+                    prop_assert_eq!(flat.iter().filter(|message|message.role == "system").count(), usize::from(replacement.is_some()));
+                    prop_assert_eq!(rich.iter().filter(|message|message.role == "system").count(), usize::from(replacement.is_some()));
+                    if let Some(replacement) = replacement.as_ref() {
+                        prop_assert_eq!(&flat[0].content, replacement);
+                        prop_assert_eq!(&rich[0].content, &vec![api::ContentBlock::Text(replacement.clone())]);
+                        prop_assert_eq!(rich[0].is_meta, None);
+                    }
+                    prop_assert_eq!(flat_rows(&saved.messages), source_flat);
+                    prop_assert_eq!(typed_rows(&saved.rich_history), source_rich);
+                    prop_assert_eq!(saved.metadata.rich_provider, Some(format));
+                }
+            }
+
+            #[test]
+            fn prepared_replacement_is_idempotent_and_composes_without_touching_payloads(
+                case in history_cases(),
+                first in prop::option::of(text()),
+                second in prop::option::of(text()),
+            ) {
+                for format in [ApiFormat::OpenaiResponses, ApiFormat::Anthropic, ApiFormat::Openai] {
+                    let saved = generated_session(&case, format);
+                    let direct = prepare_session_system_prompt_tracks(&saved.messages,&saved.rich_history,Some(&saved),format,second.as_deref()).unwrap();
+                    let first = prepare_session_system_prompt_tracks(&saved.messages,&saved.rich_history,Some(&saved),format,first.as_deref()).unwrap();
+                    let mut staged = saved.clone();
+                    staged.messages = first.0;
+                    staged.rich_history = first.1;
+                    let composed = prepare_session_system_prompt_tracks(&staged.messages,&staged.rich_history,Some(&staged),format,second.as_deref()).unwrap();
+                    prop_assert_eq!(flat_rows(&composed.0), flat_rows(&direct.0));
+                    prop_assert_eq!(typed_rows(&composed.1), typed_rows(&direct.1));
+                    staged.messages = composed.0;
+                    staged.rich_history = composed.1;
+                    let repeated = prepare_session_system_prompt_tracks(&staged.messages,&staged.rich_history,Some(&staged),format,second.as_deref()).unwrap();
+                    prop_assert_eq!(flat_rows(&repeated.0), flat_rows(&staged.messages));
+                    prop_assert_eq!(typed_rows(&repeated.1), typed_rows(&staged.rich_history));
+                }
+            }
+
+            #[test]
+            fn actual_configure_commits_all_four_tracks_from_loaded_session_not_stale_registry(
+                case in history_cases(),
+                replacement in text(),
+                stale_registry in any::<bool>(),
+            ) {
+                let (_directory, client, mut registry, mut saved) = fixture();
+                let generated = generated_session(&case, ApiFormat::OpenaiResponses);
+                saved.messages = generated.messages;
+                saved.rich_history = generated.rich_history;
+                let expected_non_system = typed_non_system(&saved.rich_history);
+                registry.history = if stale_registry {
+                    vec![RichMessage::user("previous unrelated chat")]
+                } else {
+                    saved.rich_history.clone()
+                };
+                let mut flat = saved.messages.clone();
+                let expected_system = format!("replacement:{replacement}");
+                let configured = options(&expected_system);
+                run_configure(&configured,&client,&mut registry,&mut flat,&mut saved,&api::CancellationToken::new()).unwrap();
+                prop_assert_eq!(typed_non_system(&registry.history), expected_non_system.clone());
+                prop_assert_eq!(typed_non_system(&saved.rich_history), expected_non_system);
+                prop_assert_eq!(flat_rows(&flat), flat_rows(&saved.messages));
+                prop_assert_eq!(typed_rows(&registry.history), typed_rows(&saved.rich_history));
+                prop_assert_eq!(&flat[0].content, &expected_system);
+                prop_assert_eq!(&registry.history[0].content, &vec![api::ContentBlock::Text(expected_system)]);
+                prop_assert_eq!(saved.metadata.rich_provider, Some(ApiFormat::OpenaiResponses));
+            }
+
+            #[test]
+            fn changed_caller_row_or_cancellation_never_commits_any_history_track(
+                case in history_cases(),
+                selected in any::<usize>(),
+                cancelled in any::<bool>(),
+            ) {
+                let (_directory, client, mut registry, mut saved) = fixture();
+                let generated = generated_session(&case, ApiFormat::OpenaiResponses);
+                saved.messages = generated.messages;
+                saved.rich_history = generated.rich_history;
+                registry.history = saved.rich_history.clone();
+                registry.default_prompt_append = Some("prior final prompt append".into());
+                let mut flat = saved.messages.clone();
+                if !cancelled {
+                    let index = selected % flat.len();
+                    flat[index].content.push_str(" caller-only divergent suffix");
+                }
+                let before_flat = flat_rows(&flat);
+                let before_registry = typed_rows(&registry.history);
+                let before_saved_flat = flat_rows(&saved.messages);
+                let before_saved_rich = typed_rows(&saved.rich_history);
+                let cancel = api::CancellationToken::new();
+                if cancelled { cancel.cancel(); }
+                let error = run_configure(&options("replacement"),&client,&mut registry,&mut flat,&mut saved,&cancel).unwrap_err();
+                if !cancelled {
+                    prop_assert_eq!(error.to_string(), "session prompt replacement found mismatched saved history");
+                }
+                prop_assert_eq!(flat_rows(&flat), before_flat);
+                prop_assert_eq!(typed_rows(&registry.history), before_registry);
+                prop_assert_eq!(flat_rows(&saved.messages), before_saved_flat);
+                prop_assert_eq!(typed_rows(&saved.rich_history), before_saved_rich);
+                prop_assert_eq!(registry.default_prompt_append.as_deref(), Some("prior final prompt append"));
+            }
+
+            #[test]
+            fn every_non_text_system_variant_is_refused_before_any_reconcile_or_commit(
+                case in history_cases(),
+                replacement in prop::option::of(text()),
+            ) {
+                for kind in 0..10 {
+                    let mut saved = generated_session(&case, ApiFormat::OpenaiResponses);
+                    let forbidden = non_text_system_block(kind,case.0);
+                    prop_assert_eq!(non_text_variant(&forbidden),Some(kind));
+                    saved.messages.insert(0,Message::system("controlled old system".into()));
+                    saved.rich_history.insert(0,RichMessage {
+                        role:"system".into(),
+                        content:vec![api::ContentBlock::Text("controlled old system".into()),forbidden],
+                        is_meta:None,
+                    });
+                    let before_flat = flat_rows(&saved.messages);
+                    let before_rich = typed_rows(&saved.rich_history);
+                    let error = prepare_session_system_prompt_tracks(&saved.messages,&saved.rich_history,Some(&saved),ApiFormat::OpenaiResponses,replacement.as_deref()).unwrap_err();
+                    prop_assert_eq!(error.to_string(), "session prompt replacement requires text-only system history");
+                    prop_assert!(!error.to_string().contains("opaque-property-fixture"));
+                    prop_assert_eq!(flat_rows(&saved.messages), before_flat);
+                    prop_assert_eq!(typed_rows(&saved.rich_history), before_rich);
+                }
+            }
+
+            #[test]
+            fn rich_non_system_divergence_cannot_downgrade_tool_media_or_reasoning_state(
+                case in history_cases(),
+                replacement in prop::option::of(text()),
+            ) {
+                for format in [ApiFormat::OpenaiResponses, ApiFormat::Anthropic, ApiFormat::Openai] {
+                    let mut saved = generated_session(&case,format);
+                    let prompt = saved.rich_history.iter_mut().find(|message|message.role == "user" && message.is_meta != Some(true)).unwrap();
+                    let api::ContentBlock::Text(prompt) = &mut prompt.content[0] else { unreachable!() };
+                    prompt.push_str(" persisted-rich-only divergent suffix");
+                    let before_flat = flat_rows(&saved.messages);
+                    let before_rich = typed_rows(&saved.rich_history);
+                    let error = prepare_session_system_prompt_tracks(&saved.messages,&saved.rich_history,Some(&saved),format,replacement.as_deref()).unwrap_err();
+                    let expected_error = if format == ApiFormat::OpenaiResponses {
+                        "native Responses history is not aligned; refusing a lossy text-only replay"
+                    } else {
+                        "session prompt replacement requires aligned rich history"
+                    };
+                    prop_assert_eq!(error.to_string(),expected_error);
+                    prop_assert_eq!(flat_rows(&saved.messages),before_flat);
+                    prop_assert_eq!(typed_rows(&saved.rich_history),before_rich);
+                }
+            }
+
+            #[test]
+            fn native_history_requires_its_saved_responses_provenance_for_any_replacement(
+                case in history_cases(),
+                replacement in prop::option::of(text()),
+            ) {
+                for provenance in [None,Some(ApiFormat::Anthropic),Some(ApiFormat::Openai),Some(ApiFormat::OpenaiResponses)] {
+                    for requested in [ApiFormat::Anthropic,ApiFormat::Openai,ApiFormat::OpenaiResponses] {
+                        if provenance == Some(ApiFormat::OpenaiResponses) && requested == ApiFormat::OpenaiResponses {
+                            continue;
+                        }
+                        let mut saved = generated_session(&case,ApiFormat::OpenaiResponses);
+                        saved.metadata.rich_provider = provenance;
+                        let before_flat = flat_rows(&saved.messages);
+                        let before_rich = typed_rows(&saved.rich_history);
+                        let error = prepare_session_system_prompt_tracks(&saved.messages,&saved.rich_history,Some(&saved),requested,replacement.as_deref()).unwrap_err();
+                        prop_assert_eq!(error.to_string(),"native Responses reasoning requires the original Responses provider provenance");
+                        prop_assert!(!error.to_string().contains("opaque-property-fixture"));
+                        prop_assert_eq!(flat_rows(&saved.messages),before_flat);
+                        prop_assert_eq!(typed_rows(&saved.rich_history),before_rich);
+                        prop_assert_eq!(saved.metadata.rich_provider,provenance);
+                    }
+                }
+            }
+
+            #[test]
+            fn explicit_legacy_text_and_unsigned_chat_fallback_keep_the_flat_canonical_contract(
+                case in history_cases(),
+                replacement in prop::option::of(text()),
+                unsigned_chat in any::<bool>(),
+            ) {
+                let format = if unsigned_chat { ApiFormat::Openai } else { ApiFormat::Anthropic };
+                let mut saved = generated_session(&case,format);
+                saved.rich_history = vec![RichMessage::user("old legacy divergent projection")];
+                if unsigned_chat {
+                    saved.rich_history.push(RichMessage {
+                        role:"assistant".into(),
+                        content:vec![api::ContentBlock::Reasoning("legacy unsigned fixture".into())],
+                        is_meta:None,
+                    });
+                } else {
+                    saved.metadata.rich_provider = None;
+                }
+                let expected_flat = saved.messages.iter().filter(|message|message.role != "system").map(|message|(message.role.clone(),message.content.clone())).collect::<Vec<_>>();
+                let (flat,rich) = prepare_session_system_prompt_tracks(&saved.messages,&saved.rich_history,Some(&saved),format,replacement.as_deref()).unwrap();
+                prop_assert_eq!(flat.iter().filter(|message|message.role != "system").map(|message|(message.role.clone(),message.content.clone())).collect::<Vec<_>>(),expected_flat);
+                prop_assert_eq!(typed_rows(&rich),flat.iter().map(|message|(message.role.clone(),vec![api::ContentBlock::Text(message.content.clone())],None)).collect::<Vec<_>>());
+            }
+        }
+    }
 }
 
 fn emit_loaded_instructions(
@@ -11659,8 +13019,10 @@ mod worktree_turn_prompt_tests {
     /// (`src/constants/prompts.ts:674-681`).
     #[test]
     fn a_mid_session_worktree_change_reaches_the_next_turn_prompt() {
+        let process_cwd = tempfile::tempdir().unwrap();
         let original = tempfile::tempdir().unwrap();
         let worktree = tempfile::tempdir().unwrap();
+        let _cwd = crate::test_support::CwdGuard::enter(process_cwd.path());
         let mut registry = seeded_registry(original.path());
 
         let before = registry.default_system_text().expect("a default prompt");
@@ -11689,14 +13051,22 @@ mod worktree_turn_prompt_tests {
                 worktree.path(),
                 "creator",
             )));
-        registry.refresh_turn_prompt(worktree.path());
+        registry
+            .local
+            .workspace_mut()
+            .switch_root(worktree.path())
+            .unwrap();
+        registry.refresh_turn_prompt();
+        assert_eq!(
+            std::env::current_dir().unwrap(),
+            process_cwd.path(),
+            "refreshing the prompt reads the session workspace without changing process cwd"
+        );
 
         let after = registry.default_system_text().expect("a default prompt");
+        let expected_cwd = prompt_environment::display_path(registry.local.workspace().root());
         assert!(
-            after.contains(&format!(
-                "Primary working directory: {}",
-                worktree.path().to_string_lossy()
-            )),
+            after.contains(&format!("Primary working directory: {}", expected_cwd)),
             "the next turn must name the worktree as the working directory: {after}"
         );
         assert!(
@@ -11729,7 +13099,7 @@ mod worktree_turn_prompt_tests {
 
         // A second turn with no transition is a no-op: the cached prefix is
         // re-sent byte-for-byte rather than re-rendered.
-        registry.refresh_turn_prompt(worktree.path());
+        registry.refresh_turn_prompt();
         assert_eq!(
             registry.default_system_text().expect("a default prompt"),
             after,
@@ -11739,7 +13109,12 @@ mod worktree_turn_prompt_tests {
         // `ExitWorktree`: the record is dropped and the session is back in the
         // launch directory.
         registry.local.clear_worktree_session();
-        registry.refresh_turn_prompt(original.path());
+        registry
+            .local
+            .workspace_mut()
+            .switch_root(original.path())
+            .unwrap();
+        registry.refresh_turn_prompt();
         let exited = registry.default_system_text().expect("a default prompt");
         assert!(
             !exited.contains(WORKTREE_NOTE),
@@ -11777,7 +13152,12 @@ mod worktree_turn_prompt_tests {
                 worktree.path(),
                 "creator",
             )));
-        registry.refresh_turn_prompt(worktree.path());
+        registry
+            .local
+            .workspace_mut()
+            .switch_root(worktree.path())
+            .unwrap();
+        registry.refresh_turn_prompt();
 
         let text = registry.default_system_text().expect("a bare prompt");
         assert!(
@@ -12770,6 +14150,7 @@ fn run_sdk_remote(
                     queue,
                     Some(&remote),
                     None,
+                    None,
                 )?;
             }
             // The transport ended (`inputStream.end()` in legacy): the socket
@@ -13181,6 +14562,7 @@ fn ask_headless_prompt(
         queue,
         None,
         owner.as_ref(),
+        None,
     )
 }
 
@@ -13205,6 +14587,7 @@ fn ask_with_cancel(
         prompt,
         shutdown,
         queue,
+        None,
         None,
         None,
     )
@@ -13278,8 +14661,9 @@ fn ask_with_cancel_and_sdk_permission(
     queue: &TurnQueue,
     sdk_permission: Option<&print_io::SharedSdkRemoteIo>,
     api_error_owner: Option<&HeadlessPromptApiError>,
+    initial_command: Option<&command_queue::QueuedCommand>,
 ) -> Result<()> {
-    if prompt.is_empty() {
+    if prompt.is_empty() && initial_command.is_none() {
         bail!(
             "Error: Input must be provided either through stdin or as a prompt argument when using --print"
         );
@@ -13319,8 +14703,18 @@ fn ask_with_cancel_and_sdk_permission(
     // TUI's `useQueueProcessor` → `handlePromptSubmit` path: a queued prompt is
     // not a different kind of turn.
     let mut pending = std::collections::VecDeque::new();
-    pending.push_back((prompt.to_owned(), None::<bool>));
-    while let Some((raw_prompt, queued_visible)) = pending.pop_front() {
+    pending.push_back((
+        prompt.to_owned(),
+        initial_command.map(command_queue::is_queued_command_visible),
+        initial_command.map_or_else(Vec::new, attachments::queued_prompt_image_blocks),
+        initial_command.and_then(|command| command.is_meta),
+        initial_command.is_none_or(command_queue::is_host_command),
+    ));
+    let mut first_prompt = true;
+    while let Some((raw_prompt, queued_visible, prompt_images, prompt_is_meta, allow_bash)) =
+        pending.pop_front()
+    {
+        let from_queue_drain = !std::mem::replace(&mut first_prompt, false);
         // Idle producers may have accumulated audit events since the previous
         // turn boundary. Move them to the sink before this turn starts so the
         // bounded queue stays drained even across long tool/model pauses.
@@ -13333,10 +14727,10 @@ fn ask_with_cancel_and_sdk_permission(
         let permissions = live_policy.as_ref().unwrap_or(permissions);
         // A block-valued follow-up can extract to nothing; it contributes no
         // user turn, same as an empty prompt never reaching this path.
-        if raw_prompt.is_empty() {
+        if raw_prompt.is_empty() && prompt_images.is_empty() {
             continue;
         }
-        if let Some(visible) = queued_visible {
+        if from_queue_drain && let Some(visible) = queued_visible {
             tty::start_queued_prompt(visible.then_some(raw_prompt.as_str()))?;
         }
         // `processUserInput.ts:516-529`: `!` input is shell mode, not a model
@@ -13344,7 +14738,7 @@ fn ask_with_cancel_and_sdk_permission(
         // `shouldQuery: false`; the message pair stays in the transcript for the
         // next real prompt. The sigil is stripped with `getValueFromInput`
         // semantics (`inputModes`: one leading `!`).
-        if let Some(command) = bash_mode_command(&raw_prompt) {
+        if allow_bash && let Some(command) = bash_mode_command(&raw_prompt) {
             run_bash_mode_prompt(command, messages, state, registry, || {
                 cancel.check().is_err()
             })?;
@@ -13377,9 +14771,7 @@ fn ask_with_cancel_and_sdk_permission(
         // reads `getCwd()` and `getCurrentWorktreeSession()` on each turn
         // (`src/constants/prompts.ts:674-681`), and both are process state any
         // turn's tools can move.
-        if let Ok(cwd) = std::env::current_dir() {
-            registry.refresh_turn_prompt(&cwd);
-        }
+        registry.refresh_turn_prompt();
         let mut rollback_len = messages.len();
         // Capture the pre-turn filesystem state before the user request can cause
         // any Write/Edit/NotebookEdit calls. The visible message count is stable
@@ -13420,41 +14812,80 @@ fn ask_with_cancel_and_sdk_permission(
                 sdk_permission,
                 api_error_owner,
                 &mut rollback_len,
+                &prompt_images,
+                prompt_is_meta,
             )
         } else {
-            client
-                .send_cancelable(&registry.request_messages(messages), &cancel)
-                .and_then(|answer| {
-                    // This text-only path returns no provider usage with the answer.
-                    registry.last_usage = None;
-                    registry.last_input_tokens = None;
-                    registry.prompt_usage = Default::default();
-                    let mut history = session::reconcile_rich_history(
+            (|| -> Result<()> {
+                let mut history = if let Some(session) = &state.session {
+                    session::replay_history_for_provider(
                         &messages[..messages.len() - 1],
                         &registry.history,
-                    );
-                    history.push(RichMessage::user(prompt));
-                    history.push(RichMessage {
-                        role: "assistant".into(),
-                        content: vec![api::ContentBlock::Text(answer.clone())],
-                        is_meta: None,
-                    });
-                    messages.push(Message::assistant(answer.clone()));
-                    if let Err(error) = state.update_with_provider(
-                        messages,
-                        &history,
-                        None,
-                        registry.last_usage.clone(),
-                        registry.prompt_usage,
-                    ) {
-                        messages.pop();
-                        return Err(error);
-                    }
-                    registry.history = history;
-                    tty::report_turn_event(tty::TurnEvent::TurnFinished);
-                    writer.write_answer(&answer)?;
-                    Ok(())
-                })
+                        session.metadata.rich_provider,
+                        client.api_format(),
+                    )?
+                } else {
+                    session::reconcile_rich_history(
+                        &messages[..messages.len() - 1],
+                        &registry.history,
+                    )
+                };
+                let mut user_message = RichMessage::user(prompt);
+                user_message.is_meta = prompt_is_meta;
+                user_message.content.extend_from_slice(&prompt_images);
+                history.push(user_message);
+                let mut options = RichOptions {
+                    tools: Vec::new(),
+                    tool_choice: None,
+                    reasoning_effort: registry.effort.clone(),
+                    thinking_mode: registry.thinking_mode.clone(),
+                    thinking_budget_tokens: registry.thinking_budget_tokens,
+                    task_budget: registry.task_budget,
+                };
+                if let Some(live) = &registry.live_controls {
+                    live.effort
+                        .record_usage(registry.last_usage.as_ref(), registry.prompt_usage);
+                    live.effort
+                        .begin_request(busy_effort_mirror(client, registry), &mut options);
+                }
+                let request_history = registry.request_history_with_tools(&history, &[]);
+                let request_overhead_tokens =
+                    estimate_request_history_tokens(&registry.request_history_with_tools(&[], &[]));
+                tty::report_turn_event(tty::TurnEvent::ProviderRequestStarted);
+                let turn = client.send_rich(&request_history, &options, &cancel)?;
+                if let Some(usage) = &turn.usage {
+                    tty::report_turn_event(tty::TurnEvent::Usage(usage.clone()));
+                }
+                let mut prompt_usage = tokens::PromptOutputUsage::default();
+                prompt_usage.record(turn.usage.as_ref());
+                registry.prompt_usage = prompt_usage;
+                registry.last_usage = turn.usage.clone();
+                registry.last_input_tokens = input_tokens_from_usage(turn.usage.as_ref());
+                registry.last_request_overhead_tokens =
+                    usage_has_input_tokens(turn.usage.as_ref()).then_some(request_overhead_tokens);
+                if let Some(live) = &registry.live_controls {
+                    live.effort
+                        .record_usage(turn.usage.as_ref(), registry.prompt_usage);
+                }
+                writer.validate_completed_turn(&turn)?;
+                let answer = turn.text();
+                history.push(turn.assistant_message());
+                messages.push(Message::assistant(answer.clone()));
+                if let Err(error) = state.update_with_provider(
+                    messages,
+                    &history,
+                    Some(client.api_format()),
+                    registry.last_usage.clone(),
+                    registry.prompt_usage,
+                ) {
+                    messages.pop();
+                    return Err(error);
+                }
+                registry.history = history;
+                tty::report_turn_event(tty::TurnEvent::TurnFinished);
+                writer.write_answer(&answer)?;
+                Ok(())
+            })()
         };
         if outcome.is_err() {
             // Restore the in-memory history only when no session commit occurred.
@@ -13592,13 +15023,18 @@ fn ask_with_cancel_and_sdk_permission(
         // the first prompt instead of being injected into the finished turn.
         // Slash and bash commands are left in the queue by `take_turn_end`; the
         // interactive host owns those (`src/utils/queueProcessor.ts:66-92`).
-        for batch in queue.take_turn_end() {
+        while let Some(batch) = queue.take_next_turn_end() {
             let text = batch.command.value.extract_text();
-            if !text.is_empty() {
+            let images = attachments::queued_prompt_image_blocks(&batch.command);
+            if !text.is_empty() || !images.is_empty() {
                 pending.push_back((
                     text,
                     Some(command_queue::is_queued_command_visible(&batch.command)),
+                    images,
+                    batch.command.is_meta,
+                    false,
                 ));
+                break;
             }
         }
         queue.flush_audit();
@@ -13764,6 +15200,9 @@ struct ToolRegistry {
     /// The `token_usage` attachment wants the SUM with the cache and output
     /// halves, which is why the whole object is retained rather than re-derived.
     last_usage: Option<serde_json::Value>,
+    /// Estimated request-only prompt, catalog and schema tokens included in
+    /// the request that produced `last_usage`.
+    last_request_overhead_tokens: Option<i64>,
     prompt_usage: tokens::PromptOutputUsage,
     /// The saved cost state restored by `restoreCostStateForSession`
     /// (`src/cost-tracker.ts:130-138`). Legacy's restore writes the process
@@ -14553,18 +15992,44 @@ impl ToolRegistry {
             .close()
     }
 
-    fn default_system_text(&self) -> Option<String> {
+    fn prompt_input_for_request_tools(
+        &self,
+        request_tools: Option<&[ToolDefinition]>,
+    ) -> Option<system_prompt::PromptInput> {
         self.default_prompt.as_ref().map(|prompt| {
-            let instructions = self
-                .mcp
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .all_instructions();
-            system_prompt::wire_text(
-                &system_prompt::sections(&prompt.input, &instructions),
-                self.default_prompt_append.as_deref(),
-            )
+            let mut input = prompt.input.clone();
+            if let Some(request_tools) = request_tools {
+                input.tools = request_tools.iter().map(|tool| tool.name.clone()).collect();
+                input.deferred_tools = request_tools
+                    .iter()
+                    .filter(|tool| tool.defer_loading)
+                    .map(|tool| tool.name.clone())
+                    .collect();
+                input.tool_search_enabled =
+                    Some(request_tools.iter().any(|tool| tool.name == "ToolSearch"));
+            }
+            input
         })
+    }
+
+    fn default_system_text(&self) -> Option<String> {
+        self.default_system_text_for_tools(None)
+    }
+
+    fn default_system_text_for_tools(
+        &self,
+        request_tools: Option<&[ToolDefinition]>,
+    ) -> Option<String> {
+        let input = self.prompt_input_for_request_tools(request_tools)?;
+        let instructions = self
+            .mcp
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .all_instructions();
+        Some(system_prompt::wire_text(
+            &system_prompt::sections(&input, &instructions),
+            self.default_prompt_append.as_deref(),
+        ))
     }
 
     /// The RICH-transport spelling of [`Self::default_system_text`].
@@ -14577,27 +16042,35 @@ impl ToolRegistry {
     /// static block's `scope:'global'` marker. The non-rich path keeps
     /// `default_system_text` so the marker never reaches a plain-string system
     /// parameter.
-    fn default_system_wire_text(&self) -> Option<String> {
-        self.default_prompt.as_ref().map(|prompt| {
-            let instructions = self
-                .mcp
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .all_instructions();
-            let mut sections = system_prompt::sections(&prompt.input, &instructions);
-            if prompt.input.compatible_provider {
-                return system_prompt::wire_text(&sections, self.default_prompt_append.as_deref());
-            }
-            sections.insert(
-                0,
-                system_prompt::cli_sysprompt_prefix(
-                    prompt.input.interactive,
-                    self.default_prompt_append.is_some(),
-                )
-                .to_owned(),
-            );
-            system_prompt::wire_text_with_boundary(&sections, self.default_prompt_append.as_deref())
-        })
+    fn default_system_wire_text_for_tools(
+        &self,
+        request_tools: Option<&[ToolDefinition]>,
+    ) -> Option<String> {
+        let input = self.prompt_input_for_request_tools(request_tools)?;
+        let instructions = self
+            .mcp
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .all_instructions();
+        let mut sections = system_prompt::sections(&input, &instructions);
+        if input.compatible_provider {
+            return Some(system_prompt::wire_text(
+                &sections,
+                self.default_prompt_append.as_deref(),
+            ));
+        }
+        sections.insert(
+            0,
+            system_prompt::cli_sysprompt_prefix(
+                input.interactive,
+                self.default_prompt_append.is_some(),
+            )
+            .to_owned(),
+        );
+        Some(system_prompt::wire_text_with_boundary(
+            &sections,
+            self.default_prompt_append.as_deref(),
+        ))
     }
 
     /// The individual prompt sections `analyzeContextUsage` counts
@@ -14674,10 +16147,11 @@ impl ToolRegistry {
     /// Nothing else is rebuilt: the settings, memory, output-style and skill
     /// discovery behind the rest of the prompt stay the startup capture, so this
     /// cannot turn a turn into a re-capture.
-    fn refresh_turn_prompt(&mut self, cwd: &std::path::Path) {
+    fn refresh_turn_prompt(&mut self) {
+        let cwd = self.local.workspace().root().to_path_buf();
         let is_worktree = self.local.worktree_session().is_some();
         if let Some(prompt) = self.default_prompt.as_mut() {
-            prompt.refresh_live_environment(cwd, is_worktree);
+            prompt.refresh_live_environment(&cwd, is_worktree);
         }
     }
 
@@ -14700,17 +16174,28 @@ impl ToolRegistry {
         }
     }
 
-    fn request_messages(&self, messages: &[Message]) -> Vec<Message> {
+    fn request_messages_with_tools(
+        &self,
+        messages: &[Message],
+        tools: &[ToolDefinition],
+    ) -> Vec<Message> {
         let mut request = messages.to_vec();
-        if let Some(text) = self.default_system_text() {
+        if let Some(text) = self.default_system_text_for_tools(Some(tools)) {
             request.insert(0, Message::system(text));
         }
         self.context.request_messages(&request)
     }
 
-    fn request_history(&self, messages: &[RichMessage]) -> Vec<RichMessage> {
-        let mut request = messages.to_vec();
-        if let Some(text) = self.default_system_wire_text() {
+    fn request_history_with_tools(
+        &self,
+        messages: &[RichMessage],
+        tools: &[ToolDefinition],
+    ) -> Vec<RichMessage> {
+        // Local command rows belong to the saved transcript. Filtering the
+        // request copy here also covers resumed sessions and context estimates,
+        // without dropping those rows from registry/session history on a save.
+        let mut request = session::provider_history_without_local_commands(messages);
+        if let Some(text) = self.default_system_wire_text_for_tools(Some(tools)) {
             request.insert(
                 0,
                 RichMessage {
@@ -15764,6 +17249,7 @@ impl ToolRegistry {
             sdk_url: options.sdk_url_enabled(),
             last_input_tokens: None,
             last_usage: None,
+            last_request_overhead_tokens: None,
             prompt_usage: Default::default(),
             restored_cost: None,
             output_style_setting,
@@ -20864,72 +22350,46 @@ mod max_budget_usd_tests {
     }
 }
 
-/// Serialize a rich conversation for the compaction prompt.
-///
-/// Every block kind that carries information the next turn may need is
-/// represented, and long tool results are individually capped rather than
-/// dropped: one `Read` of a 2 MB log must not consume the whole summarizer
-/// budget and hide the forty file paths that came before it.
-fn rich_conversation_transcript(messages: &[RichMessage]) -> String {
-    /// Largest slice of one tool result the summarizer sees.
-    const TOOL_RESULT_CHARS: usize = 4_000;
-    let mut transcript = String::new();
-    for message in messages {
-        transcript.push_str(match message.role.as_str() {
-            "user" => "User",
-            "assistant" => "Assistant",
-            other => other,
-        });
-        transcript.push_str(":\n");
-        for block in &message.content {
-            match block {
-                api::ContentBlock::Text(text) => {
-                    transcript.push_str(text.trim());
-                    transcript.push('\n');
-                }
-                api::ContentBlock::ToolUse(call) => {
-                    transcript.push_str(&format!(
-                        "[tool_use {} {}]\n",
-                        call.name,
-                        compact::compact_json_stringify(&call.input)
-                    ));
-                }
-                api::ContentBlock::ToolResult(result) => {
-                    let content = result.content.trim();
-                    if content.chars().count() > TOOL_RESULT_CHARS {
-                        let head: String = content.chars().take(TOOL_RESULT_CHARS).collect();
-                        transcript.push_str(&format!(
-                            "[tool_result ({chars} chars, truncated) {head}]\n",
-                            chars = content.chars().count()
-                        ));
-                    } else {
-                        transcript.push_str(&format!("[tool_result {content}]\n"));
-                    }
-                }
-                api::ContentBlock::InstructionAttachment { path, .. } => {
-                    transcript.push_str(&format!("[context file {path}]\n"));
-                }
-                api::ContentBlock::Thinking { thinking, .. }
-                | api::ContentBlock::Reasoning(thinking) => {
-                    // The reasoning is part of how the work was decided; keep a
-                    // bounded excerpt so the summary can preserve the decision
-                    // rather than only its visible result.
-                    let excerpt: String = thinking.chars().take(2_000).collect();
-                    transcript.push_str(&format!("[reasoning {excerpt}]\n"));
-                }
-                api::ContentBlock::Image(_) => transcript.push_str("[image]\n"),
-                api::ContentBlock::Document { media_type, .. } => {
-                    transcript.push_str(&format!("[document {media_type}]\n"));
-                }
-                api::ContentBlock::ToolReferences { names, .. } => {
-                    transcript.push_str(&format!("[tool_search results {}]\n", names.join(", ")));
-                }
-                _ => {}
-            }
-        }
-        transcript.push('\n');
+/// Shared bounded JSONL projection; callers keep their existing prefix/range.
+fn rich_conversation_transcript(messages: &[RichMessage]) -> Result<String> {
+    Ok(compact::project_rich_compact_transcript(messages)?.text)
+}
+
+/// Replace only the non-system prefix, after a summary succeeds. The callback
+/// keeps range selection, typed-message retention and boundary mapping testable
+/// without a provider request.
+fn compact_in_memory_prefix(
+    conversation: &mut Vec<RichMessage>,
+    prior_history_len: &mut usize,
+    summarize: impl FnOnce(&[RichMessage]) -> Result<String>,
+) -> Result<bool> {
+    let system_count = conversation
+        .iter()
+        .take_while(|message| message.role == "system")
+        .count();
+    let Some(prefix_end) = compact::rich_compact_prefix_end(conversation) else {
+        return Ok(false);
+    };
+    if prefix_end <= system_count {
+        return Ok(false);
     }
-    cap_compact_transcript(transcript)
+    let summary = summarize(&conversation[system_count..prefix_end])?;
+    let summary_msg = RichMessage::user(session::compact_user_summary_message(
+        &summary, true, None, false,
+    ));
+    // This is a boundary, not a message index: keep boundaries before/at the
+    // replacement start; map interior boundaries to the summary's end; shift
+    // later boundaries by the number removed minus one. Clamp to the original
+    // length so failed-turn recovery can safely slice at the mapped boundary.
+    let prior = (*prior_history_len).min(conversation.len());
+    let updated_prior = if prior <= system_count {
+        prior
+    } else {
+        system_count + 1 + prior.saturating_sub(prefix_end)
+    };
+    conversation.splice(system_count..prefix_end, std::iter::once(summary_msg));
+    *prior_history_len = updated_prior;
+    Ok(true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -20970,7 +22430,7 @@ fn try_auto_compact_in_turn(
                 }
                 HookOutcome::Allow | HookOutcome::Modified { .. } => {}
             }
-            let transcript = compact_transcript(&original, prefix_count);
+            let transcript = compact_transcript(&original, prefix_count)?;
             let summary = request_compact_summary(client, &transcript, "", cancel)?;
             let transcript_path = session_transcript_path(state, &original.id);
             let mut compacted = original.clone();
@@ -21017,31 +22477,262 @@ fn try_auto_compact_in_turn(
             return Ok(true);
         }
     }
-    let round_messages: Vec<compact::RoundMessage<'_>> = conversation
-        .iter()
-        .map(|msg| compact::RoundMessage {
-            is_assistant: msg.role == "assistant",
-            api_message_id: None,
-        })
-        .collect();
-    let groups = compact::group_messages_by_api_round(&round_messages);
-    if groups.len() >= 2 && conversation.len() >= 3 {
-        let prefix_end = groups[groups.len() - 2]
-            .1
-            .max(2)
-            .min(conversation.len() - 1);
-        if prefix_end > 0 && prefix_end < conversation.len() {
-            let transcript = rich_conversation_transcript(&conversation[..prefix_end]);
-            let summary = request_compact_summary(client, &transcript, "", cancel)?;
-            let summary_msg = RichMessage::user(session::compact_user_summary_message(
-                &summary, true, None, false,
-            ));
-            conversation.splice(0..prefix_end, std::iter::once(summary_msg));
-            *prior_history_len = (*prior_history_len).min(1);
-            return Ok(true);
+    compact_in_memory_prefix(conversation, prior_history_len, |prefix| {
+        let transcript = rich_conversation_transcript(prefix)?;
+        request_compact_summary(client, &transcript, "", cancel)
+    })
+}
+
+#[cfg(test)]
+mod sessionless_compact_tests {
+    use super::*;
+    use proptest::prelude::*;
+    use serde_json::json;
+
+    fn typed_rows(history: &[RichMessage]) -> Vec<(String, Vec<api::ContentBlock>, Option<bool>)> {
+        history
+            .iter()
+            .map(|message| {
+                (
+                    message.role.clone(),
+                    message.content.clone(),
+                    message.is_meta,
+                )
+            })
+            .collect()
+    }
+
+    fn leading_systems() -> Vec<RichMessage> {
+        vec![
+            RichMessage {
+                role: "system".into(),
+                content: vec![
+                    api::ContentBlock::Text("CUSTOM_SYSTEM_SENTINEL\nKeep exactly.\r\n".into()),
+                    api::ContentBlock::InstructionAttachment {
+                        path: "/fixture/instructions".into(),
+                        content: "typed system attachment".into(),
+                    },
+                ],
+                is_meta: Some(false),
+            },
+            RichMessage {
+                role: "system".into(),
+                content: vec![api::ContentBlock::Text("APPENDED_SYSTEM_SENTINEL".into())],
+                is_meta: Some(true),
+            },
+        ]
+    }
+
+    fn tool_tail() -> Vec<RichMessage> {
+        let mut native = api::ResponsesReasoningItem::received(&json!({
+            "type": "reasoning",
+            "id": "rs-kept",
+            "status": "completed",
+            "encrypted_content": "opaque-kept-fixture",
+            "summary": [{"type": "summary_text", "text": "kept reasoning summary"}],
+            "future_field": {"ordered": [3, 1, 2], "present": null}
+        }))
+        .unwrap();
+        let source = api::ResponsesReasoningSource::new(
+            &reqwest::Url::parse("http://127.0.0.1:9/v1/responses").unwrap(),
+            "fixture",
+        )
+        .unwrap();
+        native.bind_received(&source).unwrap();
+        let mut result = tools::ToolResult::success("kept-call", "kept tool result");
+        result.content_blocks = Some(vec![json!({
+            "type": "image",
+            "source": {"type": "base64", "media_type": "image/png", "data": "eA=="},
+            "future_field": {"preserve": true}
+        })]);
+        // Unlike JSON comparison, typed equality also checks nonserialized data.
+        result.data = Some(json!({"retained_runtime_field": [null, false, 7]}));
+        vec![
+            RichMessage {
+                role: "assistant".into(),
+                content: vec![
+                    api::ContentBlock::ResponsesReasoning(native),
+                    api::ContentBlock::Text("kept assistant text".into()),
+                    api::ContentBlock::ToolUse(tools::ToolCall {
+                        id: "kept-call".into(),
+                        name: "Read".into(),
+                        input: json!({"file_path": "/fixture/page.png", "future_field": [2, 1]}),
+                    }),
+                ],
+                is_meta: Some(false),
+            },
+            RichMessage {
+                role: "user".into(),
+                content: vec![
+                    api::ContentBlock::ToolResult(result),
+                    api::ContentBlock::Text("kept user text".into()),
+                    api::ContentBlock::Image("data:image/png;base64,eA==".into()),
+                    api::ContentBlock::Document {
+                        media_type: "application/pdf".into(),
+                        data: "JVBERg==".into(),
+                    },
+                ],
+                is_meta: Some(true),
+            },
+        ]
+    }
+
+    fn older_prefix() -> Vec<RichMessage> {
+        vec![
+            RichMessage::user("old request"),
+            RichMessage {
+                role: "assistant".into(),
+                content: vec![api::ContentBlock::ToolUse(tools::ToolCall {
+                    id: "old-call".into(),
+                    name: "Read".into(),
+                    input: json!({"file_path": "/fixture/old.txt"}),
+                })],
+                is_meta: None,
+            },
+            RichMessage::tool_results([tools::ToolResult::success("old-call", "old result")]),
+        ]
+    }
+
+    #[test]
+    fn retains_multiple_typed_systems_or_no_systems_and_exact_tool_tail() {
+        for systems in [leading_systems(), Vec::new()] {
+            let prefix = older_prefix();
+            let tail = tool_tail();
+            let mut conversation = [systems.clone(), prefix.clone(), tail.clone()].concat();
+            let mut prior = systems.len() + 1;
+            assert!(
+                compact_in_memory_prefix(&mut conversation, &mut prior, |selected| {
+                    assert_eq!(typed_rows(selected), typed_rows(&prefix));
+                    let transcript = rich_conversation_transcript(selected)?;
+                    assert!(!transcript.contains("CUSTOM_SYSTEM_SENTINEL"));
+                    assert!(!transcript.contains("APPENDED_SYSTEM_SENTINEL"));
+                    Ok("deterministic summary".into())
+                })
+                .unwrap()
+            );
+            assert_eq!(
+                typed_rows(&conversation[..systems.len()]),
+                typed_rows(&systems)
+            );
+            assert_eq!(
+                typed_rows(&conversation[systems.len() + 1..]),
+                typed_rows(&tail)
+            );
+            assert_eq!(
+                typed_rows(&conversation[systems.len()..systems.len() + 1]),
+                typed_rows(&[RichMessage::user(session::compact_user_summary_message(
+                    "deterministic summary",
+                    true,
+                    None,
+                    false,
+                ))])
+            );
+            assert_eq!(prior, systems.len() + 1);
         }
     }
-    Ok(false)
+
+    #[test]
+    fn system_only_prefix_and_histories_without_compactable_prefix_are_unchanged() {
+        let systems = leading_systems();
+        for mut conversation in [Vec::new(), systems.clone(), [systems, tool_tail()].concat()] {
+            let before = typed_rows(&conversation);
+            let mut prior = conversation.len();
+            let before_prior = prior;
+            assert!(
+                !compact_in_memory_prefix(&mut conversation, &mut prior, |_| {
+                    panic!("must not summarize an empty non-system prefix")
+                })
+                .unwrap()
+            );
+            assert_eq!(typed_rows(&conversation), before);
+            assert_eq!(prior, before_prior);
+        }
+    }
+
+    #[test]
+    fn summary_failure_leaves_typed_messages_and_boundary_unchanged() {
+        let mut conversation = [leading_systems(), older_prefix(), tool_tail()].concat();
+        let before = typed_rows(&conversation);
+        let mut prior = 4;
+        let error = compact_in_memory_prefix(&mut conversation, &mut prior, |_| {
+            Err(anyhow::anyhow!("summary failed"))
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "summary failed");
+        assert_eq!(typed_rows(&conversation), before);
+        assert_eq!(prior, 4);
+    }
+
+    #[test]
+    fn maps_prior_boundary_before_at_inside_and_after_replaced_interval() {
+        let original = [leading_systems(), older_prefix(), tool_tail()].concat();
+        // Replace 2..5 with one summary; boundaries are not message indexes.
+        for (prior, expected) in [
+            (0, 0),
+            (1, 1),
+            (2, 2),
+            (3, 3),
+            (4, 3),
+            (5, 3),
+            (6, 4),
+            (7, 5),
+            (usize::MAX, 5),
+        ] {
+            let mut conversation = original.clone();
+            let mut mapped = prior;
+            compact_in_memory_prefix(&mut conversation, &mut mapped, |_| Ok("summary".into()))
+                .unwrap();
+            assert_eq!(mapped, expected, "original boundary {prior}");
+            let recovery_tail = conversation.get(mapped..).unwrap();
+            if let Some(index) = recovery_tail.iter().rposition(|message| {
+                message.content.iter().any(|block| {
+                    matches!(block, api::ContentBlock::ToolResult(result) if result.id == "kept-call")
+                })
+            }) {
+                assert!(conversation.get(..=mapped + index).is_some());
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 32,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn all_valid_prior_boundaries_remain_in_bounds_and_preserve_unreplaced_messages(
+            system_count in 0usize..5,
+            prefix_count in 1usize..8,
+        ) {
+            let systems = vec![leading_systems()[0].clone(); system_count];
+            let prefix = vec![RichMessage::user("old request"); prefix_count];
+            let tail = tool_tail();
+            let original = [systems.clone(), prefix, tail.clone()].concat();
+            let end = system_count + prefix_count;
+            for prior in 0..=original.len() {
+                let mut conversation = original.clone();
+                let mut mapped = prior;
+                let compacted = compact_in_memory_prefix(&mut conversation, &mut mapped, |_| {
+                    Ok("property summary".into())
+                }).unwrap();
+                prop_assert!(compacted);
+                let expected = if prior <= system_count {
+                    prior
+                } else if prior <= end {
+                    system_count + 1
+                } else {
+                    prior - (prefix_count - 1)
+                };
+                prop_assert_eq!(mapped, expected);
+                prop_assert!(conversation.get(mapped..).is_some());
+                prop_assert_eq!(conversation.len(), original.len() - prefix_count + 1);
+                prop_assert_eq!(typed_rows(&conversation[..system_count]), typed_rows(&systems));
+                prop_assert_eq!(typed_rows(&conversation[system_count + 1..]), typed_rows(&tail));
+            }
+        }
+    }
 }
 
 /// The [`attachments::PromptTurnState`] for the one producer this call site can
@@ -21978,9 +23669,7 @@ fn run_executor_start<W: io::Write>(
                 .get_or_insert_with(Vec::new)
                 .push(denial);
         }
-        if let Some(error) = emit_error.into_inner() {
-            return Err(error);
-        }
+        let emit_error = emit_error.into_inner();
         let meta_notes = registry.local.take_meta_notes();
         let worktree_change = registry.local.take_worktree_change();
         let progress = registry.take_mcp_progress();
@@ -22013,6 +23702,11 @@ fn run_executor_start<W: io::Write>(
                 worktree_change,
             }),
         });
+        // The tool may already have changed the workspace. Publish its real
+        // completion before reporting an unrelated progress-output failure.
+        if let Some(error) = emit_error {
+            return Err(error);
+        }
     }
     Ok(())
 }
@@ -22233,6 +23927,8 @@ fn ask_rich(
     sdk_permission: Option<&print_io::SharedSdkRemoteIo>,
     api_error_owner: Option<&HeadlessPromptApiError>,
     rollback_len: &mut usize,
+    prompt_images: &[api::ContentBlock],
+    prompt_is_meta: Option<bool>,
 ) -> Result<()> {
     let prompt = messages.last().context("missing latest user message")?;
     // `onQueryImpl`'s IDE preparation (`REPL.tsx:2695-2704`), in legacy's
@@ -22276,7 +23972,10 @@ fn ask_rich(
             .unwrap_or_default();
         registry.budget.provision(&conversation, &records);
     }
-    conversation.push(RichMessage::user(prompt.content.clone()));
+    let mut user_message = RichMessage::user(prompt.content.clone());
+    user_message.is_meta = prompt_is_meta;
+    user_message.content.extend_from_slice(prompt_images);
+    conversation.push(user_message);
     // Legacy computes `getAttachments` on every user turn (`processUserInput` ->
     // `getAttachmentMessages`), which is what expands `@path` into the file's
     // bytes, resolves `@name` against the active agents, and re-reports a file
@@ -22782,8 +24481,37 @@ fn ask_rich(
                 &compact::TIME_BASED_MC_CONFIG_DEFAULTS,
             );
             let auto_compact_enabled = compact::is_auto_compact_enabled_for_process();
-            let estimated_tokens =
-                context_tokens_in_use(registry, &conversation, client.provider()); // `autoCompactIfNeeded`'s decision (`autoCompact.ts:241-285`): the
+            let carried = state
+                .session
+                .as_ref()
+                .map(tool_discovery::session_discovered)
+                .unwrap_or_default();
+            registry.refresh_mcp_definitions();
+            let round_policy = registry.live_controls.as_ref().map(|control| {
+                let mut policy = permissions.clone();
+                policy.apply_mode(control.mode());
+                policy
+            });
+            let request_permissions = round_policy.as_ref().unwrap_or(permissions);
+            let (mut request_options, mut request_additions) = request_plan_for_turn(
+                &registry.definitions,
+                &registry.deferred_tools,
+                &conversation,
+                &carried,
+                registry.search_enabled,
+                request_permissions,
+                &options,
+                &final_answer,
+                &continuation,
+                last_completed_tool.is_some(),
+            );
+            let estimated_tokens = context_tokens_in_use(
+                registry,
+                &conversation,
+                client.provider(),
+                &request_options.tools,
+                &request_additions,
+            ); // `autoCompactIfNeeded`'s decision (`autoCompact.ts:241-285`): the
             // recursion guards, the reactive-only / context-collapse
             // suppressions, the threshold compare and the circuit breaker all
             // live in `compact`. This build is the external one, so every
@@ -22824,6 +24552,24 @@ fn ask_rich(
                         // A compaction rewrote the history, so the usage this
                         // tracked is no longer the context's shape.
                         registry.last_usage = None;
+                        registry.last_request_overhead_tokens = None;
+                        let carried = state
+                            .session
+                            .as_ref()
+                            .map(tool_discovery::session_discovered)
+                            .unwrap_or_default();
+                        (request_options, request_additions) = request_plan_for_turn(
+                            &registry.definitions,
+                            &registry.deferred_tools,
+                            &conversation,
+                            &carried,
+                            registry.search_enabled,
+                            request_permissions,
+                            &options,
+                            &final_answer,
+                            &continuation,
+                            last_completed_tool.is_some(),
+                        );
                     }
                     Ok(false) => {}
                     Err(_) => {
@@ -22850,37 +24596,10 @@ fn ask_rich(
                 session.metadata.thinking_mode = registry.thinking_mode.clone();
                 session.metadata.thinking_budget_tokens = registry.thinking_budget_tokens;
             }
-            let carried = state
-                .session
-                .as_ref()
-                .map(tool_discovery::session_discovered)
-                .unwrap_or_default();
-            // The MCP registry may have refreshed its tool list since the last
-            // request (`notifications/tools/list_changed`, auth reconnect);
-            // legacy advertises the live set on every request.
-            registry.refresh_mcp_definitions();
-            let round_policy = registry.live_controls.as_ref().map(|control| {
-                let mut policy = permissions.clone();
-                policy.apply_mode(control.mode());
-                policy
-            });
-            let permissions = round_policy.as_ref().unwrap_or(permissions);
-            options.tools = tool_discovery::request_tools(
-                &registry.definitions,
-                &registry.deferred_tools,
-                &conversation,
-                &carried,
-                registry.search_enabled,
-                permissions,
-            );
+            options = request_options;
             let mut request_history =
                 tool_discovery::request_history(&conversation, registry.search_enabled);
-            continuation.append_to_request(&mut request_history);
-            final_answer.prepare(
-                &mut request_history,
-                &mut options,
-                last_completed_tool.is_some(),
-            );
+            request_history.extend_from_slice(&request_additions);
             // `applyToolResultBudget(messagesForQuery, contentReplacementState,
             // …, new Set(options.tools.filter(t =>
             // !Number.isFinite(t.maxResultSizeChars)).map(t => t.name))`
@@ -22917,7 +24636,7 @@ fn ask_rich(
             {
                 request_history = session.resume_wire_history(request_history, prior_history_len);
             }
-            request_history = registry.request_history(&request_history);
+            request_history = registry.request_history_with_tools(&request_history, &options.tools);
             if registry.search_enabled {
                 tool_discovery::insert_catalog(
                     &mut request_history,
@@ -22939,6 +24658,7 @@ fn ask_rich(
             let progress_throttle = std::sync::Arc::clone(&registry.progress);
             let mut executor =
                 streaming_tool_executor::StreamingToolExecutor::<ToolWorkerAttachment>::new()
+                    .with_preserved_started_results()
                     .with_progress_throttle(std::sync::Arc::clone(&progress_throttle))
                     .with_cancel({
                         let cancel = cancel.clone();
@@ -22953,6 +24673,15 @@ fn ask_rich(
                 live.effort
                     .begin_request(busy_effort_mirror(client, registry), &mut options);
             }
+            let request_overhead_tokens = estimate_request_overhead_tokens(
+                registry,
+                &options.tools,
+                &request_additions,
+                client.provider(),
+            );
+            // Shared with the streaming transport so retries/fallback stop as
+            // soon as this turn admits a safe call to its executor.
+            let tool_admitted = std::sync::atomic::AtomicBool::new(false);
             let turn = if registry.stream {
                 // Start this request's clock BEFORE the call. Without this the
                 // streaming path never ran `begin_request`, so the footer kept
@@ -22960,118 +24689,143 @@ fn ask_rich(
                 // stale — the exact "tok/s is wrong" symptom. The fallback
                 // below emits it again for the replayed attempt.
                 tty::report_turn_event(tty::TurnEvent::ProviderRequestStarted);
-                let response = client.stream_rich(&request_history, &options, cancel, |event| {
-                    // Legacy's streaming fallback (`query.ts:712-736`): tombstone
-                    // the failed attempt's messages and discard its executor
-                    // BEFORE the non-streaming response arrives, then start with
-                    // a fresh executor. Nothing queued here may execute.
-                    if matches!(&event, api::RichEvent::StreamingFallback) {
-                        tty::report_turn_event(tty::TurnEvent::ProviderRequestStarted);
-                        executor.discard();
-                        executor = streaming_tool_executor::StreamingToolExecutor::<
-                            ToolWorkerAttachment,
-                        >::new()
-                        .with_progress_throttle(std::sync::Arc::clone(&progress_throttle))
-                        .with_cancel({
-                            let cancel = cancel.clone();
-                            std::sync::Arc::new(move || cancel.is_cancelled())
-                        });
-                        streamed_calls.clear();
-                        return;
-                    }
-                    // Queue a completed `tool_use` block as it streams, the way
-                    // legacy's `query.ts:840-849` feeds `addTool` from the
-                    // assistant message yielded at `content_block_stop`.
-                    if let api::RichEvent::ToolUse(call) = &event {
-                        if !final_answer.allows_call(&call.name, &options) {
+                let response = client.stream_rich_with_tool_admission(
+                    &request_history,
+                    &options,
+                    cancel,
+                    &tool_admitted,
+                    |event| {
+                        // A fallback is only allowed before any safe call has
+                        // entered the executor. In that case, discard queued
+                        // calls from the failed attempt before processing the
+                        // fallback response.
+                        if matches!(&event, api::RichEvent::StreamingFallback) {
+                            tty::report_turn_event(tty::TurnEvent::ProviderRequestStarted);
+                            executor.discard();
+                            executor = streaming_tool_executor::StreamingToolExecutor::<
+                                ToolWorkerAttachment,
+                            >::new()
+                            .with_preserved_started_results()
+                            .with_progress_throttle(std::sync::Arc::clone(&progress_throttle))
+                            .with_cancel({
+                                let cancel = cancel.clone();
+                                std::sync::Arc::new(move || cancel.is_cancelled())
+                            });
+                            streamed_calls.clear();
                             return;
                         }
-                        let known = known_definitions
-                            .iter()
-                            .any(|name| name.as_str() == tools::canonical_tool_name(&call.name));
-                        let spec = if known {
-                            streaming_tool_executor::ToolSpec::known_call(&call.name)
-                        } else {
-                            streaming_tool_executor::ToolSpec::unknown()
-                        };
-                        executor.add_tool(call.clone(), spec);
-                        streamed_calls.insert(call.id.clone());
-                        // Legacy's `addTool` calls `processQueue()` itself
-                        // (`StreamingToolExecutor.ts:121-123`), so a
-                        // concurrency-safe call starts while the rest of the
-                        // turn is still arriving. Drive the safe-only pump
-                        // here: a queued exclusive call stops it and waits for
-                        // the authoritative turn, preserving both exclusivity
-                        // and arrival order.
-                        if event_error.is_none() {
-                            loop {
-                                for progress in executor.take_pending_progress() {
-                                    if let Err(error) = tx.emit_tool_progress(
-                                        &progress.to_frame(),
-                                        output_metadata(state, Some(&progress.tool_use_id)),
+
+                        // Queue a completed `tool_use` block as it streams, the way
+                        // legacy's `query.ts:840-849` feeds `addTool` from the
+                        // assistant message yielded at `content_block_stop`.
+                        if let api::RichEvent::ToolUse(call) = &event {
+                            if !final_answer.allows_call(&call.name, &options) {
+                                // A valid sibling may already have started.
+                                // Route this batch rejection through the same
+                                // settlement path as a failed provider stream.
+                                event_error.get_or_insert_with(|| anyhow::anyhow!(
+                                    "The provider requested another tool while preparing the final answer."
+                                ));
+                                return;
+                            }
+                            let known = known_definitions.iter().any(|name| {
+                                name.as_str() == tools::canonical_tool_name(&call.name)
+                            });
+                            let spec = if known {
+                                streaming_tool_executor::ToolSpec::known_call(&call.name)
+                            } else {
+                                streaming_tool_executor::ToolSpec::unknown()
+                            };
+                            executor.add_tool(call.clone(), spec);
+                            streamed_calls.insert(call.id.clone());
+                            // Legacy's `addTool` calls `processQueue()` itself
+                            // (`StreamingToolExecutor.ts:121-123`), so a
+                            // concurrency-safe call starts while the rest of the
+                            // turn is still arriving. Drive the safe-only pump
+                            // here: a queued exclusive call stops it and waits for
+                            // the authoritative turn, preserving both exclusivity
+                            // and arrival order.
+                            if event_error.is_none() {
+                                loop {
+                                    for progress in executor.take_pending_progress() {
+                                        if let Err(error) = tx.emit_tool_progress(
+                                            &progress.to_frame(),
+                                            output_metadata(state, Some(&progress.tool_use_id)),
+                                        ) {
+                                            event_error = Some(error);
+                                            break;
+                                        }
+                                    }
+                                    if event_error.is_some() {
+                                        break;
+                                    }
+                                    let Some(start) = executor.start_ready_safe() else {
+                                        break;
+                                    };
+                                    // `run_executor_start` can execute a
+                                    // PreToolUse hook before the worker starts.
+                                    // Hooks may have side effects too, so close
+                                    // the replay window before calling it.
+                                    tool_admitted.store(
+                                        true,
+                                        std::sync::atomic::Ordering::Release,
+                                    );
+                                    if let Err(error) = run_executor_start(
+                                        client,
+                                        start,
+                                        registry,
+                                        state,
+                                        permissions,
+                                        cancel,
+                                        sdk_permission,
+                                        &mut tx,
+                                        &mut executor,
                                     ) {
                                         event_error = Some(error);
                                         break;
                                     }
                                 }
-                                if event_error.is_some() {
-                                    break;
-                                }
-                                let Some(start) = executor.start_ready_safe() else {
-                                    break;
-                                };
-                                if let Err(error) = run_executor_start(
-                                    client,
-                                    start,
-                                    registry,
-                                    state,
-                                    permissions,
-                                    cancel,
-                                    sdk_permission,
-                                    &mut tx,
-                                    &mut executor,
-                                ) {
-                                    event_error = Some(error);
-                                    break;
-                                }
                             }
                         }
-                    }
-                    if matches!(
-                        &event,
-                        api::RichEvent::Error(_) | api::RichEvent::Complete(_)
-                    ) {
-                        // Emit the assistant only after turn status/schema validation;
-                        // the outer loop owns the sole terminal result/error.
-                        return;
-                    }
-                    // Paint the streaming answer in the TUI's live band. No-op unless
-                    // the band is armed, which only happens inside `run_tui`, so `-p`,
-                    // piped stdout and stream-json runs write zero bytes here.
-                    if let api::RichEvent::Text(ref delta) = event {
-                        tty::report_turn_event(tty::TurnEvent::AssistantText(delta.clone()));
-                    } else if let api::RichEvent::Reasoning(ref delta) = event {
-                        // Thinking text streams to the band too, as its own kind:
-                        // `LiveBand::push` drops the previous kind's buffer on a kind
-                        // change, so the answer takes the band over instead of
-                        // interleaving two voices into one guttered run. Reasoning
-                        // reaches here because `providers.rs:1699` emits it -- this
-                        // arm was the only missing link, and without it lane R's
-                        // `TurnEvent::ReasoningText` had no constructor.
-                        tty::report_turn_event(tty::TurnEvent::ReasoningText(delta.clone()));
-                    } else if let api::RichEvent::Usage(ref value) = event {
-                        tty::report_turn_event(tty::TurnEvent::Usage(value.clone()));
-                    }
-                    if event_error.is_none() {
-                        if let Err(error) = tx.emit_event(&event, metadata.clone()) {
-                            event_error = Some(error);
+                        if matches!(
+                            &event,
+                            api::RichEvent::Error(_) | api::RichEvent::Complete(_)
+                        ) {
+                            // Emit the assistant only after turn status/schema validation;
+                            // the outer loop owns the sole terminal result/error.
+                            return;
                         }
-                    }
-                });
+                        // Paint the streaming answer in the TUI's live band. No-op unless
+                        // the band is armed, which only happens inside `run_tui`, so `-p`,
+                        // piped stdout and stream-json runs write zero bytes here.
+                        if let api::RichEvent::Text(ref delta) = event {
+                            tty::report_turn_event(tty::TurnEvent::AssistantText(delta.clone()));
+                        } else if let api::RichEvent::Reasoning(ref delta) = event {
+                            // Thinking text streams to the band too, as its own kind:
+                            // `LiveBand::push` drops the previous kind's buffer on a kind
+                            // change, so the answer takes the band over instead of
+                            // interleaving two voices into one guttered run. Reasoning
+                            // reaches here because `providers.rs:1699` emits it -- this
+                            // arm was the only missing link, and without it lane R's
+                            // `TurnEvent::ReasoningText` had no constructor.
+                            tty::report_turn_event(tty::TurnEvent::ReasoningText(delta.clone()));
+                        } else if let api::RichEvent::Usage(ref value) = event {
+                            tty::report_turn_event(tty::TurnEvent::Usage(value.clone()));
+                        }
+                        if event_error.is_none() {
+                            if let Err(error) = tx.emit_event(&event, metadata.clone()) {
+                                event_error = Some(error);
+                            }
+                        }
+                    },
+                );
                 match (response, event_error) {
-                    (Err(provider), Some(output)) => Err(anyhow::anyhow!(
-                        "{provider:#}; stream-json stdout write failed: {output:#}"
-                    )),
+                    (Err(provider), Some(output)) => {
+                        let message = format!("{provider:#}; stream-json stdout write failed: {output:#}");
+                        // Keep protocol error identity through an output failure:
+                        // the recovery path must still settle already-started tools.
+                        Err(provider.context(message))
+                    }
                     (Err(provider), None) => Err(provider),
                     (Ok(_), Some(output)) => Err(output),
                     (Ok(turn), None) => Ok(turn),
@@ -23104,6 +24858,125 @@ fn ask_rich(
             let turn = match turn {
                 Ok(turn) => turn,
                 Err(error) => {
+                    let invalid_tool_arguments = api::InvalidProviderToolArguments::is(&error);
+                    let admitted_tool_batch = tool_admitted
+                        .load(std::sync::atomic::Ordering::Acquire);
+                    if invalid_tool_arguments || admitted_tool_batch {
+                        // A completed safe sibling may already have run before
+                        // a later block fails validation. Never retry this batch
+                        // or discard its evidence. Stop only queued calls and
+                        // wait for the real completions of running workers.
+                        let calls = executor.calls();
+                        let not_executed_reason = if invalid_tool_arguments {
+                            "not executed: provider supplied invalid tool arguments"
+                        } else {
+                            "not executed: provider stream failed after a tool was admitted"
+                        };
+                        executor.stop_queued(not_executed_reason);
+                        let mut saved_results = Vec::new();
+                        let mut wire_results = Vec::new();
+                        let mut meta_notes = Vec::new();
+                        loop {
+                            match executor.next_action() {
+                                streaming_tool_executor::ExecutorAction::Update(
+                                    streaming_tool_executor::ExecutorMessage::Result { result, attachment },
+                                ) => {
+                                    let mut created_file = None;
+                                    if let Some(attachment) = attachment {
+                                        created_file = attachment.created_file;
+                                        if let Some(fork) = attachment.fork.as_ref() {
+                                            registry.local.merge_from(fork);
+                                        }
+                                        meta_notes.extend(attachment.meta_notes);
+                                        if let Some(change) = attachment.worktree_change {
+                                            apply_worktree_change(state, change);
+                                        }
+                                    }
+                                    let mut entry = tty::TranscriptEntry::tool_result_for(
+                                        &result.content, result.is_error,
+                                    ).with_id(&result.id);
+                                    entry.created_file = created_file;
+                                    tty::record_transcript(entry);
+                                    if let Some(names) = registry.references.remove(&result.id) {
+                                        wire_results.push(serde_json::json!({
+                                            "type":"tool_result", "tool_use_id":result.id,
+                                            "content":names.iter().map(|name| serde_json::json!({
+                                                "type":"tool_reference", "tool_name":name,
+                                            })).collect::<Vec<_>>(),
+                                        }));
+                                        saved_results.push(api::ContentBlock::ToolReferences { id: result.id, names });
+                                    } else {
+                                        wire_results.push(result.anthropic_block());
+                                        saved_results.push(api::ContentBlock::ToolResult(result));
+                                    }
+                                }
+                                streaming_tool_executor::ExecutorAction::Update(
+                                    streaming_tool_executor::ExecutorMessage::Progress(_),
+                                ) | streaming_tool_executor::ExecutorAction::Wait => {}
+                                streaming_tool_executor::ExecutorAction::Done => break,
+                                streaming_tool_executor::ExecutorAction::Start(_) => {
+                                    unreachable!("a stopped provider batch cannot admit new calls")
+                                }
+                            }
+                        }
+                        if !calls.is_empty() {
+                            conversation.push(RichMessage {
+                                role: "assistant".into(),
+                                content: calls.iter().cloned().map(api::ContentBlock::ToolUse).collect(),
+                                is_meta: None,
+                            });
+                            conversation.push(RichMessage {
+                                role: "user".into(), content: saved_results, is_meta: None,
+                            });
+                            for blocks in meta_notes {
+                                conversation.push(RichMessage::meta_blocks(blocks));
+                            }
+                            let diagnostic = if invalid_tool_arguments {
+                                "The provider supplied invalid tool arguments. The valid calls above were settled; the invalid call was not executed and the request was not retried."
+                            } else {
+                                "The provider stream failed after a tool was admitted. Started tools were settled, queued calls were not executed, and the request was not retried."
+                            };
+                            conversation.push(RichMessage {
+                                role: "assistant".into(),
+                                content: vec![api::ContentBlock::Text(diagnostic.into())],
+                                is_meta: None,
+                            });
+                            let mut settled_messages = messages.clone();
+                            settled_messages.push(Message::assistant(diagnostic.into()));
+                            // Journal before fallible output or hooks. A broken
+                            // stdout cannot erase an already completed action.
+                            let recovered = session::deserialize_messages_for_resume(&settled_messages, &conversation);
+                            if let Err(save_error) = state.update_with_provider(
+                                &recovered.messages, &recovered.rich_history,
+                                Some(client.api_format()), registry.last_usage.clone(), registry.prompt_usage,
+                            ) {
+                                return Err(error.context(format!("could not save settled tool results: {save_error:#}")));
+                            }
+                            *messages = recovered.messages;
+                            *rollback_len = messages.len();
+                            registry.history = recovered.rich_history;
+                            // This batch is already durable; the generic error
+                            // tail must not truncate it to an older round.
+                            last_completed_tool = None;
+                            if registry.stream {
+                                let emit = (|| -> Result<()> {
+                                    tx.emit_message(&StructuredMessage::Assistant {
+                                        content: calls.iter().map(|call| serde_json::json!({
+                                            "type":"tool_use", "id":call.id, "name":call.name, "input":call.input,
+                                        })).collect(),
+                                        metadata: metadata.clone(),
+                                    })?;
+                                    tx.emit_message(&StructuredMessage::User {
+                                        content: wire_results, metadata: output_metadata(state, None),
+                                    })
+                                })();
+                                if let Err(output) = emit {
+                                    return Err(error.context(format!("settled tool evidence output failed: {output:#}")));
+                                }
+                            }
+                        }
+                        return Err(error);
+                    }
                     if let Some(ptl) = error
                         .downcast_ref::<api::ProviderError>()
                         .and_then(api::ProviderError::prompt_too_long)
@@ -23144,6 +25017,7 @@ fn ask_rich(
                                 turn_index = turn_index.saturating_sub(1);
                                 registry.last_input_tokens = None;
                                 registry.last_usage = None;
+                                registry.last_request_overhead_tokens = None;
                                 continue;
                             }
                         }
@@ -23268,6 +25142,9 @@ fn ask_rich(
                     continuation.retain_cut(&turn, resume);
                     registry.last_input_tokens = input_tokens_from_usage(turn.usage.as_ref());
                     registry.last_usage = turn.usage.clone();
+                    registry.last_request_overhead_tokens =
+                        usage_has_input_tokens(turn.usage.as_ref())
+                            .then_some(request_overhead_tokens);
                     // A recovery transition carries `turnCount` over unchanged
                     // (`src/query.ts:1231-1244`), so it must not spend a
                     // `--max-turns` slot — the same undo the reactive-compact
@@ -23283,8 +25160,25 @@ fn ask_rich(
             // converted into a stripped-tool final-answer request and the
             // partial work would never be continued.
             if final_answer.observe(&turn, &options, continuation.awaiting_fragment())? {
+                if let Some(history) = final_answer.take_anthropic_recovery_history(
+                    &turn, &options, last_completed_tool.is_some(), continuation.awaiting_fragment(),
+                ) {
+                    conversation.extend(history);
+                    registry.history = conversation.clone();
+                    state.update_with_provider(
+                        messages,
+                        &conversation,
+                        Some(client.api_format()),
+                        turn.usage.clone(),
+                        registry.prompt_usage,
+                    ).context("could not persist the Anthropic reasoning recovery boundary")?;
+                } else {
+                    continuation.retain_native(&turn);
+                }
                 registry.last_input_tokens = input_tokens_from_usage(turn.usage.as_ref());
                 registry.last_usage = turn.usage.clone();
+                registry.last_request_overhead_tokens =
+                    usage_has_input_tokens(turn.usage.as_ref()).then_some(request_overhead_tokens);
                 turn_index = turn_index.saturating_sub(1);
                 continue;
             }
@@ -23313,6 +25207,8 @@ fn ask_rich(
                 turn.tool_calls.clear();
                 registry.last_input_tokens = input_tokens_from_usage(turn.usage.as_ref());
                 registry.last_usage = turn.usage.clone();
+                registry.last_request_overhead_tokens =
+                    usage_has_input_tokens(turn.usage.as_ref()).then_some(request_overhead_tokens);
                 conversation.push(turn.assistant_message());
                 messages.push(Message::assistant(text));
                 let history = session::reconcile_rich_history(messages, &conversation);
@@ -23333,6 +25229,9 @@ fn ask_rich(
             }
             if tty::stream_band_live() {
                 for block in &turn.content {
+                    if let api::ContentBlock::ResponsesReasoning(item) = block {
+                        tty::record_transcript(tty::TranscriptEntry::thinking(item.summary_text()));
+                    }
                     if let api::ContentBlock::Reasoning(text)
                     | api::ContentBlock::Thinking { thinking: text, .. } = block
                     {
@@ -23342,6 +25241,8 @@ fn ask_rich(
             }
             registry.last_input_tokens = input_tokens_from_usage(turn.usage.as_ref());
             registry.last_usage = turn.usage.clone();
+            registry.last_request_overhead_tokens =
+                usage_has_input_tokens(turn.usage.as_ref()).then_some(request_overhead_tokens);
             // `src/query.ts:1001-1008` — the post-sampling hook point. The
             // assistant turn exists and its usage is recorded, but no tool has
             // run and the message is not yet committed to the transcript: the
@@ -23393,14 +25294,16 @@ fn ask_rich(
                 tx.finish_success(&turn)?;
                 return Ok(());
             }
-            if turn
+            let batch_validation_error = if turn
                 .tool_calls
                 .iter()
                 .any(|call| call.name == "StructuredOutput")
                 && (turn.tool_calls.len() != 1 || registry.schema.is_none())
             {
-                bail!("StructuredOutput must be the sole call under --json-schema");
-            }
+                Some(anyhow::anyhow!("StructuredOutput must be the sole call under --json-schema"))
+            } else {
+                None
+            };
             let mut ids = HashSet::new();
             for call in &turn.tool_calls {
                 if call.id.is_empty() || !ids.insert(call.id.as_str()) || call.name.is_empty() {
@@ -23510,8 +25413,11 @@ fn ask_rich(
                     return Ok(());
                 }
             }
+            let mut settlement_error = batch_validation_error;
             if registry.stream {
-                tx.emit_turn(&tool_event, metadata.clone())?;
+                if let Err(error) = tx.emit_turn(&tool_event, metadata.clone()) {
+                    settlement_error.get_or_insert(error);
+                }
             }
             // The same tail-of-iteration check, on the branch that keeps going:
             // legacy's consumer sees the assistant message (with its `tool_use`
@@ -23521,7 +25427,12 @@ fn ask_rich(
             // the top of the next turn would let the whole tool batch (and any
             // sub-agent it spawns) bill against a budget already spent.
             if let Some(message) = max_budget_usd_failure(registry) {
-                bail!("{message}");
+                settlement_error.get_or_insert_with(|| anyhow::anyhow!(message));
+            }
+            if settlement_error.is_some() {
+                executor.stop_queued(
+                    "not executed: tool batch stopped before dispatch",
+                );
             }
             let mut skill_prompts = Vec::new();
             // The `Read` arms' `newMessages` for this batch, in call order:
@@ -23565,29 +25476,26 @@ fn ask_rich(
                     missing.join(", ")
                 );
             }
+            // Calls added from the completed turn must also stay unexecuted
+            // when output or budget validation stopped this batch above.
+            if settlement_error.is_some() {
+                executor.stop_queued(
+                    "not executed: tool batch stopped before dispatch",
+                );
+            }
             loop {
-                if cancel.is_cancelled() {
-                    // Legacy consumes `getRemainingResults()` on abort so every
-                    // `tool_use` gets a matching synthetic `tool_result`
-                    // (`query.ts:1012-1024`). This port ends the run with the
-                    // cancellation error instead of another provider request,
-                    // so the drain keeps the executor's state consistent; its
-                    // output is not sent anywhere.
-                    executor.cancel();
-                    loop {
-                        match executor.next_action() {
-                            streaming_tool_executor::ExecutorAction::Done => break,
-                            // Unreachable: `cancel` makes `abort_reason` answer
-                            // before any call can start.
-                            streaming_tool_executor::ExecutorAction::Start(_) => break,
-                            _ => {}
-                        }
-                    }
-                    cancel.check()?;
+                if cancel.is_cancelled() && settlement_error.is_none() {
+                    settlement_error = cancel.check().err();
+                    // Preserve results from calls that crossed the execution
+                    // boundary. Freeze queued work, ask active workers to stop,
+                    // and drain their real completions before returning.
+                    executor.cancel_and_preserve_started(
+                        "not executed: request cancelled before tool execution",
+                    );
                 }
                 match executor.next_action() {
                     streaming_tool_executor::ExecutorAction::Start(start) => {
-                        run_executor_start(
+                        if let Err(error) = run_executor_start(
                             client,
                             start,
                             registry,
@@ -23597,15 +25505,25 @@ fn ask_rich(
                             sdk_permission,
                             &mut tx,
                             &mut executor,
-                        )?;
+                        ) {
+                            settlement_error.get_or_insert(error);
+                            executor.cancel_and_preserve_started(
+                                "not executed: tool dispatch failed",
+                            );
+                        }
                     }
                     streaming_tool_executor::ExecutorAction::Update(
                         streaming_tool_executor::ExecutorMessage::Progress(progress),
                     ) => {
-                        tx.emit_tool_progress(
+                        if let Err(error) = tx.emit_tool_progress(
                             &progress.to_frame(),
                             output_metadata(state, Some(&progress.tool_use_id)),
-                        )?;
+                        ) {
+                            settlement_error.get_or_insert(error);
+                            executor.cancel_and_preserve_started(
+                                "not executed: tool progress output failed",
+                            );
+                        }
                     }
                     streaming_tool_executor::ExecutorAction::Update(
                         streaming_tool_executor::ExecutorMessage::Result { result, attachment },
@@ -23644,22 +25562,34 @@ fn ask_rich(
                         } else {
                             HookEvent::PostToolUse
                         };
-                        let post = run_tool_hook(
-                            registry,
-                            state,
-                            cancel,
-                            event,
-                            call,
-                            serde_json::json!({"content": result.content, "is_error": result.is_error}),
-                            &mut tx,
-                        )?;
-                        match post.outcome {
-                            HookOutcome::Allow | HookOutcome::Diagnostic { .. } => {}
-                            HookOutcome::Block { reason } => {
-                                bail!("post-tool hook blocked {}: {reason}", call.name)
-                            }
-                            HookOutcome::Modified { .. } => {
-                                bail!("post-tool hook cannot modify an already executed result")
+                        if settlement_error.is_none() && !cancel.is_cancelled() {
+                            let post_result = run_tool_hook(
+                                registry,
+                                state,
+                                cancel,
+                                event,
+                                call,
+                                serde_json::json!({
+                                    "content": result.content,
+                                    "is_error": result.is_error
+                                }),
+                                &mut tx,
+                            )
+                            .and_then(|post| match post.outcome {
+                                HookOutcome::Allow | HookOutcome::Diagnostic { .. } => Ok(()),
+                                HookOutcome::Block { reason } => Err(anyhow::anyhow!(
+                                    "post-tool hook blocked {}: {reason}",
+                                    call.name
+                                )),
+                                HookOutcome::Modified { .. } => Err(anyhow::anyhow!(
+                                    "post-tool hook cannot modify an already executed result"
+                                )),
+                            });
+                            if let Err(error) = post_result {
+                                settlement_error = Some(error);
+                                executor.cancel_and_preserve_started(
+                                    "not executed: post-tool hook failed",
+                                );
                             }
                         }
                         // `registerSessionFileAccessHooks` (`sessionFileAccessHooks.ts:233`)
@@ -23691,10 +25621,15 @@ fn ask_rich(
                             };
                             let mut metadata = output_metadata(state, None);
                             metadata.tool_use_result = tool_use_result_for(call, &result);
-                            tx.emit_message(&StructuredMessage::User {
+                            if let Err(error) = tx.emit_message(&StructuredMessage::User {
                                 content: vec![wire],
                                 metadata,
-                            })?;
+                            }) {
+                                settlement_error.get_or_insert(error);
+                                executor.cancel_and_preserve_started(
+                                    "not executed: tool result output failed",
+                                );
+                            }
                         }
                         results.push(if let Some(names) = reference_names {
                             api::ContentBlock::ToolReferences {
@@ -23733,7 +25668,23 @@ fn ask_rich(
                     streaming_tool_executor::ExecutorAction::Done => break,
                 }
             }
+            if settlement_error.is_none() && cancel.is_cancelled() {
+                settlement_error = cancel.check().err();
+            }
             conversation.push(tool_message);
+            last_completed_tool = turn.tool_calls.last().map(|call| call.id.clone());
+            conversation.push(RichMessage {
+                role: "user".into(),
+                content: results,
+                is_meta: None,
+            });
+            let result_message_index = conversation.len() - 1;
+            // Pair every side effect with its result before fallible enrichment
+            // (lazy instruction loading, queued attachments, or hooks) can
+            // return. The outer recovery path persists this completed prefix.
+            if let Some(error) = settlement_error.take() {
+                return Err(error);
+            }
             // Drain the lazy (Read-triggered) instructions queued during this
             // tool batch and append them to the SAME user message, so the model
             // sees them immediately after the tool results — legacy runs
@@ -23745,7 +25696,9 @@ fn ask_rich(
                 registry.local.workspace_mut(),
                 &|| cancel.is_cancelled(),
             )? {
-                results.extend(batch.blocks());
+                conversation[result_message_index]
+                    .content
+                    .extend(batch.blocks());
                 // `batch.loaded` (InstructionsLoaded audit events) is intentionally
                 // NOT emitted yet: the fixture asserts only on injected bytes, and
                 // routing these through instructions_tracker is a separate verified
@@ -23777,7 +25730,9 @@ fn ask_rich(
                         ));
                     }
                 }
-                results.extend(attachments::queued_command_blocks(&drained));
+                conversation[result_message_index]
+                    .content
+                    .extend(attachments::queued_command_blocks(&drained));
             }
             // `src/query.ts:1407-1481` — after a dispatched tool batch, fire this
             // round's optional label generation. Fire-and-forget on its worker
@@ -23806,7 +25761,8 @@ fn ask_rich(
             };
             // ToolSearch reference blocks are not results; pair only real tool_results by ID.
             let result_blocks: Vec<serde_json::Value> = if summary_target.is_some() {
-                results
+                conversation[result_message_index]
+                    .content
                     .iter()
                     .filter_map(|block| match block {
                         api::ContentBlock::ToolResult(result) => Some(result.anthropic_block()),
@@ -23816,12 +25772,6 @@ fn ask_rich(
             } else {
                 Vec::new()
             };
-            conversation.push(RichMessage {
-                role: "user".into(),
-                content: results,
-                is_meta: None,
-            });
-            last_completed_tool = turn.tool_calls.last().map(|call| call.id.clone());
             // Legacy `SkillTool` returns `newMessages`: the expanded skill body is
             // injected as a user turn right after the tool result, so the model
             // actually sees the skill's instructions.
@@ -24887,6 +26837,7 @@ mod command_queue_turn_tests {
             sdk_url: false,
             last_input_tokens: None,
             last_usage: None,
+            last_request_overhead_tokens: None,
             prompt_usage: Default::default(),
             restored_cost: None,
             // No settings document in the unit-test doubles, so this is
@@ -24931,6 +26882,12 @@ mod command_queue_turn_tests {
     fn context_tokens_in_use_estimates_the_tail_after_the_last_response() {
         let dir = tempfile::tempdir().unwrap();
         let mut registry = test_registry(dir.path());
+        assert!(!usage_has_input_tokens(Some(&serde_json::json!({
+            "output_tokens": 42,
+        }))));
+        assert!(usage_has_input_tokens(Some(&serde_json::json!({
+            "cache_read_input_tokens": 42,
+        }))));
         let conversation = vec![
             RichMessage::user("an earlier prompt"),
             RichMessage {
@@ -24944,7 +26901,13 @@ mod command_queue_turn_tests {
         // No reported usage: the whole conversation is estimated.
         registry.last_usage = None;
         assert_eq!(
-            context_tokens_in_use(&registry, &conversation, api::ProviderKind::Anthropic),
+            context_tokens_in_use(
+                &registry,
+                &conversation,
+                api::ProviderKind::Anthropic,
+                &[],
+                &[],
+            ),
             compact::estimate_rich_messages_tokens(&conversation)
         );
 
@@ -24954,14 +26917,20 @@ mod command_queue_turn_tests {
             environment: None,
         });
         registry.default_prompt_append = Some("project instruction ".repeat(4_000));
-        let request = registry.request_history(&conversation);
+        let request = registry.request_history_with_tools(&conversation, &[]);
         let request_tokens = estimate_request_history_tokens(&request);
         assert!(
             request_tokens > compact::estimate_rich_messages_tokens(&conversation),
             "the request-only system prompt must contribute to the no-usage estimate"
         );
         assert_eq!(
-            context_tokens_in_use(&registry, &conversation, api::ProviderKind::Anthropic),
+            context_tokens_in_use(
+                &registry,
+                &conversation,
+                api::ProviderKind::Anthropic,
+                &[],
+                &[],
+            ),
             request_tokens,
             "the first request estimate must include system prompt and appended instructions"
         );
@@ -24973,17 +26942,95 @@ mod command_queue_turn_tests {
             "cache_read_input_tokens": 500,
             "output_tokens": 100,
         }));
+        registry.last_request_overhead_tokens = Some(estimate_request_overhead_tokens(
+            &registry,
+            &[],
+            &[],
+            api::ProviderKind::Anthropic,
+        ));
         let tail = compact::estimate_rich_messages_tokens(&conversation[2..]);
         assert!(tail > 0, "the new prompt must contribute tokens");
         assert_eq!(
-            context_tokens_in_use(&registry, &conversation, api::ProviderKind::Anthropic),
+            context_tokens_in_use(
+                &registry,
+                &conversation,
+                api::ProviderKind::Anthropic,
+                &[],
+                &[],
+            ),
             1_600 + tail,
             "the tail after the last response must be estimated on top of usage"
+        );
+
+        let mut continuation = query_helpers::OutputContinuation::default();
+        continuation.retain_cut(
+            &api::ProviderTurn {
+                content: vec![api::ContentBlock::Text("partial answer".into())],
+                tool_calls: Vec::new(),
+                usage: None,
+                stop_reason: Some("max_tokens".into()),
+                status: api::TurnStatus::Incomplete("max_tokens".into()),
+                message_id: None,
+            },
+            "resume from the cut",
+        );
+        let (recovery_options, request_additions) = request_plan_for_turn(
+            &[],
+            &HashSet::new(),
+            &conversation,
+            &HashSet::new(),
+            false,
+            &Permissions::default(),
+            &api::RichOptions::default(),
+            &query_helpers::FinalAnswerRecovery::Requested,
+            &continuation,
+            false,
+        );
+        assert_eq!(request_additions.len(), 3);
+        let recovery_tokens = estimate_request_history_tokens(&request_additions);
+        assert!(recovery_tokens > 0);
+        registry.last_usage = None;
+        let recovery_history =
+            registry.request_history_with_tools(&conversation, &recovery_options.tools);
+        assert_eq!(
+            context_tokens_in_use(
+                &registry,
+                &conversation,
+                api::ProviderKind::Anthropic,
+                &recovery_options.tools,
+                &request_additions,
+            ),
+            estimate_request_history_tokens(&recovery_history)
+                + estimate_request_tool_tokens(&recovery_options.tools)
+                + recovery_tokens,
+            "no-usage preflight must include continuation and final-answer request additions"
+        );
+        registry.last_request_overhead_tokens = Some(estimate_request_overhead_tokens(
+            &registry,
+            &recovery_options.tools,
+            &request_additions,
+            api::ProviderKind::Anthropic,
+        ));
+        registry.last_usage = Some(serde_json::json!({
+            "input_tokens": 1_000,
+            "cache_read_input_tokens": 500,
+            "output_tokens": 100,
+        }));
+        assert_eq!(
+            context_tokens_in_use(
+                &registry,
+                &conversation,
+                api::ProviderKind::Anthropic,
+                &recovery_options.tools,
+                &request_additions,
+            ),
+            1_600 + tail,
+            "provider usage baseline must account for the recovery-only prompt"
         );
     }
 
     #[test]
-    fn context_preflight_counts_prompt_and_catalog_without_mutating_or_double_counting() {
+    fn context_preflight_counts_prompt_catalog_and_advertised_schemas_without_double_counting() {
         let dir = tempfile::tempdir().unwrap();
         let _cwd = crate::test_support::CwdGuard::enter(dir.path());
         let _env = crate::test_support::EnvGuard::new(&[
@@ -25026,10 +27073,48 @@ mod command_queue_turn_tests {
             "mcp__fixture__deferred",
             "catalog-only description",
         )];
+        registry.definitions = vec![
+            ToolDefinition::new("ToolSearch", "search", serde_json::json!({"type":"object"})),
+            ToolDefinition::new(
+                "Read",
+                format!("advertised {}", "schema ".repeat(500)),
+                serde_json::json!({"type":"object","description":"advertised schema"}),
+            ),
+            ToolDefinition::new(
+                "DeniedFixture",
+                format!("denied {}", "schema ".repeat(1_000)),
+                serde_json::json!({"type":"object","description":"denied schema"}),
+            ),
+            ToolDefinition::new(
+                "mcp__fixture__deferred",
+                format!("deferred {}", "schema ".repeat(1_000)),
+                serde_json::json!({"type":"object","description":"deferred schema"}),
+            ),
+        ];
+        registry.deferred_tools = HashSet::from(["mcp__fixture__deferred".to_owned()]);
+        let permissions =
+            permissions::Permissions::with_tool_filters(None::<[&str; 0]>, ["DeniedFixture"]);
         let conversation = vec![RichMessage::user("prompt")];
+        let carried = HashSet::new();
+        let request_tools = tool_discovery::request_tools(
+            &registry.definitions,
+            &registry.deferred_tools,
+            &conversation,
+            &carried,
+            true,
+            &permissions,
+        );
+        assert_eq!(
+            request_tools
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            ["ToolSearch", "Read"],
+            "permission-denied and undiscovered deferred schemas are not sent"
+        );
         let original = serde_json::to_value(&conversation).unwrap();
         let transcript_tokens = compact::estimate_rich_messages_tokens(&conversation);
-        let request = registry.request_history(&conversation);
+        let request = registry.request_history_with_tools(&conversation, &request_tools);
         assert!(
             request.iter().any(|message| {
                 message.role == "user"
@@ -25047,21 +27132,32 @@ mod command_queue_turn_tests {
             api::ProviderKind::Anthropic,
         );
         let request_tokens = estimate_request_history_tokens(&request_with_catalog);
+        let advertised_schema_tokens = estimate_request_tool_tokens(&request_tools);
         assert!(
-            request_tokens > transcript_tokens + 1,
-            "request-only prompt and deferred catalog must affect the estimate"
+            request_tokens > transcript_tokens + 1 && advertised_schema_tokens > 0,
+            "request-only prompt/catalog and advertised schemas must affect the estimate"
         );
 
         registry.last_usage = None;
-        let no_usage =
-            context_tokens_in_use(&registry, &conversation, api::ProviderKind::Anthropic);
+        let no_usage = context_tokens_in_use(
+            &registry,
+            &conversation,
+            api::ProviderKind::Anthropic,
+            &request_tools,
+            &[],
+        );
         registry.last_usage = Some(serde_json::json!({
             "input_tokens": 0,
             "output_tokens": 0,
         }));
-        let zero_usage =
-            context_tokens_in_use(&registry, &conversation, api::ProviderKind::Anthropic);
-        assert_eq!(no_usage, request_tokens);
+        let zero_usage = context_tokens_in_use(
+            &registry,
+            &conversation,
+            api::ProviderKind::Anthropic,
+            &request_tools,
+            &[],
+        );
+        assert_eq!(no_usage, request_tokens + advertised_schema_tokens);
         assert_eq!(
             zero_usage, no_usage,
             "zero usage must use the request estimate"
@@ -25088,6 +27184,14 @@ mod command_queue_turn_tests {
             })
         }));
 
+        let previous_overhead = estimate_request_overhead_tokens(
+            &registry,
+            &request_tools,
+            &[],
+            api::ProviderKind::Anthropic,
+        );
+        registry.last_request_overhead_tokens = Some(previous_overhead);
+
         let threshold = transcript_tokens + (request_tokens - transcript_tokens) / 2;
         let inputs = |token_count| compact::AutoCompactInputs {
             token_count,
@@ -25107,17 +27211,116 @@ mod command_queue_turn_tests {
             "input_tokens": 100,
             "output_tokens": 20,
         }));
+        let discovered = HashSet::from(["mcp__fixture__deferred".to_owned()]);
+        let discovered_tools = tool_discovery::request_tools(
+            &registry.definitions,
+            &registry.deferred_tools,
+            &conversation,
+            &discovered,
+            true,
+            &permissions,
+        );
+        assert!(
+            discovered_tools
+                .iter()
+                .any(|tool| tool.name == "mcp__fixture__deferred")
+        );
+        let current_overhead = estimate_request_overhead_tokens(
+            &registry,
+            &discovered_tools,
+            &[],
+            api::ProviderKind::Anthropic,
+        );
+        assert!(current_overhead > previous_overhead);
         let tail = compact::estimate_rich_messages_tokens(&conversation);
         assert_eq!(
-            context_tokens_in_use(&registry, &conversation, api::ProviderKind::Anthropic),
-            120 + tail,
-            "reported usage already covers the request-only prompt and catalog"
+            context_tokens_in_use(
+                &registry,
+                &conversation,
+                api::ProviderKind::Anthropic,
+                &discovered_tools,
+                &[],
+            ),
+            120 + tail + current_overhead - previous_overhead,
+            "usage already covers the previous request prompt, catalog and schemas"
         );
         assert_eq!(
             serde_json::to_value(&conversation).unwrap(),
             original,
             "usage path must not mutate transcript history"
         );
+    }
+
+    #[test]
+    fn request_tool_selection_tracks_deferred_references_after_compaction() {
+        let definitions = vec![
+            ToolDefinition::new("ToolSearch", "search", serde_json::json!({"type":"object"})),
+            ToolDefinition::new("Read", "read", serde_json::json!({"type":"object"})),
+            ToolDefinition::new(
+                "mcp__fixture__deferred",
+                "deferred read",
+                serde_json::json!({"type":"object"}),
+            ),
+        ];
+        let deferred_tools = HashSet::from(["mcp__fixture__deferred".to_owned()]);
+        let carried = HashSet::new();
+        let permissions = Permissions::default();
+        let options = api::RichOptions::default();
+        let final_answer = query_helpers::FinalAnswerRecovery::default();
+        let conversation = vec![RichMessage {
+            role: "user".into(),
+            content: vec![api::ContentBlock::ToolReferences {
+                id: "search-1".into(),
+                names: vec!["mcp__fixture__deferred".into()],
+            }],
+            is_meta: None,
+        }];
+        let (before_options, before_additions) = request_plan_for_turn(
+            &definitions,
+            &deferred_tools,
+            &conversation,
+            &carried,
+            true,
+            &permissions,
+            &options,
+            &final_answer,
+            &query_helpers::OutputContinuation::default(),
+            false,
+        );
+        assert!(
+            before_options
+                .tools
+                .iter()
+                .any(|tool| tool.name == "mcp__fixture__deferred")
+        );
+        assert!(before_additions.is_empty());
+
+        let compacted = vec![RichMessage::user("A summary of the earlier work")];
+        let (after_options, after_additions) = request_plan_for_turn(
+            &definitions,
+            &deferred_tools,
+            &compacted,
+            &carried,
+            true,
+            &permissions,
+            &options,
+            &final_answer,
+            &query_helpers::OutputContinuation::default(),
+            false,
+        );
+        assert!(
+            !after_options
+                .tools
+                .iter()
+                .any(|tool| tool.name == "mcp__fixture__deferred")
+        );
+        assert!(
+            after_options
+                .tools
+                .iter()
+                .any(|tool| tool.name == "ToolSearch")
+        );
+        assert!(after_additions.is_empty());
     }
 
     /// Every action that replaces or truncates the provider transcript must
@@ -25207,6 +27410,32 @@ mod command_queue_turn_tests {
         let session = state.session.as_ref().expect("session survives the save");
         assert!(session.messages.is_empty());
         assert_eq!(session.rich_history.len(), 3);
+        let saved_history = session.rich_history.clone();
+        let mut next_request_history = saved_history.clone();
+        next_request_history.push(RichMessage::meta_user("hook feedback for the model"));
+        let mut mixed =
+            RichMessage::tool_results([tools::ToolResult::success("call-kept", "real result")]);
+        mixed
+            .content
+            .insert(0, api::ContentBlock::Text(LOCAL_COMMAND_CAVEAT.into()));
+        next_request_history.push(mixed);
+        next_request_history.push(RichMessage::user("the next real user prompt"));
+        let request = registry.request_history_with_tools(&next_request_history, &[]);
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            serde_json::to_value(&next_request_history[3..]).unwrap(),
+            "provider filtering must remove command rows while preserving hook feedback and mixed tool results"
+        );
+        assert_eq!(
+            serde_json::to_value(&session.rich_history).unwrap(),
+            serde_json::to_value(&saved_history).unwrap(),
+            "request filtering changed the saved transcript"
+        );
+        assert_eq!(
+            serde_json::to_value(&registry.history).unwrap(),
+            serde_json::to_value(&saved_history).unwrap(),
+            "request filtering changed the active transcript"
+        );
         assert!(matches!(
             session.rich_history[1].content.first(),
             Some(api::ContentBlock::Text(text))
@@ -25224,6 +27453,35 @@ mod command_queue_turn_tests {
             "{body}"
         );
         assert!(!body.contains("queue-operation"), "{body}");
+
+        // Follow the next prompt's save boundary: the request copy is filtered,
+        // while alignment and persistence keep all local display rows intact.
+        messages.push(Message::user("the next real user prompt"));
+        messages.push(Message::assistant("next answer".to_owned()));
+        let mut completed_history = saved_history.clone();
+        completed_history.push(RichMessage::user("the next real user prompt"));
+        completed_history.push(RichMessage {
+            role: "assistant".into(),
+            content: vec![api::ContentBlock::Text("next answer".into())],
+            is_meta: None,
+        });
+        let completed_history = session::reconcile_rich_history(&messages, &completed_history);
+        state
+            .update_with_provider(
+                &messages,
+                &completed_history,
+                None,
+                None,
+                Default::default(),
+            )
+            .unwrap();
+        let saved = state.locator.as_ref().unwrap().load(&session_id).unwrap();
+        assert_eq!(saved.rich_history.len(), 5);
+        assert_eq!(
+            serde_json::to_value(&saved.rich_history[..3]).unwrap(),
+            serde_json::to_value(&saved_history).unwrap(),
+            "a later model turn discarded persisted local command rows"
+        );
     }
 
     /// `processBashCommand.tsx:126-138`: the turn appends the caveat, the
@@ -25340,6 +27598,14 @@ mod command_queue_turn_tests {
         replies: Vec<String>,
         before_reply: impl Fn(usize) + Send + 'static,
     ) -> (String, Arc<Mutex<Vec<Value>>>, thread::JoinHandle<()>) {
+        provider_with_content_type(replies, before_reply, "application/json")
+    }
+
+    fn provider_with_content_type(
+        replies: Vec<String>,
+        before_reply: impl Fn(usize) + Send + 'static,
+        content_type: &'static str,
+    ) -> (String, Arc<Mutex<Vec<Value>>>, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -25368,7 +27634,7 @@ mod command_queue_turn_tests {
                 before_reply(index);
                 write!(
                     socket,
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
                     reply.len()
                 )
                 .unwrap();
@@ -25440,6 +27706,133 @@ mod command_queue_turn_tests {
                 .unwrap_or_else(|| panic!("no request #{index}")),
         )
         .unwrap()
+    }
+
+    #[derive(Clone)]
+    struct FailingToolOutput {
+        result_frame: bool,
+        observed: Arc<Mutex<(Vec<u8>, bool)>>,
+    }
+
+    impl Write for FailingToolOutput {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let mut state = self.observed.lock().unwrap();
+            let mut candidate = state.0.clone();
+            candidate.extend_from_slice(bytes);
+            let fails = candidate.split(|byte| *byte == b'\n').any(|line| {
+                let Ok(value) = serde_json::from_slice::<Value>(line) else { return false };
+                if self.result_frame {
+                    value["type"] == "user"
+                        && value["message"]["content"].as_array().is_some_and(|blocks| {
+                            blocks.iter().any(|block| block["type"] == "tool_result")
+                        })
+                } else {
+                    value["type"] == "assistant"
+                }
+            });
+            if state.1 || fails {
+                state.1 = true;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "injected tool settlement output failure",
+                ));
+            }
+            state.0 = candidate;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+
+    #[test]
+    fn tool_settlement_output_failure_keeps_the_real_result_and_stops_queued_write() {
+        let _serial = crate::test_support::process_env_guard();
+        let _restore = crate::test_support::EnvGuard::remove(&[
+            "CLAUDE_CODE_EXTRA_BODY", "CLAUDE_CODE_EFFORT_LEVEL",
+            "CLAUDE_CODE_DISABLE_THINKING", "MAX_THINKING_TOKENS",
+        ]);
+        // Assistant output can fail after an early Read; result output can
+        // fail after an exclusive Write. Both use the production sink seam.
+        for result_frame in [false, true] {
+            let dir = fixture("tool-settlement-output-failure");
+            let marker = "actual output failure evidence";
+            std::fs::write(dir.path().join("note.txt"), marker).unwrap();
+            let first = tools::ToolCall {
+                id: "actual-result".into(),
+                name: if result_frame { "Write" } else { "Read" }.into(),
+                input: if result_frame {
+                    json!({"file_path":"written.txt", "content":marker})
+                } else { json!({"file_path":"note.txt"}) },
+            };
+            let queued = tools::ToolCall {
+                id: "queued-write".into(), name: "Write".into(),
+                input: json!({"file_path":"must-not-exist.txt", "content":"unexecuted"}),
+            };
+            let frame = |event: &str, data: Value| format!("event: {event}\ndata: {data}\n\n");
+            let mut body = frame("message_start", json!({"type":"message_start", "message":{
+                "id":"msg_output_failure", "type":"message", "role":"assistant",
+                "model":"fixture", "content":[], "usage":{"input_tokens":7,"output_tokens":0},
+                "stop_reason":null,
+            }}));
+            for (index, call) in [&first, &queued].into_iter().enumerate() {
+                body.push_str(&frame("content_block_start", json!({"type":"content_block_start", "index":index,
+                    "content_block":{"type":"tool_use","id":call.id,"name":call.name,"input":{}}})));
+                body.push_str(&frame("content_block_delta", json!({"type":"content_block_delta", "index":index,
+                    "delta":{"type":"input_json_delta","partial_json":call.input.to_string()}})));
+                body.push_str(&frame("content_block_stop", json!({"type":"content_block_stop", "index":index})));
+            }
+            body.push_str(&frame("message_delta", json!({"type":"message_delta",
+                "delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":7}})));
+            body.push_str(&frame("message_stop", json!({"type":"message_stop"})));
+            let (url, requests, handle) = provider_with_content_type(vec![body], |_| {}, "text/event-stream");
+            let mut configuration = settings(&url, dir.path());
+            configuration.api_format = ApiFormat::Anthropic;
+            configuration.provider = Some(api::ProviderKind::Anthropic);
+            let client = ApiClient::new(configuration).unwrap();
+            let observed = Arc::new(Mutex::new((Vec::new(), false)));
+            let options = parse_options(&["codeness", "-p", "start", "--output-format", "stream-json", "--verbose"]);
+            let writer = OutputWriter::new(&options).with_sink(Box::new(FailingToolOutput {
+                result_frame, observed: observed.clone(),
+            }));
+            let mut registry = test_registry(dir.path());
+            registry.stream = true;
+            let locator = SessionLocator::new(dir.path().join("sessions")).unwrap();
+            let session = locator.create(None).unwrap();
+            let id = session.id.clone();
+            let mut state = SessionState { locator: Some(locator), session: Some(session) };
+            let outcome = ask_with_cancel(
+                &client, &mut Vec::new(), &mut state, &writer, &mut registry,
+                &Permissions::default().with_grants(["Write"]),
+                "read then write", None, &TurnQueue::new(),
+            );
+            handle.join().unwrap();
+            let error = format!("{:#}", outcome.expect_err("the sink must fail"));
+            assert!(error.starts_with("injected tool settlement output failure"), "the output failure must remain the primary error: {error}");
+            assert!(observed.lock().unwrap().1, "the requested envelope must reach the sink");
+            assert_eq!(requests.lock().unwrap().len(), 1);
+            assert!(!dir.path().join("must-not-exist.txt").exists());
+            if result_frame {
+                assert_eq!(std::fs::read_to_string(dir.path().join("written.txt")).unwrap(), marker);
+            }
+            let saved = state.locator.as_ref().unwrap().load(&id).unwrap();
+            for call in [&first, &queued] {
+                let uses: Vec<_> = saved.rich_history.iter().flat_map(|m| &m.content)
+                    .filter_map(|b| match b { api::ContentBlock::ToolUse(c) if c.id == call.id => Some(c), _ => None }).collect();
+                assert_eq!(uses, vec![call], "original call saved exactly once");
+                let results: Vec<_> = saved.rich_history.iter().flat_map(|m| &m.content)
+                    .filter_map(|b| match b { api::ContentBlock::ToolResult(r) if r.id == call.id => Some(r), _ => None }).collect();
+                assert_eq!(results.len(), 1, "each call must retain one receipt");
+                let result = results[0];
+                if call.id == first.id {
+                    assert!(!result.is_error, "{result:?}");
+                    if result_frame {
+                        assert_eq!(result.content, "File created successfully at: written.txt");
+                    } else { assert!(result.content.contains(marker), "{result:?}"); }
+                } else {
+                    assert!(result.is_error && result.content.contains("not executed"), "{result:?}");
+                }
+            }
+        }
     }
 
     /// The reachability proof for task 2: a session that carries a cap puts the
@@ -25980,6 +28373,945 @@ mod command_queue_turn_tests {
         );
     }
 
+    #[test]
+    fn turn_end_failure_keeps_unstarted_batches_with_uuid_priority_and_images() {
+        for hook_failure in [false, true] {
+            let dir = fixture("queue-failure-retention");
+            let queue = TurnQueue::new();
+            let producer = queue.clone();
+            let retained = Arc::new(Mutex::new(None));
+            let captured = Arc::clone(&retained);
+            let replies = if hook_failure {
+                vec![response("first")]
+            } else {
+                vec![response("first"), "invalid-json".into()]
+            };
+            let (url, requests, handle) = provider(replies, move |index| {
+                if index == 0 {
+                    let mut first = QueuedCommand::prompt("first queued");
+                    first.workload = Some("first-workload".into());
+                    producer.enqueue_command(first);
+                    let mut second = QueuedCommand::prompt("unstarted [Image #1]").with_pasted_contents(vec![json!({"id":1,"type":"image","content":"RETAINED","filename":"second.png"})]);
+                    second.uuid = Some("unstarted-second".into());
+                    second.priority = Some(QueuePriority::Later);
+                    second.workload = Some("second-workload".into());
+                    *captured.lock().unwrap() = Some(producer.enqueue_command(second));
+                }
+            });
+            let client = ApiClient::new(settings(&url, dir.path())).unwrap();
+            let writer = OutputWriter::new(&test_options());
+            let mut registry = test_registry(dir.path());
+            if hook_failure {
+                let script = dir.path().join("block-first-queued.ps1");
+                std::fs::write(&script, "$request = [Console]::In.ReadToEnd() | ConvertFrom-Json; if ($request.prompt -eq 'first queued') { [Console]::Error.WriteLine('blocked first queued'); exit 2 }").unwrap();
+                registry.hooks.add_command(
+                    HookEvent::UserPromptSubmit,
+                    hooks::HookCommand::new(
+                        "pwsh.exe",
+                        [
+                            "-NoLogo".into(),
+                            "-NoProfile".into(),
+                            "-File".into(),
+                            script.to_string_lossy().into_owned(),
+                        ],
+                    ),
+                );
+            }
+            let mut messages = Vec::new();
+            let mut state = SessionState {
+                locator: None,
+                session: None,
+            };
+            let result = ask_with_cancel(
+                &client,
+                &mut messages,
+                &mut state,
+                &writer,
+                &mut registry,
+                &Permissions::default(),
+                "start",
+                None,
+                &queue,
+            );
+            assert!(result.is_err(), "the first queued turn must fail");
+            handle.join().unwrap();
+            assert_eq!(
+                queue.snapshot(),
+                vec![retained.lock().unwrap().clone().unwrap()]
+            );
+            assert_eq!(
+                requests.lock().unwrap().len(),
+                if hook_failure { 1 } else { 2 }
+            );
+        }
+    }
+
+    #[test]
+    fn turn_end_merged_same_id_images_reach_real_wire_and_replay_without_enabling_tools() {
+        for rich in [false, true] {
+            let dir = fixture("queue-image-wire");
+            let queue = TurnQueue::new();
+            let producer = queue.clone();
+            let (url, requests, handle) = provider(
+                vec![response("first"), response("images"), response("replay")],
+                move |index| {
+                    if index == 0 {
+                        for (label, data) in [("A", "AAAA"), ("B", "BBBB")] {
+                            producer.enqueue_user_prompt_with_pasted_contents(&format!("{label} [Image #1]"), vec![json!({"id":1,"type":"image","content":data,"mediaType":"image/png"})]);
+                        }
+                    }
+                },
+            );
+            let client = ApiClient::new(settings(&url, dir.path())).unwrap();
+            let writer = OutputWriter::new(&test_options());
+            let mut registry = test_registry(dir.path());
+            registry.rich = rich;
+            let mut messages = Vec::new();
+            let mut state = SessionState {
+                locator: None,
+                session: None,
+            };
+            for prompt in ["start", "recall the images"] {
+                ask_with_cancel(
+                    &client,
+                    &mut messages,
+                    &mut state,
+                    &writer,
+                    &mut registry,
+                    &Permissions::default(),
+                    prompt,
+                    None,
+                    &queue,
+                )
+                .unwrap();
+            }
+            handle.join().unwrap();
+            let sent = requests.lock().unwrap();
+            assert_eq!(sent.len(), 3);
+            for request in &sent[1..] {
+                let body = request["messages"].to_string();
+                assert!(body.contains("A [Image #1]\\nB [Image #2]"), "{body}");
+                assert!(body.contains("data:image/png;base64,AAAA"), "{body}");
+                assert!(body.contains("data:image/png;base64,BBBB"), "{body}");
+                if !rich {
+                    assert!(
+                        request
+                            .get("tools")
+                            .is_none_or(|tools| tools.as_array().is_some_and(Vec::is_empty)),
+                        "{request}"
+                    );
+                }
+            }
+            assert_eq!(
+                registry
+                    .history
+                    .iter()
+                    .flat_map(|message| &message.content)
+                    .filter(|block| matches!(block, api::ContentBlock::Image(_)))
+                    .count(),
+                2
+            );
+            assert!(queue.is_empty());
+        }
+    }
+
+    #[test]
+    fn queued_prompt_images_only_and_literal_shell_text_keep_typed_model_routing() {
+        for images_only in [false, true] {
+            let dir = fixture("queue-typed-prompt");
+            let queue = TurnQueue::new();
+            let (url, requests, handle) = provider(vec![response("handled")], |_| {});
+            let client = ApiClient::new(settings(&url, dir.path())).unwrap();
+            let writer = OutputWriter::new(&test_options());
+            let mut registry = test_registry(dir.path());
+            let mut command = QueuedCommand::prompt("!this is literal, not a local shell");
+            command.skip_slash_commands = Some(true);
+            if images_only {
+                command.value = command_queue::PromptValue::Blocks(vec![
+                    json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"ONLY"}}),
+                ]);
+            }
+            let mut messages = Vec::new();
+            let mut state = SessionState {
+                locator: None,
+                session: None,
+            };
+            ask_with_cancel_and_sdk_permission(
+                &client,
+                &mut messages,
+                &mut state,
+                &writer,
+                &mut registry,
+                &Permissions::default(),
+                &command.value.extract_text(),
+                None,
+                &queue,
+                None,
+                None,
+                Some(&command),
+            )
+            .unwrap();
+            handle.join().unwrap();
+            let body = requests.lock().unwrap()[0]["messages"].to_string();
+            assert!(
+                body.contains(if images_only {
+                    "data:image/png;base64,ONLY"
+                } else {
+                    "!this is literal, not a local shell"
+                }),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_queue_batches_do_not_stall_model_work_or_cross_a_host_barrier() {
+        for empty_kind in 0..4 {
+            let dir = fixture("queue-empty-prefix");
+            let queue = TurnQueue::new();
+            let producer = queue.clone();
+            let with_image = empty_kind == 3;
+            let replies = if with_image {
+                vec![
+                    response("start answer"),
+                    response("image answer"),
+                    response("A answer"),
+                ]
+            } else {
+                vec![response("start answer"), response("A answer")]
+            };
+            let (url, requests, handle) = provider(replies, move |index| {
+                if index == 0 {
+                    let mut empty = QueuedCommand::prompt("");
+                    empty.workload = Some("empty-prefix".into());
+                    match empty_kind {
+                        1 => empty.mode = PromptInputMode::TaskNotification,
+                        2 => empty.is_meta = Some(true),
+                        3 => {
+                            empty.mode = PromptInputMode::TaskNotification;
+                            producer.enqueue_command(empty.clone());
+                            empty.value = command_queue::PromptValue::Blocks(vec![
+                                json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"ONLY"}}),
+                            ]);
+                            empty.mode = PromptInputMode::Prompt;
+                            empty.is_meta = Some(true);
+                            empty.workload = Some("image-only".into());
+                        }
+                        _ => {}
+                    }
+                    producer.enqueue_command(empty);
+                    let mut before = QueuedCommand::prompt("A");
+                    before.workload = Some("before-host".into());
+                    producer.enqueue_command(before);
+                    producer.enqueue_user_prompt("/exit");
+                    producer.enqueue_user_prompt("B");
+                }
+            });
+            let messages = run_prompt(&url, dir.path(), &queue, "start");
+            handle.join().unwrap();
+            let sent = requests.lock().unwrap();
+            assert_eq!(sent.len(), if with_image { 3 } else { 2 });
+            let last = sent.last().unwrap()["messages"].to_string();
+            assert!(last.contains("A"));
+            assert!(!last.contains("\"B\"") && !last.contains("/exit"), "{last}");
+            if with_image {
+                assert!(
+                    sent[1]["messages"]
+                        .to_string()
+                        .contains("data:image/png;base64,ONLY")
+                );
+            }
+            assert_eq!(
+                queue
+                    .snapshot()
+                    .iter()
+                    .map(|command| command.value.extract_text())
+                    .collect::<Vec<_>>(),
+                vec!["/exit", "B"]
+            );
+            assert_eq!(messages.last().unwrap().content, "A answer");
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct NonagentOutputCapture(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for NonagentOutputCapture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn nonagent_text_native_history_survives_first_response_save_resume_and_usage_once() {
+        let _serial = crate::test_support::process_env_guard();
+        let _restore = crate::test_support::EnvGuard::remove(&[
+            "CLAUDE_CODE_EXTRA_BODY",
+            "CLAUDE_CODE_EFFORT_LEVEL",
+            "CLAUDE_CODE_DISABLE_THINKING",
+            "MAX_THINKING_TOKENS",
+        ]);
+        let dir = fixture("nonagent-text-native-resume");
+        let first_usage = json!({"input_tokens":7,"output_tokens":11,"output_tokens_details":{"reasoning_tokens":4}});
+        let second_usage = json!({"input_tokens":13,"output_tokens":17,"output_tokens_details":{"reasoning_tokens":3}});
+        let native = json!({"type":"reasoning","id":"rs-text-only","summary":[],"encrypted_content":"opaque-without-image"});
+        let answer = |text: &str| json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]});
+        let (url, requests, handle) = provider(
+            vec![
+                json!({"status":"completed","output":[native,answer("first text answer")],"usage":first_usage}).to_string(),
+                json!({"status":"completed","output":[answer("resumed text answer")],"usage":second_usage}).to_string(),
+            ],
+            |_| {},
+        );
+        let mut configuration = settings(&url, dir.path());
+        configuration.api_format = ApiFormat::OpenaiResponses;
+        configuration.model = format!(
+            "fixture-nonagent-native-{}",
+            dir.path().file_name().unwrap().to_string_lossy()
+        );
+        let model = configuration.model.clone();
+        let client = ApiClient::new(configuration).unwrap();
+        let capture = NonagentOutputCapture::default();
+        let writer = OutputWriter::new(&test_options()).with_sink(Box::new(capture.clone()));
+        let mut registry = test_registry(dir.path());
+        registry.rich = false;
+        registry.live_controls = Some(tty::LiveControls::new(
+            permissions::PermissionMode::Default,
+            false,
+            true,
+        ));
+        let locator = SessionLocator::new(dir.path().join("sessions")).unwrap();
+        let session = locator.create(None).unwrap();
+        let id = session.id.clone();
+        let mut state = SessionState {
+            locator: Some(locator),
+            session: Some(session),
+        };
+        let mut messages = Vec::new();
+        let queue = TurnQueue::new();
+        ask_with_cancel(
+            &client,
+            &mut messages,
+            &mut state,
+            &writer,
+            &mut registry,
+            &Permissions::default(),
+            "first text-only prompt",
+            None,
+            &queue,
+        )
+        .unwrap();
+        let loaded = state.locator.as_ref().unwrap().load(&id).unwrap();
+        assert_eq!(
+            loaded.metadata.rich_provider,
+            Some(ApiFormat::OpenaiResponses)
+        );
+        assert_eq!(loaded.metadata.last_usage, Some(first_usage.clone()));
+        assert!(
+            loaded
+                .rich_history
+                .iter()
+                .flat_map(|message| &message.content)
+                .any(|block| matches!(block, api::ContentBlock::ResponsesReasoning(_)))
+        );
+        assert!(
+            !loaded
+                .rich_history
+                .iter()
+                .flat_map(|message| &message.content)
+                .any(|block| matches!(block, api::ContentBlock::Image(_)))
+        );
+        assert_eq!(registry.last_usage, Some(first_usage));
+        assert_eq!(registry.last_input_tokens, Some(7));
+        assert!(registry.last_request_overhead_tokens.is_some());
+        let accounting = api::ProviderAccounting::current();
+        assert_eq!(accounting.models[&model].input_tokens, 7);
+        assert_eq!(accounting.models[&model].output_tokens, 11);
+        let mut resumed_registry = test_registry(dir.path());
+        resumed_registry.rich = false;
+        resumed_registry.history = loaded.rich_history.clone();
+        resumed_registry.live_controls = registry.live_controls.clone();
+        messages = loaded.messages.clone();
+        state.session = Some(loaded);
+        ask_with_cancel(
+            &client,
+            &mut messages,
+            &mut state,
+            &writer,
+            &mut resumed_registry,
+            &Permissions::default(),
+            "continue text-only after resume",
+            None,
+            &queue,
+        )
+        .unwrap();
+        handle.join().unwrap();
+        let loaded = state.locator.as_ref().unwrap().load(&id).unwrap();
+        assert_eq!(loaded.metadata.last_usage, Some(second_usage.clone()));
+        assert_eq!(resumed_registry.last_usage, Some(second_usage.clone()));
+        assert_eq!(resumed_registry.last_input_tokens, Some(13));
+        let mut expected_prompt_usage = tokens::PromptOutputUsage::default();
+        expected_prompt_usage.record(Some(&second_usage));
+        assert_eq!(resumed_registry.prompt_usage, expected_prompt_usage);
+        let status = resumed_registry
+            .live_controls
+            .as_ref()
+            .unwrap()
+            .effort
+            .command("status");
+        assert!(
+            status.contains("3 reasoning tokens out of 17 output tokens"),
+            "{status}"
+        );
+        let accounting = api::ProviderAccounting::current();
+        assert_eq!(accounting.models[&model].input_tokens, 20);
+        assert_eq!(accounting.models[&model].output_tokens, 28);
+        let sent = requests.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        for request in sent.iter() {
+            assert!(request.get("tools").is_none());
+            assert!(request.get("tool_choice").is_none());
+            assert_eq!(request["stream"], true);
+        }
+        let resumed_input = sent[1]["input"].to_string();
+        assert_eq!(resumed_input.matches("opaque-without-image").count(), 1);
+        assert!(!resumed_input.contains("input_image"));
+        assert!(resumed_input.contains("first text answer"));
+        let output = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(output.matches("first text answer").count(), 1);
+        assert_eq!(output.matches("resumed text answer").count(), 1);
+        assert!(!output.contains("opaque-without-image"));
+    }
+
+    #[test]
+    fn nonagent_native_replay_provenance_failure_preserves_committed_history_without_a_request() {
+        let _serial = crate::test_support::process_env_guard();
+        let _restore = crate::test_support::EnvGuard::remove(&[
+            "CLAUDE_CODE_EXTRA_BODY",
+            "CLAUDE_CODE_EFFORT_LEVEL",
+            "CLAUDE_CODE_DISABLE_THINKING",
+            "MAX_THINKING_TOKENS",
+        ]);
+        let dir = fixture("nonagent-native-invalid-provenance");
+        let reply = json!({
+            "status":"completed",
+            "output":[
+                {"type":"reasoning","id":"rs-provenance-check","summary":[],"encrypted_content":"opaque-keep-on-replay-error"},
+                {"type":"message","role":"assistant","content":[{"type":"output_text","text":"committed answer"}]}
+            ]
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted_by_server = Arc::clone(&accepted);
+        let (stop, stopped) = std::sync::mpsc::channel();
+        let handle = thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            loop {
+                match stopped.try_recv() {
+                    Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                }
+                let mut socket = match listener.accept() {
+                    Ok((socket, _)) => socket,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "live provider was not stopped"
+                        );
+                        thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
+                    Err(error) => panic!("live provider accept failed: {error}"),
+                };
+                let request_index = accepted_by_server.fetch_add(1, Ordering::SeqCst);
+                socket.set_nonblocking(false).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let request = read_request(&mut socket);
+                seen.lock().unwrap().push(request);
+                let response = if request_index == 0 {
+                    reply.to_string()
+                } else {
+                    json!({"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"unexpected request was accepted"}]}]}).to_string()
+                };
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+            }
+        });
+        let mut configuration = settings(&url, dir.path());
+        configuration.api_format = ApiFormat::OpenaiResponses;
+        let client = ApiClient::new(configuration).unwrap();
+        let capture = NonagentOutputCapture::default();
+        let writer = OutputWriter::new(&test_options()).with_sink(Box::new(capture.clone()));
+        let mut registry = test_registry(dir.path());
+        registry.rich = false;
+        let locator = SessionLocator::new(dir.path().join("sessions")).unwrap();
+        let session = locator.create(None).unwrap();
+        let id = session.id.clone();
+        let mut state = SessionState {
+            locator: Some(locator),
+            session: Some(session),
+        };
+        let mut messages = Vec::new();
+        let queue = TurnQueue::new();
+        ask_with_cancel(
+            &client,
+            &mut messages,
+            &mut state,
+            &writer,
+            &mut registry,
+            &Permissions::default(),
+            "first text-only prompt",
+            None,
+            &queue,
+        )
+        .unwrap();
+        let committed = state.locator.as_ref().unwrap().load(&id).unwrap();
+        let history = serde_json::to_value(&registry.history).unwrap();
+        let output = capture.0.lock().unwrap().clone();
+        state.session.as_mut().unwrap().metadata.rich_provider = None;
+        let result = ask_with_cancel(
+            &client,
+            &mut messages,
+            &mut state,
+            &writer,
+            &mut registry,
+            &Permissions::default(),
+            "must not commit or send",
+            None,
+            &queue,
+        );
+        stop.send(()).unwrap();
+        handle.join().unwrap();
+        let error = result.unwrap_err();
+        assert!(
+            error.to_string().contains(
+                "native Responses reasoning requires the original Responses provider provenance"
+            ),
+            "{error:#}"
+        );
+        assert_eq!(
+            serde_json::to_value(&messages).unwrap(),
+            serde_json::to_value(&committed.messages).unwrap()
+        );
+        assert_eq!(serde_json::to_value(&registry.history).unwrap(), history);
+        let loaded = state.locator.as_ref().unwrap().load(&id).unwrap();
+        assert_eq!(serde_json::to_value(&loaded.rich_history).unwrap(), history);
+        assert_eq!(capture.0.lock().unwrap().as_slice(), output);
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn nonagent_text_terminal_failures_never_commit_emit_success_or_run_tools() {
+        let _serial = crate::test_support::process_env_guard();
+        let _restore = crate::test_support::EnvGuard::remove(&[
+            "CLAUDE_CODE_EXTRA_BODY",
+            "CLAUDE_CODE_EFFORT_LEVEL",
+            "CLAUDE_CODE_DISABLE_THINKING",
+            "MAX_THINKING_TOKENS",
+        ]);
+        let text = json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"not authorized final"}]});
+        let tool = json!({"type":"function_call","call_id":"never-execute","name":"Write","arguments":"{\"file_path\":\"must-not-exist.txt\",\"content\":\"not authorized\"}"});
+        let cases = vec![
+            (
+                ApiFormat::OpenaiResponses,
+                json!({"status":"failed","error":{"message":"failure"},"output":[text.clone()]}),
+            ),
+            (
+                ApiFormat::OpenaiResponses,
+                json!({"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[text.clone()]}),
+            ),
+            (
+                ApiFormat::OpenaiResponses,
+                json!({"status":"completed","output":[tool,text]}),
+            ),
+            (
+                ApiFormat::OpenaiResponses,
+                json!({"status":"completed","output":[{"type":"reasoning","id":"rs-only-no-image","summary":[],"encrypted_content":"opaque-only-no-image"}]}),
+            ),
+            (
+                ApiFormat::Openai,
+                json!({"choices":[{"message":{"content":"not authorized final"},"finish_reason":"length"}]}),
+            ),
+            (
+                ApiFormat::Openai,
+                json!({"choices":[{"message":{"content":"not authorized final","tool_calls":[{"id":"never-execute","type":"function","function":{"name":"Write","arguments":"{\"file_path\":\"must-not-exist.txt\",\"content\":\"not authorized\"}"}}]},"finish_reason":"tool_calls"}]}),
+            ),
+        ];
+        for (format, reply) in cases {
+            let dir = fixture("nonagent-text-terminal-gate");
+            let (url, requests, handle) = provider(vec![reply.to_string()], |_| {});
+            let mut configuration = settings(&url, dir.path());
+            configuration.api_format = format;
+            let client = ApiClient::new(configuration).unwrap();
+            let capture = NonagentOutputCapture::default();
+            let writer = OutputWriter::new(&test_options()).with_sink(Box::new(capture.clone()));
+            let mut registry = test_registry(dir.path());
+            registry.rich = false;
+            let locator = SessionLocator::new(dir.path().join("sessions")).unwrap();
+            let session = locator.create(None).unwrap();
+            let id = session.id.clone();
+            let mut state = SessionState {
+                locator: Some(locator),
+                session: Some(session),
+            };
+            let mut messages = Vec::new();
+            let result = ask_with_cancel(
+                &client,
+                &mut messages,
+                &mut state,
+                &writer,
+                &mut registry,
+                &Permissions::default(),
+                "ordinary text without an image",
+                None,
+                &TurnQueue::new(),
+            );
+            handle.join().unwrap();
+            assert!(result.is_err(), "accepted {format:?}: {reply}");
+            assert!(messages.is_empty());
+            assert!(registry.history.is_empty());
+            let loaded = state.locator.as_ref().unwrap().load(&id).unwrap();
+            assert!(loaded.messages.is_empty() && loaded.rich_history.is_empty());
+            assert!(capture.0.lock().unwrap().is_empty());
+            assert!(!dir.path().join("must-not-exist.txt").exists());
+            let sent = requests.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert!(sent[0].get("tools").is_none());
+            assert!(sent[0].get("tool_choice").is_none());
+        }
+    }
+
+    #[test]
+    fn nonagent_resolved_thinking_reaches_all_wires_without_enabling_tools() {
+        let _serial = crate::test_support::process_env_guard();
+        let _restore = crate::test_support::EnvGuard::remove(&[
+            "CLAUDE_CODE_EXTRA_BODY",
+            "CLAUDE_CODE_EFFORT_LEVEL",
+            "CLAUDE_CODE_DISABLE_THINKING",
+            "CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING",
+            "MAX_THINKING_TOKENS",
+            "CLAUDE_CODE_MAX_OUTPUT_TOKENS",
+            "CODENESS_CHAT_EFFORT_MODE",
+        ]);
+        for (provider_kind, api_format) in [
+            (api::ProviderKind::Anthropic, ApiFormat::Anthropic),
+            (api::ProviderKind::OpenAiChat, ApiFormat::Openai),
+            (
+                api::ProviderKind::OpenAiResponses,
+                ApiFormat::OpenaiResponses,
+            ),
+            (api::ProviderKind::Gemini, ApiFormat::Anthropic),
+        ] {
+            for mode in ["disabled", "enabled", "adaptive"] {
+                let disabled = mode == "disabled";
+                let dir = fixture("nonagent-wire-options");
+                let reply = match provider_kind {
+                    api::ProviderKind::Anthropic => {
+                        json!({"content":[{"type":"text","text":"done"}],"stop_reason":"end_turn"})
+                    }
+                    api::ProviderKind::OpenAiChat => {
+                        json!({"choices":[{"message":{"content":"done"},"finish_reason":"stop"}]})
+                    }
+                    api::ProviderKind::OpenAiResponses => {
+                        json!({"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]})
+                    }
+                    api::ProviderKind::Gemini => {
+                        json!({"candidates":[{"content":{"role":"model","parts":[{"text":"done"}]},"finishReason":"STOP"}]})
+                    }
+                    _ => unreachable!(),
+                };
+                let (url, requests, handle) = provider(vec![reply.to_string()], |_| {});
+                let mut configuration = settings(&url, dir.path());
+                configuration.provider = Some(provider_kind);
+                configuration.api_format = api_format;
+                configuration.max_tokens = Some(16_384);
+                configuration.model = match provider_kind {
+                    api::ProviderKind::Anthropic if mode == "adaptive" => "claude-opus-4-6",
+                    api::ProviderKind::Anthropic => "claude-sonnet-4-20250514",
+                    api::ProviderKind::OpenAiChat => "fixture-nonagent-wire",
+                    api::ProviderKind::OpenAiResponses => "gpt-5",
+                    api::ProviderKind::Gemini => "gemini-2.5-pro",
+                    _ => unreachable!(),
+                }
+                .into();
+                let client = ApiClient::new_for_provider(configuration, provider_kind).unwrap();
+                assert_eq!(client.provider(), provider_kind);
+                assert_eq!(client.api_format(), api_format);
+                let capture = NonagentOutputCapture::default();
+                let writer = OutputWriter::new(&test_options()).with_sink(Box::new(capture));
+                let mut registry = test_registry(dir.path());
+                registry.rich = false;
+                registry.effort = Some("high".into());
+                registry.thinking_mode = Some(mode.into());
+                registry.thinking_budget_tokens = (mode == "enabled").then_some(2048);
+                let mut state = SessionState {
+                    locator: None,
+                    session: None,
+                };
+                let outcome = ask_with_cancel(
+                    &client,
+                    &mut Vec::new(),
+                    &mut state,
+                    &writer,
+                    &mut registry,
+                    &Permissions::default(),
+                    "ordinary text without tools",
+                    None,
+                    &TurnQueue::new(),
+                );
+                handle.join().unwrap();
+                let sent = requests.lock().unwrap();
+                assert_eq!(sent.len(), 1);
+                let request = &sent[0];
+                assert!(
+                    outcome.is_ok(),
+                    "{provider_kind:?}/{api_format:?}/{mode} failed: {outcome:?}; first POST body: {request}"
+                );
+                assert!(request.get("tools").is_none(), "{request}");
+                assert!(request.get("tool_choice").is_none(), "{request}");
+                assert!(request.get("toolConfig").is_none(), "{request}");
+                assert!(
+                    request
+                        .get(match provider_kind {
+                            api::ProviderKind::Anthropic | api::ProviderKind::OpenAiChat =>
+                                "messages",
+                            api::ProviderKind::OpenAiResponses => "input",
+                            api::ProviderKind::Gemini => "contents",
+                            _ => unreachable!(),
+                        })
+                        .is_some_and(Value::is_array),
+                    "{provider_kind:?}/{api_format:?}: {request}"
+                );
+                match provider_kind {
+                    api::ProviderKind::Anthropic => {
+                        assert_eq!(request["stream"], true);
+                        if disabled {
+                            assert!(request.get("thinking").is_none());
+                            assert_eq!(request["temperature"], 1);
+                        } else {
+                            assert_eq!(
+                                request.pointer("/thinking/type").and_then(Value::as_str),
+                                Some(mode)
+                            );
+                        }
+                        if mode == "enabled" {
+                            assert_eq!(
+                                request.pointer("/thinking/budget_tokens"),
+                                Some(&json!(2048))
+                            );
+                        }
+                        if mode == "adaptive" {
+                            assert_eq!(
+                                request.pointer("/output_config/effort"),
+                                Some(&json!("high"))
+                            );
+                        }
+                    }
+                    api::ProviderKind::OpenAiChat => {
+                        assert_eq!(request["stream"], true);
+                        assert_eq!(request["enable_thinking"], !disabled);
+                        if mode == "enabled" {
+                            assert_eq!(request["thinking_budget"], 2048);
+                        } else {
+                            assert!(request.get("thinking_budget").is_none());
+                        }
+                    }
+                    api::ProviderKind::OpenAiResponses => {
+                        assert_eq!(request["stream"], true);
+                        if disabled {
+                            assert!(request.get("reasoning").is_none());
+                        } else {
+                            assert_eq!(request.pointer("/reasoning/effort"), Some(&json!("high")));
+                        }
+                    }
+                    api::ProviderKind::Gemini => {
+                        if disabled {
+                            assert!(
+                                request
+                                    .pointer("/generationConfig/thinkingConfig")
+                                    .is_none()
+                            );
+                        } else {
+                            assert_eq!(
+                                request.pointer("/generationConfig/thinkingConfig/includeThoughts"),
+                                Some(&json!(true))
+                            );
+                            assert_eq!(
+                                request.pointer("/generationConfig/thinkingConfig/thinkingBudget"),
+                                Some(&json!(8192))
+                            );
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nonagent_image_turns_reject_failed_incomplete_tool_and_native_only_successes_before_commit()
+    {
+        let partial = json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"not a completed answer"}]});
+        let replies = vec![
+            json!({"status":"failed","error":{"message":"provider failed"},"output":[partial.clone()]}),
+            json!({"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[partial]}),
+            json!({"status":"completed","output":[{"type":"function_call","call_id":"never-execute","name":"Write","arguments":"{\"file_path\":\"must-not-exist.txt\",\"content\":\"not authorized\"}"}]}),
+            json!({"status":"completed","output":[{"type":"reasoning","id":"rs-only-image","summary":[],"encrypted_content":"opaque-native-only"}]}),
+        ];
+        for reply in replies {
+            let dir = fixture("nonagent-image-terminal-gate");
+            let (url, requests, handle) = provider(vec![reply.to_string()], |_| {});
+            let mut configuration = settings(&url, dir.path());
+            configuration.api_format = ApiFormat::OpenaiResponses;
+            let client = ApiClient::new(configuration).unwrap();
+            let writer = OutputWriter::new(&test_options());
+            let mut registry = test_registry(dir.path());
+            registry.rich = false;
+            let locator = SessionLocator::new(dir.path().join("sessions")).unwrap();
+            let session = locator.create(None).unwrap();
+            let id = session.id.clone();
+            let mut state = SessionState {
+                locator: Some(locator),
+                session: Some(session),
+            };
+            let mut messages = Vec::new();
+            let queue = TurnQueue::new();
+            let command = QueuedCommand::prompt("inspect [Image #1]").with_pasted_contents(vec![
+                json!({"id":1,"type":"image","content":"AAAA","mediaType":"image/png"}),
+            ]);
+            let result = ask_with_cancel_and_sdk_permission(
+                &client,
+                &mut messages,
+                &mut state,
+                &writer,
+                &mut registry,
+                &Permissions::default(),
+                &command.value.extract_text(),
+                None,
+                &queue,
+                None,
+                None,
+                Some(&command),
+            );
+            handle.join().unwrap();
+            assert!(
+                result.is_err(),
+                "invalid terminal result was accepted: {reply}"
+            );
+            assert!(messages.is_empty());
+            assert!(registry.history.is_empty());
+            let loaded = state.locator.as_ref().unwrap().load(&id).unwrap();
+            assert!(loaded.messages.is_empty());
+            assert!(loaded.rich_history.is_empty());
+            assert!(!dir.path().join("must-not-exist.txt").exists());
+            let sent = requests.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert!(
+                sent[0]
+                    .get("tools")
+                    .is_none_or(|tools| tools.as_array().is_some_and(Vec::is_empty))
+            );
+        }
+    }
+
+    #[test]
+    fn nonagent_image_native_history_records_provider_provenance_for_save_resume_replay() {
+        let dir = fixture("nonagent-image-native-resume");
+        let native = json!({"type":"reasoning","id":"rs-image-replay","summary":[],"encrypted_content":"opaque-image-replay"});
+        let answer = |text: &str| json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]});
+        let (url, requests, handle) = provider(
+            vec![
+                json!({"status":"completed","output":[native,answer("first answer")]}).to_string(),
+                json!({"status":"completed","output":[answer("resumed answer")]}).to_string(),
+            ],
+            |_| {},
+        );
+        let mut configuration = settings(&url, dir.path());
+        configuration.api_format = ApiFormat::OpenaiResponses;
+        let client = ApiClient::new(configuration).unwrap();
+        let writer = OutputWriter::new(&test_options());
+        let mut registry = test_registry(dir.path());
+        registry.rich = false;
+        let locator = SessionLocator::new(dir.path().join("sessions")).unwrap();
+        let session = locator.create(None).unwrap();
+        let id = session.id.clone();
+        let mut state = SessionState {
+            locator: Some(locator),
+            session: Some(session),
+        };
+        let mut messages = Vec::new();
+        let queue = TurnQueue::new();
+        let command = QueuedCommand::prompt("inspect [Image #1]").with_pasted_contents(vec![
+            json!({"id":1,"type":"image","content":"AAAA","mediaType":"image/png"}),
+        ]);
+        ask_with_cancel_and_sdk_permission(
+            &client,
+            &mut messages,
+            &mut state,
+            &writer,
+            &mut registry,
+            &Permissions::default(),
+            &command.value.extract_text(),
+            None,
+            &queue,
+            None,
+            None,
+            Some(&command),
+        )
+        .unwrap();
+        let loaded = state.locator.as_ref().unwrap().load(&id).unwrap();
+        assert_eq!(
+            loaded.metadata.rich_provider,
+            Some(ApiFormat::OpenaiResponses)
+        );
+        let replay = session::replay_history_for_provider(
+            &loaded.messages,
+            &loaded.rich_history,
+            loaded.metadata.rich_provider,
+            client.api_format(),
+        )
+        .unwrap();
+        assert!(
+            serde_json::to_string(&replay)
+                .unwrap()
+                .contains("opaque-image-replay")
+        );
+        messages = loaded.messages.clone();
+        registry.history = loaded.rich_history.clone();
+        state.session = Some(loaded);
+        ask_with_cancel(
+            &client,
+            &mut messages,
+            &mut state,
+            &writer,
+            &mut registry,
+            &Permissions::default(),
+            "continue after resume",
+            None,
+            &queue,
+        )
+        .unwrap();
+        handle.join().unwrap();
+        let sent = requests.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        let input = sent[1]["input"].to_string();
+        assert!(input.contains("opaque-image-replay"), "{input}");
+        assert_eq!(input.matches("opaque-image-replay").count(), 1);
+        assert!(input.contains("AAAA"));
+        assert_eq!(messages.last().unwrap().content, "resumed answer");
+    }
+
     /// Priority decides the merge HEAD, not whether prompts merge. Proven
     /// against the real legacy queue manager
     /// (`.tmp-vim-probe/queue-drain-probe/probe2.mjs`): `[later, now]` drains as
@@ -26064,6 +29396,27 @@ mod command_queue_turn_tests {
         assert!(requests_text(&requests, 1).contains("agent done"));
         assert!(queue.is_empty());
         assert_eq!(messages.len(), 4);
+    }
+
+    #[test]
+    fn detached_notification_sink_cannot_enqueue_after_session_reset() {
+        let queue = TurnQueue::new();
+        let old_sink = session_task_notification_sink(&queue);
+
+        end_queue_audit_session(&queue);
+        let new_sink = session_task_notification_sink(&queue);
+
+        old_sink("<task-notification>old session completion</task-notification>");
+        assert!(queue.is_empty(), "the reset must invalidate the old sink");
+
+        new_sink("<task-notification>new session completion</task-notification>");
+        let drained = queue.take_turn_end();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(
+            drained[0].command.value.extract_text(),
+            "<task-notification>new session completion</task-notification>"
+        );
+        assert!(queue.is_empty());
     }
 
     /// Empty queue: the loop is one turn, exactly as before the wiring. This is
@@ -27763,7 +31116,7 @@ mod turn_end_mount_tests {
         let stop_hooks = at("maybe_run_auto_dream(registry, client, state);");
         let cleanup = at("cleanup_computer_use_after_turn(&mut ctx);");
         let mount = at("if let Err(error) = post_turn_cost_dialog(");
-        let drain = at("for batch in queue.take_turn_end()");
+        let drain = at("while let Some(batch) = queue.take_next_turn_end()");
         assert!(
             stop_hooks < mount,
             "the dialog must follow the stopHooks pair (`stopHooks.ts:136-156`)"

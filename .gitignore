@@ -61,7 +61,6 @@ __pycache__/
 # Benchmarks
 results/
 target/criterion/
-*.json
 massif.out.*
 heaptrack.*
 
@@ -77,13 +76,20 @@ heaptrack.*
 *.pdb
 *.obj
 
-# Test fixtures, localization and workflow metadata are JSON source.
-!/tests/**/*.json
-!/rust/**/*.json
-!/locales/**/*.json
-!/.github/**/*.json
-!/.config/**/*.json
-!/package.json
+# Secrets and local release rehearsals are never source, whatever a script
+# happens to generate into the checkout. (There is deliberately no global
+# *.json ignore: new test fixtures are JSON source by default, and generated
+# JSON already lives under results/ or target/above.)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+id_rsa*
+artifacts/
+lcov.info
+release-notes.md
+proptest-regressions/
 
 # Autonomous iteration workspace: agent reports and round scratch. Generated,
 # never source, and kept out of the repository.

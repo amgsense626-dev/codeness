@@ -2,13 +2,13 @@
 REM Run the cargo-nextest suite with a clean environment.
 REM
 REM The serial groups live in .config/nextest.toml; this wrapper only clears
-REM host-injected provider variables and stale capture scratch before a run.
+REM host-injected provider variables; workspace.ps1 owns storage/retention.
 REM It never retries: a flaky test fails the lane.
 REM
 REM Usage:
 REM   scripts\nextest.bat            Run the whole suite
 REM   scripts\nextest.bat unit       Run the codeness binary's unit tests only
-REM   scripts\nextest.bat clean      Remove capture scratch and exit
+REM   scripts\nextest.bat clean      Remove expired owned scratch and exit
 REM   scripts\nextest.bat help       Show this text
 
 setlocal EnableExtensions DisableDelayedExpansion
@@ -25,29 +25,28 @@ if /i "%mode%"=="bin" goto check_tool
 goto invalid
 
 :check_tool
-cargo nextest --version >nul 2>&1
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0workspace.ps1" run nextest --version >nul 2>&1
 if errorlevel 1 (
     >&2 echo cargo-nextest is not installed.
-    >&2 echo Install it with: cargo install cargo-nextest --locked
+    >&2 echo Install it with: powershell -NoProfile -ExecutionPolicy Bypass -File scripts\workspace.ps1 run install cargo-nextest --locked
     set "rc=3"
     goto finish
 )
 
 call :clear_host_env
-call :clean_scratch
 
 REM The unit tests, including the shell-background group, live in the codeness
 REM binary target; integration harnesses run in the cargo lanes.
 if /i "%mode%"=="all" (
-    cargo nextest run --locked --all-features
+    powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0workspace.ps1" run nextest run --locked --all-features
 ) else (
-    cargo nextest run --locked --all-features -E "binary(codeness)"
+    powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0workspace.ps1" run nextest run --locked --all-features -E "binary(codeness)"
 )
 set "rc=%errorlevel%"
 goto finish
 
 :clean
-call :clean_scratch
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0workspace.ps1" clean
 set "rc=%errorlevel%"
 goto finish
 
@@ -88,24 +87,13 @@ for %%V in (
 ) do set "%%V="
 exit /b 0
 
-:clean_scratch
-REM ConPTY capture scratch from tests\fast100_tui_snapshots.py, plus any
-REM stale per-screen directories the script creates under TEMP. Only these
-REM known prefixes are touched.
-if exist "target\fast100-tui" rd /s /q "target\fast100-tui" 2>nul
-if defined CARGO_TARGET_DIR if exist "%CARGO_TARGET_DIR%\fast100-tui" rd /s /q "%CARGO_TARGET_DIR%\fast100-tui" 2>nul
-if defined TEMP (
-    for /d %%D in ("%TEMP%\fast100-tui-*") do rd /s /q "%%D" 2>nul
-)
-exit /b 0
-
 :help
 echo Run the cargo-nextest suite with a clean environment.
 echo.
 echo Usage: nextest.bat [mode]
 echo   all    Run every test target (default)
 echo   unit   Run only the codeness binary's unit tests
-echo   clean  Remove ConPTY capture scratch and exit
+echo   clean  Remove expired workspace-owned scratch and exit
 echo   help   Show this text
 echo.
 echo Serial groups and slow-timeouts: .config/nextest.toml

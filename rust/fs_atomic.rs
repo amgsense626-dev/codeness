@@ -18,8 +18,10 @@
 //! and `remove_file` on a read-only file *succeeds*, which is how a failed
 //! commit turns into data loss (measured in `tools/task_store.rs`).
 //!
-//! Deliberate scope: the writer does not resolve symlinks and does not create
-//! the parent directory. `config.rs::write_text_atomically` keeps its own
+//! Deliberate scope: the writer does not resolve the final file symlink or
+//! create the parent directory. On Windows it canonicalizes the existing parent
+//! so both the sibling temp and commit target retain a verbatim path.
+//! `config.rs::write_text_atomically` keeps its own
 //! one-level symlink resolution for `settings.json` and passes the resolved
 //! target here; callers that need a directory create it first, as they already
 //! did.
@@ -62,7 +64,13 @@ impl<'a> Default for WriteOptions<'a> {
 /// file that failed (`could not write …`).
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8], options: &WriteOptions<'_>) -> Result<()> {
-    let parent = destination_parent(path);
+    let destination = persist_destination(path).with_context(|| {
+        format!(
+            "could not resolve the parent directory for {}",
+            path.display()
+        )
+    })?;
+    let parent = destination_parent(&destination);
     let mut temporary = tempfile::NamedTempFile::new_in(&parent).with_context(|| {
         format!(
             "could not create a temporary file beside {} in {}",
@@ -72,7 +80,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8], options: &WriteOptions<'_>
     })?;
 
     if options.preserve_permissions {
-        if let Ok(existing) = fs::metadata(path) {
+        if let Ok(existing) = fs::metadata(&destination) {
             // Best-effort, like `auth.rs:766-774`: a temp that cannot carry the
             // flag must not fail the write. On Windows this is the read-only
             // bit; on Unix it carries the mode bits.
@@ -106,10 +114,49 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8], options: &WriteOptions<'_>
     // `persist` is the atomic commit. A failure drops `temporary` (unlinking it)
     // and leaves `path` exactly as it was.
     temporary
-        .persist(path)
+        .persist(&destination)
         .map_err(|error| error.error)
         .with_context(|| format!("could not commit {}", path.display()))?;
     Ok(())
+}
+
+/// Prepare the destination spelling passed to tempfile's Windows FFI.
+///
+/// tempfile 3.27 forwards both paths as raw UTF-16 to SetFileAttributesW and
+/// MoveFileExW. std::fs can create an ordinary long path that those calls then
+/// reject. Canonicalize only the EXISTING parent: this gives both the temp and
+/// destination a verbatim prefix, while leaving a missing/existing/symlink leaf
+/// untouched. Callers still own parent creation and final-leaf symlink policy.
+/// No fallback to an unprepared path: failure must precede the atomic commit.
+pub(crate) fn persist_destination(path: &Path) -> io::Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        let leaf = path.file_name().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "destination must name a file")
+        })?;
+        Ok(fs::canonicalize(destination_parent(path))?.join(leaf))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(path.to_path_buf())
+    }
+}
+
+/// A plain long-path fixture: verbatim input would hide the regression.
+#[cfg(all(test, windows))]
+pub(crate) fn long_windows_test_parent() -> (tempfile::TempDir, PathBuf) {
+    use std::os::windows::ffi::OsStrExt;
+    let scratch = crate::test_support::tempdir();
+    let mut parent = std::path::absolute(scratch.path()).unwrap();
+    assert!(
+        !parent.to_string_lossy().starts_with(r"\\?\"),
+        "use a plain CODENESS_TEST_ROOT for this fixture"
+    );
+    while parent.as_os_str().encode_wide().count() < 330 {
+        parent.push("long-path-segment-pppppppppppppppppppppppppppp");
+    }
+    fs::create_dir_all(&parent).unwrap();
+    (scratch, parent)
 }
 
 /// The directory a sibling temp file belongs in. An empty parent (a bare file
@@ -240,5 +287,109 @@ mod tests {
             message.contains("document.json") || message.contains("absent"),
             "{message}"
         );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_long_path_tests {
+    use super::*;
+
+    #[test]
+    fn long_parent_new_replace_uses_a_verbatim_temp_and_preserves_the_leaf() {
+        let (_scratch, parent) = long_windows_test_parent();
+        let target = parent.join("document.json");
+        assert!(!target.exists());
+        let prepared = persist_destination(&target).unwrap();
+        assert!(prepared.to_string_lossy().starts_with(r"\\?\"));
+        assert_eq!(prepared.file_name(), target.file_name());
+        let callback = |temp: &Path| -> io::Result<()> {
+            assert!(temp.to_string_lossy().starts_with(r"\\?\"));
+            assert_eq!(fs::read(temp)?, b"first");
+            Ok(())
+        };
+        write_atomic(
+            &target,
+            b"first",
+            &WriteOptions {
+                acl: Some(&callback),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        write_atomic(&target, b"second", &WriteOptions::default()).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"second");
+        assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
+        assert!(persist_destination(&parent.join("absent").join("new.json")).is_err());
+    }
+
+    #[test]
+    fn long_parent_failed_commit_keeps_readonly_old_file_and_cleans_temp() {
+        let (_scratch, parent) = long_windows_test_parent();
+        let target = parent.join("protected.json");
+        write_atomic(&target, b"old", &WriteOptions::default()).unwrap();
+        let original_permissions = fs::metadata(&target).unwrap().permissions();
+        let mut readonly = original_permissions.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&target, readonly).unwrap();
+        let outcome = write_atomic(&target, b"new", &WriteOptions::default());
+        let retained_readonly = fs::metadata(&target).unwrap().permissions().readonly();
+        fs::set_permissions(&target, original_permissions).unwrap();
+        assert!(outcome.is_err());
+        assert!(retained_readonly);
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn long_parent_leaf_symlink_is_replaced_without_resolving_its_target() {
+        let (scratch, parent) = long_windows_test_parent();
+        let victim = scratch.path().join("victim.json");
+        fs::write(&victim, b"victim").unwrap();
+        let leaf = parent.join("leaf-link.json");
+        crate::test_support::symlink_file(&victim, &leaf);
+        let prepared = persist_destination(&leaf).unwrap();
+        assert_eq!(prepared.file_name(), leaf.file_name());
+        write_atomic(&leaf, b"replacement", &WriteOptions::default()).unwrap();
+        assert_eq!(fs::read(&victim).unwrap(), b"victim");
+        assert_eq!(fs::read(&leaf).unwrap(), b"replacement");
+        assert!(
+            !fs::symlink_metadata(&leaf)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[test]
+    fn relative_long_destination_from_a_short_current_directory_commits() {
+        use std::os::windows::ffi::OsStrExt;
+        let scratch = crate::test_support::tempdir();
+        let cwd_parent = fs::canonicalize(scratch.path()).unwrap();
+        assert!(
+            cwd_parent.as_os_str().encode_wide().count() < 260,
+            "use a short CODENESS_TEST_ROOT for this fixture"
+        );
+        // Windows rejected entering the long parent with error 206 even when
+        // canonicalized. Exercise a relative long destination from a short cwd.
+        let _cwd = crate::test_support::CwdGuard::enter(&cwd_parent);
+        assert_eq!(
+            fs::canonicalize(std::env::current_dir().unwrap()).unwrap(),
+            cwd_parent
+        );
+        let mut relative_parent = PathBuf::from("relative-parent");
+        while relative_parent.as_os_str().encode_wide().count() < 330 {
+            relative_parent.push("long-path-segment-pppppppppppppppppppppppppppp");
+        }
+        let relative_target = relative_parent.join("relative.json");
+        assert!(relative_target.is_relative());
+        assert!(relative_target.as_os_str().encode_wide().count() > 330);
+        let parent = cwd_parent.join(&relative_parent);
+        fs::create_dir_all(&parent).unwrap();
+        write_atomic(&relative_target, b"relative", &WriteOptions::default()).unwrap();
+        let actual = fs::canonicalize(&relative_target).unwrap();
+        assert_eq!(actual.parent().unwrap(), fs::canonicalize(&parent).unwrap());
+        assert_eq!(fs::read(parent.join("relative.json")).unwrap(), b"relative");
+        assert!(!cwd_parent.join("relative.json").exists());
+        assert_eq!(fs::read_dir(&parent).unwrap().count(), 1);
     }
 }

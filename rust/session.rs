@@ -1213,6 +1213,9 @@ impl Session {
         mut request: Vec<RichMessage>,
         prior_len: usize,
     ) -> Vec<RichMessage> {
+        if request.iter().any(|message| message.content.iter().any(|block| matches!(block, ContentBlock::ResponsesReasoning(_)))) {
+            return request;
+        }
         let prefix = self.resumed_history_len.min(prior_len).min(request.len());
         if prefix == 0 {
             return request;
@@ -3024,6 +3027,9 @@ pub fn summary_entry_after(boundary_uuid: Option<&str>, text: &str) -> Transcrip
 /// are retained only when every visible turn can be mapped unambiguously.
 /// Call this before sending a rich request and before persisting a text-only turn.
 pub fn reconcile_rich_history(messages: &[Message], rich: &[RichMessage]) -> Vec<RichMessage> {
+    if rich.iter().any(|message| message.content.iter().any(|block| matches!(block, ContentBlock::ResponsesReasoning(_)))) {
+        return rich.to_vec();
+    }
     if history_alignment_allow_trailing_internal(messages, rich).is_some() {
         return rich.to_vec();
     }
@@ -3046,6 +3052,13 @@ pub fn replay_history_for_provider(
     saved_provider: Option<ApiFormat>,
     requested_provider: ApiFormat,
 ) -> Result<Vec<RichMessage>> {
+    let native = rich.iter().any(|message| message.content.iter().any(|block| matches!(block, ContentBlock::ResponsesReasoning(_))));
+    if native && (requested_provider != ApiFormat::OpenaiResponses || saved_provider != Some(ApiFormat::OpenaiResponses)) {
+        bail!("native Responses reasoning requires the original Responses provider provenance");
+    }
+    if native && history_alignment_allow_trailing_internal(messages, rich).is_none() {
+        bail!("native Responses history is not aligned; refusing a lossy text-only replay");
+    }
     if contains_unreplayable_reasoning(rich)
         && (requested_provider != ApiFormat::Openai || saved_provider != Some(ApiFormat::Openai))
     {
@@ -3080,6 +3093,7 @@ pub fn replay_history_for_provider(
                         // replay would silently lose it.
                         | ContentBlock::Thinking { .. }
                         | ContentBlock::RedactedThinking { .. }
+                        | ContentBlock::ResponsesReasoning(_)
                         | ContentBlock::Image(_)
                 )
             })
@@ -3093,6 +3107,159 @@ pub fn replay_history_for_provider(
         );
     }
     Ok(aligned)
+}
+
+#[cfg(test)]
+mod native_resume_contract_tests {
+    use super::*;
+
+    #[test]
+    fn native_resume_wire_history_keeps_state_outside_the_saved_prefix_ordered() {
+        let raw = serde_json::json!({"type":"reasoning","id":"rs-prefix","summary":[],"encrypted_content":"opaque-prefix-canary"});
+        let mut item = crate::api::ResponsesReasoningItem::received(&raw).unwrap();
+        let source = crate::api::ResponsesReasoningSource::new(&reqwest::Url::parse("http://127.0.0.1:9/v1/responses").unwrap(), "fixture").unwrap();
+        item.bind_received(&source).unwrap();
+        let mut session = Session::new(None);
+        let request = vec![
+            RichMessage { role:"system".into(), content:vec![ContentBlock::Text("new explicit system".into())], is_meta:None },
+            RichMessage::user("read"),
+            RichMessage { role:"assistant".into(), content:vec![ContentBlock::ToolUse(crate::tools::ToolCall { id:"prefix-call".into(),name:"Read".into(),input:serde_json::json!({}) })],is_meta:None },
+            RichMessage::tool_results([crate::tools::ToolResult::sent("prefix-call", "actual-read-marker", false)]),
+            RichMessage { role:"assistant".into(),content:vec![ContentBlock::Text("answer before native".into())],is_meta:None },
+            RichMessage { role:"assistant".into(),content:vec![ContentBlock::ResponsesReasoning(item)],is_meta:None },
+        ];
+        session.resumed_history_len = request.len() - 1;
+        let result = session.resume_wire_history(request.clone(), request.len());
+        assert_eq!(serde_json::json!(result), serde_json::json!(request));
+    }
+
+    #[test]
+    fn native_json_resume_preserves_unresolved_tool_state_and_rejects_other_providers() {
+        let raw = serde_json::json!({"type":"reasoning","id":"rs-resume","summary":[],"encrypted_content":"opaque-resume"});
+        let mut item = crate::api::ResponsesReasoningItem::received(&raw).unwrap();
+        let source = crate::api::ResponsesReasoningSource::new(&reqwest::Url::parse("http://127.0.0.1:9/v1/responses").unwrap(), "fixture").unwrap();
+        item.bind_received(&source).unwrap();
+        let mut session = Session::new(None);
+        session.messages = vec![Message::user("read")];
+        session.rich_history = vec![RichMessage::user("read"), RichMessage {role:"assistant".into(), content:vec![ContentBlock::ResponsesReasoning(item.clone()),ContentBlock::ToolUse(crate::tools::ToolCall {id:"pending-call".into(),name:"Read".into(),input:serde_json::json!({})})],is_meta:None}];
+        session.record_rich_provider(ApiFormat::OpenaiResponses);
+        let restored: Session = serde_json::from_slice(&serde_json::to_vec(&session).unwrap()).unwrap();
+        let resumed = deserialize_messages_for_resume(&restored.messages, &restored.rich_history);
+        assert!(resumed.rich_history.iter().flat_map(|message| &message.content).any(|block| matches!(block,ContentBlock::ResponsesReasoning(saved) if saved == &item)));
+        let paired = crate::tool_pairing::repair_history(&resumed.rich_history);
+        assert!(paired.iter().flat_map(|message| &message.content).any(|block| matches!(block,ContentBlock::ToolResult(result) if result.id == "pending-call")));
+        assert!(replay_history_for_provider(&resumed.messages,&resumed.rich_history,Some(ApiFormat::OpenaiResponses),ApiFormat::Anthropic).is_err());
+    }
+
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn native(seed: u64) -> ContentBlock {
+            let mut item = crate::api::ResponsesReasoningItem::received(&serde_json::json!({
+                "type":"reasoning",
+                "id":format!("rs-prefix-property-{seed}"),
+                "status":"completed",
+                "summary":[],
+                "encrypted_content":format!("opaque-prefix-fixture-{seed}"),
+                "future_field":{"keep":[2,0,1]}
+            }))
+            .unwrap();
+            let source = crate::api::ResponsesReasoningSource::new(
+                &reqwest::Url::parse("http://127.0.0.1:9/v1/responses").unwrap(),
+                "fixture",
+            )
+            .unwrap();
+            item.bind_received(&source).unwrap();
+            ContentBlock::ResponsesReasoning(item)
+        }
+
+        fn typed(history: &[RichMessage]) -> Vec<(String, Vec<ContentBlock>, Option<bool>)> {
+            history
+                .iter()
+                .map(|message| {
+                    (
+                        message.role.clone(),
+                        message.content.clone(),
+                        message.is_meta,
+                    )
+                })
+                .collect()
+        }
+
+        fn tool_sequence(seed: u64, turns: usize) -> Vec<RichMessage> {
+            let mut history = vec![RichMessage::user(format!("user-{seed}"))];
+            for index in 0..turns {
+                let id = format!("call-{seed}-{index}");
+                history.push(RichMessage {
+                    role:"assistant".into(),
+                    content:vec![ContentBlock::ToolUse(crate::tools::ToolCall {
+                        id:id.clone(),
+                        name:"Read".into(),
+                        input:serde_json::json!({"file_path":format!("fixture-{index}"),"present":null}),
+                    })],
+                    is_meta:None,
+                });
+                let mut result = crate::tools::ToolResult::sent(id,format!("result-{seed}-{index}"),index % 2 == 0);
+                result.data = Some(serde_json::json!({"ephemeral":seed,"index":index}));
+                history.push(RichMessage::tool_results([result]));
+                history.push(RichMessage {
+                    role:"assistant".into(),
+                    content:vec![ContentBlock::Text(format!("answer-{seed}-{index}"))],
+                    is_meta:Some(false),
+                });
+            }
+            history
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                cases: 128,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn native_anywhere_in_request_keeps_exact_order_for_every_resume_boundary(
+                seed in any::<u64>(),
+                turns in 1usize..6,
+                position in any::<usize>(),
+                append_after_prefix in any::<bool>(),
+            ) {
+                let mut request = tool_sequence(seed,turns);
+                let native_position = position % (request.len()+1);
+                request.insert(native_position,RichMessage {
+                    role:"assistant".into(),
+                    content:vec![native(seed)],
+                    is_meta:None,
+                });
+                let expected = typed(&request);
+                let mut saved = Session::new(None);
+                for recorded_prefix in (0..=request.len()+1).chain([usize::MAX]) {
+                    for prior_len in (0..=request.len()+1).chain([usize::MAX]) {
+                        saved.resumed_history_len = recorded_prefix;
+                        let wire = saved.resume_wire_history(request.clone(),prior_len);
+                        prop_assert_eq!(typed(&wire),expected.clone());
+                        prop_assert_eq!(serde_json::to_value(&wire).unwrap(),serde_json::to_value(&request).unwrap());
+                    }
+                }
+                let mut tail_request = tool_sequence(seed,turns);
+                let original_prefix = tail_request.len();
+                tail_request.push(RichMessage {
+                    role:"assistant".into(),
+                    content:vec![native(seed)],
+                    is_meta:None,
+                });
+                if append_after_prefix {
+                    tail_request.push(RichMessage::user("live followup outside saved prefix"));
+                }
+                saved.resumed_history_len = original_prefix;
+                let wire = saved.resume_wire_history(tail_request.clone(),original_prefix);
+                prop_assert_eq!(typed(&wire),typed(&tail_request));
+                prop_assert_eq!(serde_json::to_value(&wire).unwrap(),serde_json::to_value(&tail_request).unwrap());
+            }
+        }
+    }
 }
 
 /// How a resumed conversation ended, after the legacy deserialization filters.
@@ -3218,6 +3385,9 @@ fn filter_unresolved_tool_uses(history: Vec<RichMessage>) -> Vec<RichMessage> {
             if message.role != "assistant" {
                 return true;
             }
+            if message.content.iter().any(|block| matches!(block, ContentBlock::ResponsesReasoning(_))) {
+                return true;
+            }
             let ids: Vec<&String> = message
                 .content
                 .iter()
@@ -3240,13 +3410,16 @@ fn filter_unresolved_tool_uses(history: Vec<RichMessage>) -> Vec<RichMessage> {
 /// merge with and is always orphaned.
 fn filter_orphaned_thinking_only_messages(history: Vec<RichMessage>) -> Vec<RichMessage> {
     history
-        .into_iter()
-        .filter(|message| {
+        .iter()
+        .enumerate()
+        .filter(|(index, message)| {
             if message.role != "assistant" || message.content.is_empty() {
                 return true;
             }
             !message.content.iter().all(is_thinking_block)
+                || crate::query_helpers::is_anthropic_recovery_pair(message, history.get(index + 1))
         })
+        .map(|(_, message)| message.clone())
         .collect()
 }
 
@@ -3495,6 +3668,9 @@ pub fn strip_resume_only_reminders(history: &mut Vec<RichMessage>) -> usize {
 /// ids match, and without ids the conservative reading keeps distinct responses
 /// distinct.
 pub fn merge_assistant_siblings_for_resume(history: Vec<RichMessage>) -> Vec<RichMessage> {
+    if history.iter().any(|message| message.content.iter().any(|block| matches!(block, ContentBlock::ResponsesReasoning(_)))) {
+        return history;
+    }
     let mut out: Vec<RichMessage> = Vec::with_capacity(history.len());
     'turns: for message in history {
         if message.role == "assistant"
@@ -3780,6 +3956,7 @@ fn is_internal_trailing_entry(message: &RichMessage) -> bool {
                 | ContentBlock::Thinking { .. }
                 | ContentBlock::RedactedThinking { .. }
                 | ContentBlock::Reasoning(_) => true,
+                ContentBlock::ResponsesReasoning(_) => true,
                 _ => false,
             })
         }
@@ -3822,6 +3999,23 @@ fn is_local_command_display(message: &RichMessage) -> bool {
     ]
     .iter()
     .any(|prefix| text.starts_with(prefix))
+}
+
+/// Remove complete local-command display rows from a provider-only copy.
+/// A mixed user turn may contain a real tool result, image or instruction next
+/// to text, so the display prefix alone must never discard that turn.
+pub(crate) fn provider_history_without_local_commands(history: &[RichMessage]) -> Vec<RichMessage> {
+    history
+        .iter()
+        .filter(|message| {
+            !is_local_command_display(message)
+                || message
+                    .content
+                    .iter()
+                    .any(|block| !matches!(block, ContentBlock::Text(_)))
+        })
+        .cloned()
+        .collect()
 }
 
 fn contains_unreplayable_reasoning(rich: &[RichMessage]) -> bool {
@@ -3886,6 +4080,7 @@ fn history_alignment_inner(
                             | ContentBlock::Reasoning(_)
                             | ContentBlock::Thinking { .. }
                             | ContentBlock::RedactedThinking { .. }
+                            | ContentBlock::ResponsesReasoning(_)
                     ) || (entry.role == "user" && matches!(block, ContentBlock::Image(_)))
                 })
                 && (entry
@@ -3955,6 +4150,16 @@ fn history_alignment_inner(
             // internal to a visible turn. Never skip ordinary prose or images.
             if offsets.len() > 1
                 && pending_tool_ids.is_empty()
+                && entry.role == "assistant"
+                && !entry.content.is_empty()
+                && (entry.content.iter().all(|block| matches!(block, ContentBlock::ResponsesReasoning(_)))
+                    || crate::query_helpers::is_anthropic_recovery_pair(entry, rich.get(cursor + 1)))
+            {
+                cursor += 1;
+                continue;
+            }
+            if offsets.len() > 1
+                && pending_tool_ids.is_empty()
                 && entry.role == "user"
                 && !entry.content.is_empty()
                 && entry.content.iter().all(|block| {
@@ -3979,6 +4184,7 @@ fn history_alignment_inner(
                             | ContentBlock::Thinking { .. }
                             | ContentBlock::RedactedThinking { .. }
                             | ContentBlock::ToolUse(_)
+                            | ContentBlock::ResponsesReasoning(_)
                     )
                 })
             {
@@ -4043,7 +4249,12 @@ fn history_alignment_inner(
     if allow_trailing_internal
         && rich
             .get(cursor..)
-            .is_some_and(|rest| !rest.is_empty() && rest.iter().all(is_internal_trailing_entry))
+            .is_some_and(|rest| !rest.is_empty() && rest.iter().enumerate().all(|(index, entry)| {
+                is_internal_trailing_entry(entry)
+                    || (index > 0 && crate::query_helpers::is_anthropic_recovery_pair(
+                        &rest[index - 1], Some(entry),
+                    ))
+            }))
     {
         return Some(offsets);
     }
@@ -5099,7 +5310,9 @@ impl SessionStore {
         // session file into data loss. `persist` never removes the destination:
         // if the commit fails, the temp file is dropped and the original is
         // exactly where it was.
-        let parent = path
+        let destination = crate::fs_atomic::persist_destination(&path)
+            .with_context(|| format!("could not resolve session parent for {}", path.display()))?;
+        let parent = destination
             .parent()
             .with_context(|| format!("session file {} has no parent directory", path.display()))?;
         let bytes = serde_json::to_vec_pretty(&consistent).context("could not encode session")?;
@@ -5114,7 +5327,7 @@ impl SessionStore {
         // faked.) A brand-new session does get 0o600 rather than the old code's
         // `0o666 & !umask`; that is a deliberate tightening, matching what the
         // credentials path already does for a file holding conversation content.
-        if let Ok(metadata) = fs::metadata(&path) {
+        if let Ok(metadata) = fs::metadata(&destination) {
             temporary
                 .as_file()
                 .set_permissions(metadata.permissions())
@@ -5131,14 +5344,11 @@ impl SessionStore {
                 .write_all(&bytes)
                 .with_context(|| format!("could not write {}", temporary.path().display()))?;
         }
-        // Lenient, as this call site has always been: a filesystem that refuses
-        // an fsync must not turn a save that would otherwise succeed into an
-        // error. `doge_config.rs:268` is strict there because it is writing
-        // credentials; the commit's own atomicity comes from `persist` below,
-        // not from this call.
-        temporary.as_file().sync_all().ok();
+        temporary.as_file().sync_all().with_context(|| {
+            format!("could not flush session replacement for {}", path.display())
+        })?;
         temporary
-            .persist(&path)
+            .persist(&destination)
             .map_err(|error| error.error)
             .with_context(|| format!("could not commit session {}", path.display()))?;
         if let Err(error) = self.update_index_after_save(&consistent, &bytes, &path) {
@@ -5464,10 +5674,20 @@ impl SessionStore {
             entries,
         };
         let bytes = serde_json::to_vec_pretty(&index)?;
+        let target = self.index_path();
+        let destination = crate::fs_atomic::persist_destination(&target).with_context(|| {
+            format!(
+                "could not resolve session index parent for {}",
+                target.display()
+            )
+        })?;
+        let parent = destination
+            .parent()
+            .context("session index has no parent")?;
         let mut temporary = tempfile::Builder::new()
             .prefix(SESSION_INDEX_TEMP_PREFIX)
             .suffix(SESSION_INDEX_TEMP_SUFFIX)
-            .tempfile_in(&self.root)
+            .tempfile_in(parent)
             .with_context(|| {
                 format!(
                     "could not create a temporary index file in {}",
@@ -5478,10 +5698,9 @@ impl SessionStore {
             .write_all(&bytes)
             .with_context(|| format!("could not write {}", temporary.path().display()))?;
         temporary.as_file().sync_all().ok();
-        let target = self.index_path();
         let mut attempt = 0u32;
         loop {
-            match temporary.persist(&target) {
+            match temporary.persist(&destination) {
                 Ok(_) => break,
                 Err(error) if attempt < 8 && is_transient_index_commit(&error.error) => {
                     // Another reader or writer briefly holds the destination
@@ -6030,6 +6249,306 @@ pub(crate) fn legacy_directory_lock_error(locked: &Path) -> Option<anyhow::Error
         })
 }
 
+pub(crate) fn create_owned_lock_file(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const DELETE: u32 = 0x0001_0000;
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+        const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+        options
+            .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
+    }
+    options.open(path)
+}
+
+pub(crate) fn owned_lock_contention(error: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 303))
+}
+
+pub(crate) fn write_owned_lock_payload(
+    path: &Path,
+    file: &mut fs::File,
+    contents: &str,
+) -> std::io::Result<()> {
+    #[cfg(test)]
+    lock_file_test_hooks::run(path, lock_file_test_hooks::Stage::PayloadWrite, Some(file))?;
+    #[cfg(not(test))]
+    let _ = path;
+    file.write_all(contents.as_bytes())
+}
+
+#[cfg(test)]
+pub(crate) mod lock_file_test_hooks {
+    use super::*;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Stage {
+        ReclaimRemove,
+        PayloadWrite,
+    }
+
+    type Callback = Box<dyn FnOnce(Option<&fs::File>) -> std::io::Result<()>>;
+
+    thread_local! {
+        static HOOKS: RefCell<Vec<(PathBuf, Stage, Callback)>> = RefCell::new(Vec::new());
+    }
+
+    pub(crate) struct Guard {
+        path: PathBuf,
+        stage: Stage,
+    }
+
+    impl Guard {
+        pub(crate) fn install(path: PathBuf, stage: Stage, callback: Callback) -> Self {
+            HOOKS.with(|hooks| {
+                let mut hooks = hooks.borrow_mut();
+                assert!(
+                    !hooks
+                        .iter()
+                        .any(|(target, at, _)| target == &path && *at == stage)
+                );
+                hooks.push((path.clone(), stage, callback));
+            });
+            Self { path, stage }
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            HOOKS.with(|hooks| {
+                hooks
+                    .borrow_mut()
+                    .retain(|(target, at, _)| target != &self.path || *at != self.stage);
+            });
+        }
+    }
+
+    pub(crate) fn run(path: &Path, stage: Stage, file: Option<&fs::File>) -> std::io::Result<()> {
+        let callback = HOOKS.with(|hooks| {
+            let mut hooks = hooks.borrow_mut();
+            hooks
+                .iter()
+                .position(|(target, at, _)| target == path && *at == stage)
+                .map(|index| hooks.remove(index).2)
+        });
+        match callback {
+            Some(callback) => callback(file),
+            None => Ok(()),
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_owned_session_lock_tests {
+    use super::*;
+    use crate::session::lock_file_test_hooks::{Guard, Stage};
+    use std::sync::mpsc;
+
+    #[test]
+    fn session_stale_reclaim_cannot_remove_a_successor_after_its_final_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("session.json");
+        let locked = target.with_extension("json.lock");
+        assert_eq!(
+            crate::lifecycle::process_probe(u32::MAX - 1),
+            crate::lifecycle::ProcessPresence::Dead
+        );
+        fs::write(&locked, format!("{}\n", u32::MAX - 1)).unwrap();
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let (resume_tx, resume_rx) = mpsc::sync_channel(1);
+        let contender_path = locked.clone();
+        let contender_target = target.clone();
+        let contender = thread::spawn(move || {
+            let _hook = Guard::install(
+                contender_path.clone(),
+                Stage::ReclaimRemove,
+                Box::new(move |_| {
+                    ready_tx.send(()).unwrap();
+                    resume_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    Ok(())
+                }),
+            );
+            SessionFileLock::acquire_lock_file_within(
+                contender_path,
+                &contender_target,
+                Duration::from_millis(30),
+            )
+        });
+        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let owner = SessionFileLock::acquire(&target).unwrap();
+        let payload = fs::read(&locked).unwrap();
+        resume_tx.send(()).unwrap();
+        let contended = contender.join().unwrap();
+        assert!(
+            contended.is_err(),
+            "a stale reclaimer acquired beside the new owner"
+        );
+        assert_eq!(fs::read(&locked).unwrap(), payload);
+        drop(owner);
+        assert!(!locked.exists());
+        let successor = SessionFileLock::acquire(&target).unwrap();
+        drop(successor);
+        assert!(!locked.exists());
+    }
+
+    #[test]
+    fn session_live_guard_denies_replacement_and_releases_only_its_owned_object() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("session.json");
+        let locked = target.with_extension("json.lock");
+        let moved = directory.path().join("moved.lock");
+        let owner = SessionFileLock::acquire(&target).unwrap();
+        let payload = fs::read(&locked).unwrap();
+        if fs::remove_file(&locked).is_ok() {
+            let successor = SessionFileLock::acquire(&target).unwrap();
+            let successor_payload = fs::read(&locked).unwrap();
+            drop(owner);
+            assert_eq!(fs::read(&locked).unwrap(), successor_payload);
+            drop(successor);
+            panic!("a live session lock pathname was removable");
+        }
+        assert!(fs::write(&locked, b"replacement").is_err());
+        assert!(
+            fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&locked)
+                .is_err()
+        );
+        assert!(fs::rename(&locked, &moved).is_err());
+        assert!(create_owned_lock_file(&locked).is_err());
+        assert_eq!(fs::read(&locked).unwrap(), payload);
+        drop(owner);
+        let successor = SessionFileLock::acquire(&target).unwrap();
+        drop(successor);
+        assert!(!locked.exists());
+    }
+
+    #[test]
+    fn session_payload_write_failure_closes_the_owned_lock_and_allows_a_successor() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("session.json");
+        let locked = target.with_extension("json.lock");
+        let _hook = Guard::install(
+            locked.clone(),
+            Stage::PayloadWrite,
+            Box::new(|file| {
+                let mut file = file.expect("the acquired object must stay open");
+                file.write_all(b"partial")?;
+                Err(std::io::Error::other("injected payload write failure"))
+            }),
+        );
+        let error = SessionFileLock::acquire(&target)
+            .err()
+            .expect("the injected write failure must propagate");
+        assert!(format!("{error:#}").contains("injected payload write failure"));
+        assert!(!locked.exists(), "an owned failed-create object leaked");
+        let successor = SessionFileLock::acquire(&target).unwrap();
+        drop(successor);
+        assert!(!locked.exists());
+    }
+
+    #[test]
+    fn session_owned_empty_payload_remains_protected_past_the_stale_grace() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("session.json");
+        let locked = target.with_extension("json.lock");
+        let observed_path = locked.clone();
+        let _hook = Guard::install(
+            locked.clone(),
+            Stage::PayloadWrite,
+            Box::new(move |file| {
+                file.unwrap()
+                    .set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1))?;
+                assert!(fs::read(&observed_path)?.is_empty());
+                assert!(matches!(
+                    handle_existing_lock(&observed_path).unwrap(),
+                    LockContention::Held
+                ));
+                assert!(create_owned_lock_file(&observed_path).is_err());
+                Ok(())
+            }),
+        );
+        let owner = SessionFileLock::acquire(&target).unwrap();
+        drop(owner);
+        assert!(!locked.exists());
+    }
+
+    #[test]
+    fn session_pending_delete_reader_preserves_open_error_then_allows_successor() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("session.json");
+        let locked = target.with_extension("json.lock");
+        let owner = SessionFileLock::acquire(&target).unwrap();
+        let reader = fs::File::open(&locked).unwrap();
+        drop(owner);
+        let error = SessionFileLock::acquire_lock_file_within(
+            locked.clone(),
+            &target,
+            Duration::from_millis(20),
+        )
+        .err()
+        .expect("a retained reader must not admit a new owner while deletion is pending");
+        assert!(matches!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .unwrap()
+                .raw_os_error(),
+            Some(5 | 32 | 303)
+        ));
+        drop(reader);
+        let successor = SessionFileLock::acquire(&target).unwrap();
+        drop(successor);
+        assert!(!locked.exists());
+    }
+
+    #[test]
+    fn owned_lock_contention_classifies_only_proven_windows_sharing_errors() {
+        for code in [5, 32, 303, 80, 2] {
+            assert_eq!(
+                owned_lock_contention(&std::io::Error::from_raw_os_error(code)),
+                matches!(code, 32 | 303)
+            );
+        }
+    }
+
+    #[test]
+    fn session_lock_failure_hooks_are_thread_and_path_scoped_and_reset_on_unwind() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("session.json");
+        let locked = target.with_extension("json.lock");
+        let unrelated = directory.path().join("unrelated.json");
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _hook = Guard::install(
+                locked.clone(),
+                Stage::PayloadWrite,
+                Box::new(|_| panic!("an unrelated acquire consumed the hook")),
+            );
+            let owner = SessionFileLock::acquire(&unrelated).unwrap();
+            drop(owner);
+            let foreign_target = target.clone();
+            thread::spawn(move || {
+                let owner = SessionFileLock::acquire(&foreign_target).unwrap();
+                drop(owner);
+            })
+            .join()
+            .unwrap();
+            panic!("reset fixture");
+        }));
+        assert!(unwind.is_err());
+        let owner = SessionFileLock::acquire(&target).unwrap();
+        drop(owner);
+        assert!(!locked.exists());
+    }
+}
+
 pub(crate) fn handle_existing_lock(locked: &Path) -> Result<LockContention> {
     // A legacy `proper-lockfile` lock is a *directory* named `<target>.lock`
     // (`node_modules/proper-lockfile/lib/lockfile.js:26-29`, and see the
@@ -6059,11 +6578,14 @@ pub(crate) fn handle_existing_lock(locked: &Path) -> Result<LockContention> {
     if fs::read_to_string(locked).ok() != contents {
         return Ok(LockContention::Held);
     }
+    #[cfg(test)]
+    lock_file_test_hooks::run(locked, lock_file_test_hooks::Stage::ReclaimRemove, None)?;
     match fs::remove_file(locked) {
         Ok(()) => Ok(LockContention::Reclaimed),
         Err(remove_error) if remove_error.kind() == std::io::ErrorKind::NotFound => {
             Ok(LockContention::Held)
         }
+        Err(remove_error) if owned_lock_contention(&remove_error) => Ok(LockContention::Held),
         Err(remove_error) => Err(remove_error)
             .with_context(|| format!("could not reclaim stale lock {}", locked.display())),
     }
@@ -6098,7 +6620,11 @@ pub(crate) fn handle_existing_lock(locked: &Path) -> Result<LockContention> {
 /// `CLAUDE.md`). Pointing `CLAUDE_CONFIG_DIR` at the other implementation's
 /// directory is the only way to hit it.
 struct SessionFileLock {
+    #[cfg(windows)]
+    _file: fs::File,
+    #[cfg(not(windows))]
     path: PathBuf,
+    #[cfg(not(windows))]
     contents: String,
 }
 
@@ -6110,6 +6636,10 @@ impl SessionFileLock {
     /// Acquire `lock`, using `target` only for the error text. The index uses
     /// this form: its lock is a sibling file of the index, not a session JSON.
     fn acquire_lock_file(lock: PathBuf, target: &Path) -> Result<Self> {
+        Self::acquire_lock_file_within(lock, target, SESSION_LOCK_BUDGET)
+    }
+
+    fn acquire_lock_file_within(lock: PathBuf, target: &Path, budget: Duration) -> Result<Self> {
         let payload = FileLockPayload::current();
         let bytes = payload.encode();
         let start = Instant::now();
@@ -6123,13 +6653,9 @@ impl SessionFileLock {
         // role `RegistryLock`'s fixed 100 iterations play (`lifecycle.rs:988`).
         let mut reclaims = 0;
         loop {
-            match fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&lock)
-            {
+            match create_owned_lock_file(&lock) {
                 Ok(mut file) => {
-                    file.write_all(bytes.as_bytes()).with_context(|| {
+                    write_owned_lock_payload(&lock, &mut file, &bytes).with_context(|| {
                         format!("could not record the lock holder in {}", lock.display())
                     })?;
                     // The holder's identity is what makes a later reclaim
@@ -6137,7 +6663,11 @@ impl SessionFileLock {
                     // critical section depends on it.
                     file.sync_all().ok();
                     return Ok(Self {
+                        #[cfg(windows)]
+                        _file: file,
+                        #[cfg(not(windows))]
                         path: lock,
+                        #[cfg(not(windows))]
                         contents: bytes,
                     });
                 }
@@ -6156,12 +6686,28 @@ impl SessionFileLock {
                             thread::sleep(Duration::from_millis(1));
                         }
                         LockContention::Held => {
-                            if start.elapsed() >= SESSION_LOCK_BUDGET {
+                            if start.elapsed() >= budget {
                                 bail!("{} is locked by another writer", target.display());
                             }
-                            thread::sleep(Duration::from_millis(20));
+                            thread::sleep(
+                                budget
+                                    .saturating_sub(start.elapsed())
+                                    .min(Duration::from_millis(20)),
+                            );
                         }
                     }
+                }
+                Err(error) if owned_lock_contention(&error) => {
+                    if start.elapsed() >= budget {
+                        return Err(error).with_context(|| {
+                            format!("{} is locked by another writer", target.display())
+                        });
+                    }
+                    thread::sleep(
+                        budget
+                            .saturating_sub(start.elapsed())
+                            .min(Duration::from_millis(20)),
+                    );
                 }
                 Err(error) => {
                     if let Some(legacy) = legacy_directory_lock_error(&lock) {
@@ -6175,6 +6721,7 @@ impl SessionFileLock {
     }
 }
 
+#[cfg(not(windows))]
 impl Drop for SessionFileLock {
     fn drop(&mut self) {
         // Only unlink the exact lock this guard created. If the file was
@@ -6268,6 +6815,7 @@ mod lock_tests {
     /// reclaimed and re-created while this guard held it belongs to the new
     /// writer, and dropping the old guard must leave it in place.
     #[test]
+    #[cfg(not(windows))]
     fn a_lock_guard_never_removes_a_replacements_lock() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("owned.json");
@@ -14006,5 +14554,74 @@ mod p4c_resume_tests {
         assert_eq!(rest, expected, "{line}");
         assert!(!line.contains("\"uuid\""), "{line}");
         assert!(!line.contains("\"parentUuid\""), "{line}");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_long_path_tests {
+    use super::*;
+
+    #[test]
+    fn long_parent_session_and_index_save_update_and_reload() {
+        let (_scratch, parent) = crate::fs_atomic::long_windows_test_parent();
+        let store = SessionStore::new_with_legacy_home(&parent, None).unwrap();
+        let mut session = store.create(None);
+        session.id = "long-path-session".into();
+        session.messages.push(Message::user("first"));
+        store.save(&session).unwrap();
+        session.messages.push(Message::assistant("second".into()));
+        session.touch();
+        store.save(&session).unwrap();
+        let loaded = store.load(&session.id).unwrap();
+        assert_eq!(
+            serde_json::to_value(&loaded.messages).unwrap(),
+            serde_json::to_value(&session.messages).unwrap()
+        );
+        let index: Value = serde_json::from_slice(&fs::read(store.index_path()).unwrap()).unwrap();
+        assert!(
+            index["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["id"] == session.id)
+        );
+        assert!(
+            store
+                .list()
+                .unwrap()
+                .iter()
+                .any(|entry| entry.id == session.id)
+        );
+        assert!(!store.root().read_dir().unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|suffix| suffix == "tmp")
+        }));
+    }
+
+    #[test]
+    fn long_parent_failed_session_commit_preserves_old_and_releases_own_lock() {
+        let (_scratch, parent) = crate::fs_atomic::long_windows_test_parent();
+        let store = SessionStore::new_with_legacy_home(&parent, None).unwrap();
+        let mut session = store.create(None);
+        session.id = "long-path-protected".into();
+        session.messages.push(Message::user("old"));
+        store.save(&session).unwrap();
+        let target = store.path_for(&session.id);
+        let old = fs::read(&target).unwrap();
+        let permissions = fs::metadata(&target).unwrap().permissions();
+        let mut readonly = permissions.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&target, readonly).unwrap();
+        session.messages.push(Message::user("new"));
+        session.touch();
+        let outcome = store.save(&session);
+        fs::set_permissions(&target, permissions).unwrap();
+        assert!(outcome.is_err());
+        assert_eq!(fs::read(&target).unwrap(), old);
+        assert!(!target.with_extension("json.lock").exists());
+        store.save(&session).unwrap();
     }
 }

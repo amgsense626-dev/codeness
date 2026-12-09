@@ -621,6 +621,11 @@ pub fn messages_from_rich(history: &[crate::api::RichMessage]) -> Vec<BreakdownM
                             "text": text
                         })))
                     }
+                    crate::api::ContentBlock::ResponsesReasoning(item) => {
+                        Some(BreakdownBlock::Other(serde_json::json!({
+                            "type":"text", "text":item.summary_text()
+                        })))
+                    }
                     crate::api::ContentBlock::Thinking {
                         thinking,
                         signature,

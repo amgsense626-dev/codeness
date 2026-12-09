@@ -61,10 +61,40 @@ impl Call {
         &self,
         width: u16,
         theme: &Theme,
+        level: i8,
+        failed: Option<bool>,
+    ) -> Vec<Line<'static>> {
+        self.rows_in_room(usize::from(width), theme, level, failed)
+    }
+
+    /// Preserve the existing two-line argument preview independently of the
+    /// viewport. Unlike an unbounded room, its natural width does not create a
+    /// terminal-sized run of padding before the status chip.
+    pub(in crate::tty) fn session_rows(
+        &self,
+        theme: &Theme,
+        level: i8,
+        failed: Option<bool>,
+    ) -> Vec<Line<'static>> {
+        let argument = self.argument.split('\n').map(band_width).max().unwrap_or(0);
+        let status = design::tool_status(theme, failed.map(|failed| !failed))
+            .map_or(0, |(text, _)| band_width(&text).saturating_add(2));
+        let room = band_width(TranscriptKind::ToolUse.marker())
+            .saturating_add(band_width(&self.name))
+            .saturating_add(argument)
+            .saturating_add(2)
+            .saturating_add(status)
+            .max(56);
+        self.rows_in_room(room, theme, level, failed)
+    }
+
+    fn rows_in_room(
+        &self,
+        room: usize,
+        theme: &Theme,
         _level: i8,
         failed: Option<bool>,
     ) -> Vec<Line<'static>> {
-        let room = usize::from(width);
         let marker = TranscriptKind::ToolUse.marker_for_width(room);
         let status = if room >= 56 {
             design::tool_status(theme, failed.map(|failed| !failed))
@@ -160,6 +190,21 @@ pub(in crate::tty) fn result_rows(
     into_lines(result_copy_rows(entry, width, theme, expanded))
 }
 
+/// Keep the existing result preview's source-line limit, but leave viewport
+/// wrapping and clipping to the session renderer.
+pub(in crate::tty) fn session_result_rows(
+    entry: &TranscriptEntry,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    into_lines(result_copy_rows_with_layout(
+        entry,
+        usize::MAX,
+        theme,
+        false,
+        true,
+    ))
+}
+
 pub(in crate::tty) fn result_copy_rows(
     entry: &TranscriptEntry,
     width: u16,
@@ -167,6 +212,16 @@ pub(in crate::tty) fn result_copy_rows(
     expanded: bool,
 ) -> Vec<MessageRow> {
     let room = usize::from(width.max(1));
+    result_copy_rows_with_layout(entry, room, theme, expanded, false)
+}
+
+fn result_copy_rows_with_layout(
+    entry: &TranscriptEntry,
+    room: usize,
+    theme: &Theme,
+    expanded: bool,
+    logical: bool,
+) -> Vec<MessageRow> {
     let dim = theme.style("inactive").unwrap_or_default();
     let body = if entry.error {
         entry.body_style(theme)
@@ -178,6 +233,7 @@ pub(in crate::tty) fn result_copy_rows(
         return Vec::new();
     }
     let mut rows = MessageRows::new(room, TranscriptKind::ToolResult.marker_for_width(room), dim);
+    rows.logical = logical;
     if let Some(file) = &entry.created_file {
         let count = file.content.lines().count();
         let digits = count
@@ -218,7 +274,7 @@ pub(in crate::tty) fn result_copy_rows(
             });
             let available = rows.body_room - if numbered { digits + 1 } else { 0 };
             let clipped;
-            let text = if expanded {
+            let text = if expanded || logical {
                 line
             } else {
                 clipped = truncate_to_width(line, available);
@@ -247,7 +303,7 @@ pub(in crate::tty) fn result_copy_rows(
                 hidden += 1;
                 continue;
             }
-            let text = if expanded {
+            let text = if expanded || logical {
                 line.to_owned()
             } else {
                 truncate_to_width(line, rows.body_room * 2)
@@ -272,6 +328,85 @@ pub(in crate::tty) fn result_copy_rows(
 mod tests {
     use super::*;
     use crate::tty::{copy_layout::RowBreak, selection, ui};
+
+    #[test]
+    fn session_call_rows_keep_unicode_preview_and_natural_status_padding() {
+        let theme = Theme::from_name("dark");
+        let call = Call::new(&TranscriptEntry::tool_call(
+            "PowerShell",
+            &serde_json::json!({"command": "中文 e\u{301} 👩‍💻\n第二行 😀"}),
+        ));
+        let rows = call.session_rows(&theme, 3, Some(false));
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows[0]
+                .to_string()
+                .starts_with("Tool: PowerShell(中文 e\u{301} 👩‍💻")
+        );
+        assert!(rows[0].to_string().ends_with("✓ done"));
+        assert!(rows[1].to_string().ends_with("第二行 😀)"));
+        assert!(rows.iter().all(|row| row.width() < 100));
+        assert_ne!(rows, call.rows(1, &theme, 3, Some(false)));
+        assert!(rows[0].spans[1].style.add_modifier.contains(Modifier::BOLD));
+
+        // Name width is also source-derived, without passing through u16.
+        let name = "Tool".repeat(17_000);
+        let call = Call {
+            name: name.clone(),
+            argument: "中文😀".to_owned(),
+        };
+        let rows = call.session_rows(&theme, 0, Some(false));
+        assert!(
+            rows[0]
+                .to_string()
+                .starts_with(&format!("Tool: {name}(中文😀)"))
+        );
+        assert!(rows[0].width() > usize::from(u16::MAX));
+        assert!(rows[0].to_string().ends_with("✓ done"));
+    }
+
+    #[test]
+    fn session_result_rows_preserve_long_unicode_lines_and_existing_preview_limit() {
+        let theme = Theme::from_name("dark");
+        let head = format!("{} 中文 e\u{301} 👩‍💻", "x".repeat(70_000));
+        let source = std::iter::once(head.clone())
+            .chain((1..=12).map(|index| format!("line {index}")))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let entry = TranscriptEntry::tool_result(source);
+        let rows = session_result_rows(&entry, &theme);
+        assert_eq!(rows.len(), PREVIEW_LINES + 1);
+        assert_eq!(rows[0].to_string(), format!("  ⎿  {head}"));
+        assert!(rows[0].width() > usize::from(u16::MAX));
+        assert_eq!(rows[9].to_string(), "     line 9");
+        assert!(
+            rows[10]
+                .to_string()
+                .contains("… +3 lines (ctrl+o, ctrl+e to expand)")
+        );
+        assert_ne!(rows, result_rows(&entry, 1, &theme, false));
+    }
+
+    #[test]
+    fn session_created_file_rows_keep_unicode_source_and_numbered_preview() {
+        let theme = Theme::from_name("dark");
+        let source = "中文 e\u{301} 👩‍💻";
+        let content = std::iter::repeat_n(source, 12)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut entry = TranscriptEntry::tool_result("File created successfully");
+        entry.created_file = Some(CreatedFile::new("目录/😀.txt", &content));
+        let rows = session_result_rows(&entry, &theme);
+        assert_eq!(rows.len(), 12);
+        assert_eq!(rows[0].to_string(), "  ⎿  Wrote 12 lines to 目录/😀.txt");
+        assert!(rows[1].to_string().ends_with(&format!(" 1 {source}")));
+        assert!(rows[10].to_string().ends_with(&format!("10 {source}")));
+        assert!(
+            rows[11]
+                .to_string()
+                .contains("… +2 lines (ctrl+o to expand)")
+        );
+    }
 
     #[test]
     fn powershell_calls_use_two_lines_and_only_completed_calls_use_result_colours() {

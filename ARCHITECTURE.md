@@ -8,8 +8,10 @@ The checked-in executable is Windows-only: `Cargo.toml` declares a single
 `codeness` binary at `rust/main.rs`, and that file emits a compile error on any
 other target. The old `src/` tree is reference material, not a second runtime:
 the npm legacy entry point is historical and `src/bootstrap-entry.ts` is absent.
-The Rust crate has no library target, so module examples in this document are
-internal (`crate::...`) and local rustdoc is built with `cargo doc`.
+The companion library in `rust/lib.rs` exposes leaf modules and the provider
+error parsers used by live retries, property tests, and benchmarks. Most core
+orchestration still belongs to the binary; `tools` and `permissions` remain
+coupled. Local rustdoc is built with `cargo doc`.
 
 ## System Architecture
 
@@ -82,6 +84,68 @@ URL variables, and credential sources each have their own documented rung.
 - OpenAI-compatible endpoints (Chat Completions and Responses)
 - Gemini-compatible requests
 - Bedrock and Vertex Anthropic wire variants
+
+**Native Responses state.** Main Responses requests use full-history,
+stateless replay: `store:false` and `include:["reasoning.encrypted_content"]`.
+Extra-body options cannot replace the managed `input`, enable server storage,
+or introduce `previous_response_id`. A typed opaque reasoning item retains the
+complete provider object, including unknown fields, and binds it to the actual
+endpoint and effective wire model. Resuming on a different route is refused
+before dispatch; summary text is not a substitute for replay state.
+
+Completed or tool-bearing native reasoning must carry nonempty encrypted state
+before tool execution. Explicit SSE terminal output must reconcile with the
+streamed item identities and completed fields, not leave omitted tool calls
+behind. Rust-native JSON, main JSONL and private sidechain storage preserve
+native items; public SDK messages, child-output mirrors, compact projections
+and diagnostics use separate redacted/summary projections. A deployment that
+does not implement this stateless contract receives an explicit error rather
+than a hostname-selected lossy fallback. These are protocol contracts, not a
+claim of measured same-model answer-quality improvement or remote conformance.
+
+Main text-only and image turns share the rich-history transport, even without
+tools. The provider turn must complete successfully before its text/history is
+committed; provenance checks and usage accounting do not depend on the presence
+of an image. Auxiliary text-only helpers retain their existing transport.
+
+A streaming request whose response declares `application/json` or an
+application `+json` media type consumes that first JSON body directly. It is not
+an empty SSE attempt and must not trigger a duplicate fallback request. JSON
+and SSE Responses turns share canonical output-index ordering and the same
+native-state validation before completed tool calls are emitted.
+
+Native JSONL mirrors retain legacy-compatible user entry envelopes while
+recording system messages with an explicit `codenessRole:"system"` marker and
+supported `codenessApiFormat`. Import validates that this marker belongs to a
+nonempty text-only user entry, then restores both history tracks as system.
+Untagged old user entries are never promoted by matching their text to a prompt.
+An ambiguous old native transcript can still be refused by strict alignment;
+the marker is not a heuristic repair for historical files.
+
+Explicit system-prompt replacement prepares the caller's flat history,
+registry rich history and optional Session tracks together. A loaded Session
+is the source of truth, not a stale registry from the previous chat; the caller
+must still match its complete saved flat history. Only text-only system rows
+may be replaced. Existing native checked replay remains strict, and non-system
+tool/media/signed/native state must survive exactly and in order. Existing
+pure-text reconciliation and the narrowly bound Openai unsigned-reasoning-only
+fallback retain their prior compatibility. Cancellation is checked again after
+preparation, before history assignments. This is not an all-registry rollback:
+the pre-existing restored-state and skill-invalidation side effects remain.
+
+**Owned right-click input.** Local Windows idle/busy text composers convert only
+their already-read, unmodified right-button-down event into the existing
+editable Paste path. The conversion requires successfully enabled/flushed mouse
+capture, enabled clicks, application/composer focus, an active owner and no
+modal; it reads clipboard text once and never synthesizes Submit or consumes a
+following Enter. Nonempty `SSH_CONNECTION`, `SSH_CLIENT` or `SSH_TTY` disables
+local clipboard paths. A shared focus-event latch survives surface handoffs;
+it is not an independent operating-system foreground-window identity check.
+Modal admission joins an existing busy reader even after its running flag has
+cleared, while restart intent still follows the prior running state. Terminal
+hosts that turn right-click into key records instead of delivering mouse input
+still require their separate native/bracketed-paste handling; legacy ambiguous
+records are not made distinguishable by this mouse-provenance path.
 
 **OAuth refresh single-flight.** `auth::refresh_stored_oauth` layers an
 in-process refresh mutex keyed by config directory over a cross-process

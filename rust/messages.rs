@@ -574,7 +574,9 @@ pub fn to_sdk_messages(
             Some("user") => {
                 let mut map = Map::new();
                 map.insert("type".into(), json!("user"));
-                insert_present(&mut map, "message", message.get("message"));
+                if let Some(inner) = message.get("message") {
+                    map.insert("message".into(), crate::api::responses_reasoning::public_message_value(inner));
+                }
                 map.insert("session_id".into(), json!(session_id));
                 map.insert("parent_tool_use_id".into(), Value::Null);
                 insert_present(&mut map, "uuid", message.get("uuid"));
@@ -660,6 +662,8 @@ fn normalize_assistant_message_for_sdk(message: &Value, plan: Option<&str>) -> V
     let Some(inner) = message.get("message") else {
         return Value::Null;
     };
+    let public_inner = crate::api::responses_reasoning::public_message_value(inner);
+    let inner = &public_inner;
     let Some(content) = inner.get("content").and_then(Value::as_array) else {
         return inner.clone();
     };
@@ -687,6 +691,25 @@ fn normalize_assistant_message_for_sdk(message: &Value, plan: Option<&str>) -> V
     let mut inner = inner.as_object().cloned().unwrap_or_default();
     inner.insert("content".into(), Value::Array(normalized));
     Value::Object(inner)
+}
+
+#[cfg(test)]
+mod native_sdk_projection_tests {
+    use super::*;
+
+    #[test]
+    fn native_storage_envelopes_cannot_escape_to_public_sdk_messages() {
+        let raw = json!({"type":"reasoning","id":"rs-sdk","summary":[{"type":"summary_text","text":"safe summary"}],"encrypted_content":"opaque-sdk-canary"});
+        let item = crate::api::ResponsesReasoningItem::received(&raw).unwrap();
+        let message = json!({"message":{"role":"assistant","content":[item.storage_value()]}});
+        let public = normalize_assistant_message_for_sdk(&message, None).to_string();
+        assert!(public.contains("safe summary"));
+        for forbidden in ["opaque-sdk-canary", "encrypted_content", "endpoint_sha256", "codeness_responses_reasoning"] {
+            assert!(!public.contains(forbidden), "{forbidden}");
+        }
+        let malformed = json!({"message":{"role":"assistant","content":[{"type":"codeness_responses_reasoning","payload":{"untrusted":"opaque-sdk-canary"}}]}});
+        assert!(!normalize_assistant_message_for_sdk(&malformed, None).to_string().contains("opaque-sdk-canary"));
+    }
 }
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)

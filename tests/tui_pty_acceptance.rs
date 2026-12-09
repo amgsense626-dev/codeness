@@ -1695,6 +1695,74 @@ struct ResizeCapture {
     sizes: Vec<(usize, PtySize)>,
 }
 
+// Wide reading views put the range after the conversation title; compact views
+// start with the range itself. Parse that one header, never a body occurrence.
+fn transcript_range(row: &str) -> Option<(usize, usize, usize)> {
+    let row = row.trim_start();
+    let row = if let Some(titled) = row.strip_prefix("Conversation") {
+        titled.trim_start().strip_prefix('·')?.trim_start()
+    } else {
+        row
+    };
+    let range = row.strip_prefix("rows ")?;
+    let range = range.strip_suffix(" (all)").unwrap_or(range);
+    let (bounds, total) = range.split_once(" of ").or_else(|| range.split_once('/'))?;
+    let (from, to) = bounds.split_once('-')?;
+    Some((from.parse().ok()?, to.parse().ok()?, total.parse().ok()?))
+}
+
+fn compact_footer_context<'a>(row: &'a str, identity: &str) -> Option<(&'a str, &'a str)> {
+    // The complete request group is right-aligned, with exactly two spaces
+    // between capacity and identity. Permission/status text may precede it.
+    let context = row.trim_end().strip_suffix(&format!("  {identity}"))?;
+    let (leading, capacity) = context.rsplit_once(' ')?;
+    let (status, percentage) = leading.rsplit_once(' ').unwrap_or(("", leading));
+    let percent = percentage.strip_suffix('%')?;
+    if (percent != "—" && percent.parse::<u64>().is_err())
+        || capacity.is_empty()
+        || (!status.trim().is_empty() && !status.ends_with(' '))
+    {
+        return None;
+    }
+    Some((percentage, capacity))
+}
+
+fn compact_fixture_usage_footer(row: &str) -> bool {
+    compact_footer_context(row, "claude-opus-5 32k tokens")
+        .is_some_and(|(_, capacity)| capacity == "~200k")
+}
+
+#[test]
+fn compact_usage_fixture_matches_the_right_group_and_rejects_old_or_partial_footers() {
+    for percent in ["—", "0", "1", "100"] {
+        for left in [
+            "  ",
+            "  Ready · ? for shortcuts          ",
+            "  ⏵⏵ bypass permissions on (shift+tab to cycle)  ",
+        ] {
+            assert!(compact_fixture_usage_footer(&format!(
+                "{left}{percent}% ~200k  claude-opus-5 32k tokens"
+            )));
+        }
+    }
+    for obsolete in [
+        "claude-opus-5 32k tokens · —% ~200k",
+        "上下文 —% ~200k                  claude-opus-5 32k tokens",
+        "上下文 —% ~200k  claude-opus-5 32k tokens",
+        "—% ~200k                  claude-opus-5 32k tokens",
+        "—% ~200k claude-opus-5 32k tokens",
+        "—% ~200k  claude-opus-5 64k tokens",
+        "—% ~200k  another-model 32k tokens",
+        "—% 128k  claude-opus-5 32k tokens",
+        "not-a-percent% ~200k  claude-opus-5 32k tokens",
+        "Ready · ? for shortcuts —% ~200k  claude-opus-5 32k tokens",
+        "—% ~200k",
+        "claude-opus-5 32k tokens",
+    ] {
+        assert!(!compact_fixture_usage_footer(obsolete), "{obsolete}");
+    }
+}
+
 impl ResizeCapture {
     fn new(initial: PtySize) -> Self {
         Self {
@@ -2745,7 +2813,8 @@ fn transcript_v_handoff_reaches_a_recorder_editor_through_the_pty() {
         concat!(
             "@echo off\r\n",
             "type \"%~1\" > \"%~dp0editor-content.txt\" || exit /b 1\r\n",
-            "> \"%~dp0editor-arg.txt\" echo %~1\r\n",
+            "> \"%~dp0editor-arg.txt\" echo %~1 || exit /b 1\r\n",
+            "> \"%~dp0editor-done.txt\" echo done\r\n",
         ),
     )
     .expect("recorder script written");
@@ -2789,15 +2858,19 @@ fn transcript_v_handoff_reaches_a_recorder_editor_through_the_pty() {
         .write_input(b"v")
         .expect("hand the transcript to EDITOR");
     let arg_path = cwd.join("editor-arg.txt");
+    let done_path = cwd.join("editor-done.txt");
+    // A redirection creates the argument file before echo writes it. Wait
+    // for the following command so killing the PTY cannot truncate that write.
     let handoff = pump_until(&mut session, &mut relay, Duration::from_secs(30), |_| {
-        arg_path.exists()
+        done_path.exists()
     });
     if !handoff {
         let exit = session.try_wait().ok().flatten();
         panic!(
             "the v handoff never reached the recorder editor; exit={exit:?} \
-             arg_exists={} relayed={} relayed_text={}",
+             arg_exists={} done_exists={} relayed={} relayed_text={}",
             arg_path.exists(),
+            done_path.exists(),
             sample(&relay),
             screen_text(&relay)
         );
@@ -2988,8 +3061,13 @@ fn plan_open_handoff_records_the_seeded_plan_path_through_the_pty() {
     let editor_marker = cwd.join("w7c-editor-launched.txt");
     let record_path = cwd.join("plan-open-record.txt");
     let record_arg = record_path.to_string_lossy().into_owned();
+    let plan_arg = plan_path.to_string_lossy().into_owned();
+    let columns = u16::try_from(plan_arg.chars().map(char_width).sum::<usize>() + 12)
+        .expect("the seeded plan path fits the pseudo-console dimensions")
+        .max(120);
 
-    let mut session = spawn_tui(
+    let mut session = spawn_tui_at(
+        &cwd,
         &cwd,
         &config,
         &["--resume", session_id],
@@ -2998,6 +3076,7 @@ fn plan_open_handoff_records_the_seeded_plan_path_through_the_pty() {
             ("EDITOR", "w7c-editor.cmd"),
             ("VISUAL", "w7c-editor.cmd"),
         ],
+        PtySize::new(columns, 30).unwrap(),
     );
     let mut relay = Vec::new();
     let ready = pump_until(&mut session, &mut relay, Duration::from_secs(30), |bytes| {
@@ -3024,7 +3103,6 @@ fn plan_open_handoff_records_the_seeded_plan_path_through_the_pty() {
     session
         .write_input(b"/plan\r")
         .expect("display the current plan");
-    let plan_arg = plan_path.to_string_lossy().into_owned();
     assert!(
         pump_until(&mut session, &mut relay, Duration::from_secs(30), |bytes| {
             let text = screen_text(bytes);
@@ -4958,8 +5036,7 @@ fn session_find_starts_at_viewport_wraps_between_soft_wrapped_hits_and_preserves
         &mut session,
         "Esc cancels editing without leaving transcript",
         |v| {
-            v.lines()
-                .any(|r| r.trim_start().starts_with("rows ") && r.contains(" of "))
+            v.lines().any(|r| transcript_range(r).is_some())
                 && !footer(v, "qv85")
                 && !composer_row(v, '❯', DRAFT)
         },
@@ -5033,14 +5110,8 @@ fn reading_view_keys_neither_edit_nor_submit_the_hidden_composer_draft() {
     let compact = |v: &str| v.contains(ANSWER) && v.contains("to show all");
     let bottom = capture.wait(&mut session, "compact transcript", compact);
     let first_row = |view: &str| -> Option<usize> {
-        view.lines().find_map(|row| {
-            row.trim_start()
-                .strip_prefix("rows ")?
-                .split_once('-')?
-                .0
-                .parse()
-                .ok()
-        })
+        view.lines()
+            .find_map(|row| transcript_range(row).map(|r| r.0))
     };
     let last_page = first_row(&bottom).expect("transcript range");
     assert!(last_page > 1, "{bottom}");
@@ -5405,7 +5476,11 @@ fn live_and_frozen_fenced_code_keep_markdown_context_after_tail_eviction() {
         .collect::<String>();
     assert!(filler.len() > 8192);
     let growth = format!(
-        "{filler}\n    a = 1\n    b = 2\n    c = 3\n    d = 4\n{HELD}\n    pass  # tail\n{CODE}"
+        "{filler}\n    a = 1\n    b = 2\n    c = 3\n    d = 4\n{HELD}{}\n    pass  # tail\n{CODE}",
+        // Keep the frozen marker above the live tail's current row budget.
+        (0..8)
+            .map(|n| format!("\n    gap_{n} = {n}"))
+            .collect::<String>()
     );
     let expected = format!("{EARLY}{growth}{CLOSE}{FINAL}");
     let (cwd, config) = trusted_tui_scratch("fence-tail-eviction");
@@ -5436,7 +5511,8 @@ fn live_and_frozen_fenced_code_keep_markdown_context_after_tail_eviction() {
         .unwrap();
     let early = capture.wait(&mut session, "opened code fence", |v| v.contains("EARLY97"));
     assert!(
-        early.lines().any(|r| r == "●     print(\"**EARLY97**\")"),
+        early.lines().any(|r| r == "● ┌─ python")
+            && early.lines().any(|r| r == "      print(\"**EARLY97**\")▌"),
         "{early}"
     );
     assert_wire_user_turns(
@@ -5477,10 +5553,10 @@ fn live_and_frozen_fenced_code_keep_markdown_context_after_tail_eviction() {
             marked(&post, "POST97")
         ],
         [
-            code_row.clone(),
+            format!("{code_row}▌"),
             format!("  {HELD}"),
-            code_row.clone(),
-            "  POST97".into()
+            format!("{code_row}▌"),
+            "  POST97▌".into()
         ],
         "captured before final SSE release"
     );
@@ -5491,7 +5567,7 @@ fn live_and_frozen_fenced_code_keep_markdown_context_after_tail_eviction() {
     assert_no_prompt_request(&extra, "before final release");
     sse.release_final();
     capture.wait(&mut session, "finished answer and idle composer", |v| {
-        v.contains("DONE97") && v.contains(PROMPT_FOOTER)
+        v.contains("DONE97") && v.contains(PROMPT_FOOTER) && !v.contains('▌')
     });
     session.write_input(b"\x0f").unwrap();
     let transcript = capture.wait(&mut session, "committed transcript tail", |v| {
@@ -5507,7 +5583,11 @@ fn live_and_frozen_fenced_code_keep_markdown_context_after_tail_eviction() {
     capture.wait(
         &mut session,
         "transcript includes original fence opening",
-        |v| v.lines().any(|r| r == "●     print(\"**EARLY97**\")") && v.contains("ctrl+o"),
+        |v| {
+            v.lines().any(|r| r == "● ┌─ python")
+                && v.lines().any(|r| r == "      print(\"**EARLY97**\")")
+                && v.contains("ctrl+o")
+        },
     );
     session.write_input(b"\x0f").unwrap();
     capture.wait(&mut session, "idle after reader", |v| {
@@ -5754,7 +5834,7 @@ fn assert_live_review(tag: &str, size: PtySize) {
     let body = |v: &str| -> Vec<usize> {
         v.lines()
             .filter_map(|row| {
-                let text = row.trim().trim_start_matches("● ");
+                let text = row.trim().trim_end_matches('▌').trim_start_matches("● ");
                 text.strip_prefix("row-")?
                     .strip_suffix("-live")?
                     .parse()
@@ -5823,7 +5903,11 @@ fn assert_live_review(tag: &str, size: PtySize) {
     capture.wait(
         &mut session,
         "PgDn restores the actual latest body row",
-        |v| v.lines().any(|r| r.trim() == latest) && !body(v).contains(&1),
+        |v| {
+            v.lines().any(|r| r.trim() == format!("{latest}▌"))
+                && v.matches(latest).count() == 1
+                && !body(v).contains(&1)
+        },
     );
     session.write_input(DRAFT.as_bytes()).unwrap();
     capture.wait(
@@ -5836,7 +5920,12 @@ fn assert_live_review(tag: &str, size: PtySize) {
     capture.wait(
         &mut session,
         "completed reply and original unsent draft",
-        |v| composer_row(v, '❯', DRAFT) && v.contains(FINAL.trim_start()),
+        |v| {
+            composer_row(v, '❯', DRAFT)
+                && v.contains(FINAL.trim_start())
+                && v.contains("F1 for shortcuts")
+                && !v.contains('▌')
+        },
     );
     session.write_input(b"!").unwrap();
     capture.wait(&mut session, "returned draft is editable", |v| {
@@ -6431,7 +6520,7 @@ fn resumed_user_text_blocks_follow_canonical_turns_without_exposing_attachments(
     for (view, show_result) in [(&compact, false), (&expanded, true)] {
         let mut rows = view
             .lines()
-            .skip_while(|r| !r.trim_start().starts_with("rows 1-"));
+            .skip_while(|r| !transcript_range(r).is_some_and(|r| r.0 == 1));
         rows.next().expect("all saved turns fit on one page");
         let mut body: Vec<_> = rows.take_while(|r| !r.contains("ctrl+o")).collect();
         while body.last() == Some(&"") {
@@ -6444,11 +6533,16 @@ fn resumed_user_text_blocks_follow_canonical_turns_without_exposing_attachments(
         ];
         if show_result {
             expected.push("  ⎿  tool proof 98");
+            // Expanded results stay attached to their call, then the next
+            // assistant reply starts its own block. Compact mode hides this
+            // successful result, so ToolUse -> Assistant has no extra gap.
+            expected.push("");
         }
         expected.extend([
             "● Saved first answer",
             "",
             "❯ Shared prompt 98",
+            "",
             "● Saved second answer",
         ]);
         assert_eq!(
@@ -6545,7 +6639,7 @@ fn monochrome_reading_view_distinguishes_tool_calls_at_the_48_column_boundary() 
         let footer = rows.iter().rposition(|r| r.contains("ctrl+e")).unwrap();
         let header = rows[..footer]
             .iter()
-            .rposition(|r| r.trim_start().starts_with("rows ") && r.contains(" of "))
+            .rposition(|r| transcript_range(r).is_some())
             .unwrap();
         let roles: Vec<_> = rows[header + 1..footer]
             .iter()
@@ -6614,14 +6708,7 @@ fn markdown_table_wraps_joined_emoji_like_equal_width_ascii_after_resize() {
     // a count of cells or visual wraps in the ConPTY replay of the emoji.
     let total = |view: &str| -> usize {
         view.lines()
-            .find_map(|r| {
-                r.trim()
-                    .strip_prefix("rows 1-")?
-                    .split_once(" of ")?
-                    .1
-                    .parse()
-                    .ok()
-            })
+            .find_map(|r| transcript_range(r).filter(|r| r.0 == 1).map(|r| r.2))
             .unwrap_or_else(|| panic!("no complete transcript range:\n{view}"))
     };
     for view in [&wide, &narrow] {
@@ -6657,6 +6744,21 @@ fn assistant_markdown_matches_in_live_output_committed_history_and_ctrl_o() {
         assert_eq!(view.matches("TuiBold").count(), 1, "{stage}:\n{view}");
         let mut rows = view.lines();
         let title = rows.find(|row| row.contains("TuiBold")).unwrap();
+        let title = if stage == "live band" {
+            assert!(title.ends_with('▌'), "missing live cursor:\n{view}");
+            assert_eq!(
+                view.matches('▌').count(),
+                1,
+                "duplicate live cursor:\n{view}"
+            );
+            title.strip_suffix('▌').unwrap()
+        } else {
+            assert!(
+                !view.contains('▌'),
+                "cursor committed into {stage}:\n{view}"
+            );
+            title
+        };
         assert!(
             title == TITLE
                 || (metadata
@@ -6717,14 +6819,16 @@ fn assistant_markdown_matches_in_live_output_committed_history_and_ctrl_o() {
 
     provider.release_final();
     capture.wait(&mut session, "draft returned to idle composer", |view| {
-        composer_row(view, '❯', DRAFT) && view.contains("codepoint")
+        composer_row(view, '❯', DRAFT)
+            && view.contains("codepoint")
+            && view.contains("F1 for shortcuts")
     });
     session.write_input(b"!").unwrap();
     let edited = format!("{DRAFT}!");
     let committed = capture.wait(
         &mut session,
         "edited idle composer after completion",
-        |view| composer_row(view, '❯', &edited),
+        |view| composer_row(view, '❯', &edited) && view.contains("F1 for shortcuts"),
     );
     assert_answer(&committed, "permanent terminal history", true, false);
     session.write_input(b"\x15").unwrap();
@@ -6743,7 +6847,7 @@ fn assistant_markdown_matches_in_live_output_committed_history_and_ctrl_o() {
         .unwrap();
     let header = rows[..footer]
         .iter()
-        .rposition(|r| r.trim_start().starts_with("rows ") && r.contains(" of "))
+        .rposition(|r| transcript_range(r).is_some())
         .expect("the transcript row range precedes its footer");
     assert_answer(
         &rows[header + 1..footer].join("\n"),
@@ -7167,7 +7271,9 @@ fn hiding_the_footer_hint_keeps_shortcuts_and_drafts_working_after_restart() {
     let mut session = start();
     let mut capture = ResizeCapture::new(session.size());
     capture.wait(&mut session, "clean footer after restart", |v| {
-        composer_row(v, '❯', "") && v.contains("/effort") && !v.contains("for shortcuts")
+        composer_row(v, '❯', "")
+            && v.lines().any(compact_fixture_usage_footer)
+            && !v.contains("for shortcuts")
     });
     session.write_input(b"Hi?").unwrap();
     capture.wait(&mut session, "literal punctuation", |v| {
@@ -7323,6 +7429,10 @@ fn draft_lines(view: &str, marker: char, expected: &[&str]) -> bool {
         })
 }
 
+fn composer_footer_visible(view: &str) -> bool {
+    view.contains(PROMPT_FOOTER) || view.contains("F1 for shortcuts")
+}
+
 fn assert_no_prompt_request(provider: &ScriptedProvider, phase: &str) {
     match provider.requests.try_recv() {
         Err(mpsc::TryRecvError::Empty) => {}
@@ -7390,6 +7500,1073 @@ fn assert_saved_turns(record: &Path, expected: &[(&str, &str)]) {
         .map(|m| (m["role"].as_str().unwrap(), m["content"].as_str().unwrap()))
         .collect();
     assert_eq!(turns.as_slice(), expected, "{}", record.display());
+}
+
+/// Own an independent copy of every supported native clipboard format. The
+/// snapshot and replacement share one OpenClipboard lease, so a concurrent
+/// user copy cannot be overwritten between those operations. Restore only
+/// while both the published sequence and clipboard owner belong to this fixture.
+#[cfg(windows)]
+mod clipboard_fixture {
+    use std::ffi::c_void;
+    use std::io;
+    use std::sync::{Mutex, MutexGuard};
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn OleDuplicateData(handle: *mut c_void, format: u16, flags: u32) -> *mut c_void;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn CreateWindowExW(
+            ex: u32,
+            class: *const u16,
+            title: *const u16,
+            style: u32,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+            parent: *mut c_void,
+            menu: *mut c_void,
+            instance: *mut c_void,
+            param: *mut c_void,
+        ) -> *mut c_void;
+        fn DestroyWindow(window: *mut c_void) -> i32;
+        fn OpenClipboard(owner: *mut c_void) -> i32;
+        fn CloseClipboard() -> i32;
+        fn EmptyClipboard() -> i32;
+        fn EnumClipboardFormats(format: u32) -> u32;
+        fn GetClipboardData(format: u32) -> *mut c_void;
+        fn SetClipboardData(format: u32, memory: *mut c_void) -> *mut c_void;
+        fn GetClipboardOwner() -> *mut c_void;
+        fn GetClipboardSequenceNumber() -> u32;
+        fn RegisterClipboardFormatW(name: *const u16) -> u32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
+        fn GlobalLock(memory: *mut c_void) -> *mut c_void;
+        fn GlobalUnlock(memory: *mut c_void) -> i32;
+        fn GlobalFree(memory: *mut c_void) -> *mut c_void;
+        fn GlobalSize(memory: *mut c_void) -> usize;
+        fn SetLastError(error: u32);
+        fn GetLastError() -> u32;
+    }
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn DeleteObject(object: *mut c_void) -> i32;
+        fn DeleteMetaFile(object: *mut c_void) -> i32;
+        fn DeleteEnhMetaFile(object: *mut c_void) -> i32;
+    }
+
+    struct Open(bool);
+    impl Open {
+        fn new(window: *mut c_void) -> io::Result<Self> {
+            if unsafe { OpenClipboard(window) } == 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(Self(true))
+            }
+        }
+
+        fn close(mut self) -> io::Result<()> {
+            if unsafe { CloseClipboard() } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            self.0 = false;
+            Ok(())
+        }
+    }
+    impl Drop for Open {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe {
+                    CloseClipboard();
+                }
+            }
+        }
+    }
+
+    fn trace(stage: &str, window: *mut c_void) {
+        if std::env::var_os("CODENESS_CLIPBOARD_SENTINEL_CHILD").is_some() {
+            let owner = unsafe { GetClipboardOwner() };
+            let owner = if owner == window {
+                "fixture"
+            } else if owner.is_null() {
+                "none"
+            } else {
+                "external"
+            };
+            eprintln!(
+                "CLIPBOARD_TRACE stage={stage} owner={owner} sequence={}",
+                unsafe { GetClipboardSequenceNumber() }
+            );
+        }
+    }
+
+    fn window() -> io::Result<*mut c_void> {
+        let class = "STATIC\0".encode_utf16().collect::<Vec<_>>();
+        let window = unsafe {
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                class.as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                -3_isize as *mut c_void,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if window.is_null() {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(window)
+        }
+    }
+
+    struct SavedFormat {
+        format: u32,
+        handle: *mut c_void,
+    }
+    impl Drop for SavedFormat {
+        fn drop(&mut self) {
+            if self.handle.is_null() {
+                return;
+            }
+            unsafe {
+                match self.format {
+                    2 | 9 | 0x82 => {
+                        DeleteObject(self.handle);
+                    }
+                    14 | 0x8e => {
+                        DeleteEnhMetaFile(self.handle);
+                    }
+                    3 | 0x83 => {
+                        #[repr(C)]
+                        struct MetafilePicture {
+                            mode: i32,
+                            x: i32,
+                            y: i32,
+                            metafile: *mut c_void,
+                        }
+                        let picture = GlobalLock(self.handle).cast::<MetafilePicture>();
+                        if !picture.is_null() {
+                            DeleteMetaFile((*picture).metafile);
+                            GlobalUnlock(self.handle);
+                        }
+                        GlobalFree(self.handle);
+                    }
+                    _ => {
+                        GlobalFree(self.handle);
+                    }
+                }
+            }
+        }
+    }
+
+    fn memory(bytes: &[u8]) -> io::Result<SavedFormat> {
+        let handle = unsafe { GlobalAlloc(2, bytes.len().max(1)) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let saved = SavedFormat { format: 0, handle };
+        let pointer = unsafe { GlobalLock(handle) };
+        if pointer.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer.cast::<u8>(), bytes.len());
+            GlobalUnlock(handle);
+        }
+        Ok(saved)
+    }
+
+    pub(super) struct Clipboard {
+        saved: Vec<SavedFormat>,
+        window: *mut c_void,
+        owned_sequence: Option<u32>,
+        // Between EmptyClipboard and the first close/reopen, Windows has not
+        // finished publishing its sequence number. This phase is entered only
+        // while our OpenClipboard lock proves that we performed the mutation.
+        publishing: bool,
+        _serial: Option<MutexGuard<'static, ()>>,
+    }
+    impl Clipboard {
+        pub(super) fn set(text: &str) -> io::Result<Self> {
+            static SERIAL: Mutex<()> = Mutex::new(());
+            let serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+            let mut fixture = Self::replace(text)?;
+            fixture._serial = Some(serial);
+            Ok(fixture)
+        }
+
+        fn replace(text: &str) -> io::Result<Self> {
+            Self::replace_after_close(text, || {})
+        }
+
+        fn replace_after_close(text: &str, after_close: impl FnOnce()) -> io::Result<Self> {
+            let mut fixture = Self {
+                saved: Vec::new(),
+                window: std::ptr::null_mut(),
+                owned_sequence: None,
+                publishing: false,
+                _serial: None,
+            };
+            fixture.window = window()?;
+            let units = text
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect::<Vec<_>>();
+            let bytes = units
+                .iter()
+                .flat_map(|unit| unit.to_ne_bytes())
+                .collect::<Vec<_>>();
+            let mut replacement = memory(&bytes)?;
+            let open = Open::new(fixture.window)?;
+            trace("snapshot-open", fixture.window);
+            let mut format = 0;
+            loop {
+                unsafe {
+                    SetLastError(0);
+                }
+                format = unsafe { EnumClipboardFormats(format) };
+                if format == 0 {
+                    let error = unsafe { GetLastError() };
+                    if error != 0 {
+                        return Err(io::Error::from_raw_os_error(error as i32));
+                    }
+                    break;
+                }
+                // Owner-display and custom GDI object ranges need a live source
+                // owner. Refuse before changing anything instead of losing them.
+                if format == 0x80 || (0x300..=0x3ff).contains(&format) {
+                    return Err(io::Error::other(
+                        "clipboard has a format that cannot be independently preserved",
+                    ));
+                }
+                let source = unsafe { GetClipboardData(format) };
+                if source.is_null() {
+                    return Err(io::Error::other("clipboard snapshot data unavailable"));
+                }
+                let copied = unsafe {
+                    OleDuplicateData(source, u16::try_from(format).map_err(io::Error::other)?, 0)
+                };
+                if copied.is_null() {
+                    return Err(io::Error::other(
+                        "clipboard format cannot be independently copied",
+                    ));
+                }
+                fixture.saved.push(SavedFormat {
+                    format,
+                    handle: copied,
+                });
+            }
+            // OpenClipboard is still held across this transition. The old
+            // format handles are independent; none refers back to the source.
+            if unsafe { EmptyClipboard() } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            fixture.publishing = true;
+            trace("own-empty", fixture.window);
+            if unsafe { SetClipboardData(13, replacement.handle) }.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            replacement.handle = std::ptr::null_mut(); // ownership transferred
+            trace("own-set-before-close", fixture.window);
+            open.close()?;
+            trace("own-set-closed", fixture.window);
+            after_close();
+            fixture.observe_publication()?;
+            Ok(fixture)
+        }
+
+        fn observe_publication(&mut self) -> io::Result<()> {
+            assert!(self.publishing);
+            let _open = Open::new(self.window)?;
+            trace("publication-reopened", self.window);
+            // Never adopt a latest sequence solely because it followed our
+            // CloseClipboard. A user copy can win in that unlocked interval.
+            if unsafe { GetClipboardOwner() } != self.window {
+                self.publishing = false;
+                self.owned_sequence = None;
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "clipboard replaced by another owner during publication",
+                ));
+            }
+            self.owned_sequence = Some(unsafe { GetClipboardSequenceNumber() });
+            self.publishing = false;
+            Ok(())
+        }
+
+        pub(super) fn still_owned(&self) -> bool {
+            self.owned_sequence == Some(unsafe { GetClipboardSequenceNumber() })
+                && unsafe { GetClipboardOwner() } == self.window
+        }
+
+        pub(super) fn restore(&mut self) -> io::Result<Option<u32>> {
+            if self.publishing {
+                match self.observe_publication() {
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => return Ok(None),
+                    result => result?,
+                }
+            }
+            if self.owned_sequence.is_none() {
+                return Ok(None);
+            }
+            let open = Open::new(self.window)?;
+            trace("restore-open", self.window);
+            // Check while holding the clipboard lock, preventing a user copy
+            // between the sequence check and EmptyClipboard as well.
+            if !self.still_owned() {
+                self.owned_sequence = None;
+                return Ok(None);
+            }
+            if unsafe { EmptyClipboard() } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            self.publishing = true;
+            self.owned_sequence = None;
+            for saved in &self.saved {
+                // Keep the independent backup until the whole restore succeeds,
+                // allowing Drop to retry after a partial manual restore failure.
+                let mut copy = SavedFormat {
+                    format: saved.format,
+                    handle: unsafe { OleDuplicateData(saved.handle, saved.format as u16, 0) },
+                };
+                if copy.handle.is_null() {
+                    return Err(io::Error::other("clipboard snapshot restore copy failed"));
+                }
+                if unsafe { SetClipboardData(saved.format, copy.handle) }.is_null() {
+                    return Err(io::Error::other("clipboard snapshot restore failed"));
+                }
+                copy.handle = std::ptr::null_mut();
+            }
+            trace("restore-set-before-close", self.window);
+            open.close()?;
+            trace("restore-closed", self.window);
+            match self.observe_publication() {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => return Ok(None),
+                result => result?,
+            }
+            let restored = self.owned_sequence;
+            self.owned_sequence = None;
+            Ok(restored)
+        }
+    }
+    impl Drop for Clipboard {
+        fn drop(&mut self) {
+            if self.restore().is_err() {
+                eprintln!("CLIPBOARD_RESTORE_FAILED: saved clipboard could not be fully restored");
+            }
+            if !self.window.is_null() {
+                unsafe {
+                    DestroyWindow(self.window);
+                }
+            }
+        }
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetProcessWindowStation() -> *mut c_void;
+        fn SetProcessWindowStation(station: *mut c_void) -> i32;
+        fn CreateWindowStationW(
+            name: *const u16,
+            flags: u32,
+            access: u32,
+            security: *mut c_void,
+        ) -> *mut c_void;
+        fn CloseWindowStation(station: *mut c_void) -> i32;
+        fn GetThreadDesktop(thread: u32) -> *mut c_void;
+        fn SetThreadDesktop(desktop: *mut c_void) -> i32;
+        fn CreateDesktopW(
+            name: *const u16,
+            device: *const u16,
+            mode: *mut c_void,
+            flags: u32,
+            access: u32,
+            security: *mut c_void,
+        ) -> *mut c_void;
+        fn CloseDesktop(desktop: *mut c_void) -> i32;
+        fn GetUserObjectInformationW(
+            object: *mut c_void,
+            index: i32,
+            data: *mut c_void,
+            length: u32,
+            needed: *mut u32,
+        ) -> i32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThreadId() -> u32;
+    }
+
+    struct IsolatedStation {
+        original_station: *mut c_void,
+        original_desktop: *mut c_void,
+        station: *mut c_void,
+        desktop: *mut c_void,
+        active: bool,
+    }
+    impl IsolatedStation {
+        fn enter() -> io::Result<Self> {
+            let mut isolation = Self {
+                original_station: unsafe { GetProcessWindowStation() },
+                original_desktop: unsafe { GetThreadDesktop(GetCurrentThreadId()) },
+                station: std::ptr::null_mut(),
+                desktop: std::ptr::null_mut(),
+                active: false,
+            };
+            let name = format!("CodeNessClipboardSentinel-{}", std::process::id());
+            let wide = name
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect::<Vec<_>>();
+            isolation.station = unsafe {
+                CreateWindowStationW(wide.as_ptr(), 0, 0x000f_037f, std::ptr::null_mut())
+            };
+            if isolation.station.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            if unsafe { SetProcessWindowStation(isolation.station) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            isolation.active = true;
+            let desktop = "sentinel\0".encode_utf16().collect::<Vec<_>>();
+            isolation.desktop = unsafe {
+                CreateDesktopW(
+                    desktop.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    0,
+                    0x000f_01ff,
+                    std::ptr::null_mut(),
+                )
+            };
+            if isolation.desktop.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            if unsafe { SetThreadDesktop(isolation.desktop) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut actual_name = [0_u16; 160];
+            let mut needed = 0;
+            if unsafe {
+                GetUserObjectInformationW(
+                    GetProcessWindowStation(),
+                    2,
+                    actual_name.as_mut_ptr().cast(),
+                    std::mem::size_of_val(&actual_name) as u32,
+                    &mut needed,
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let end = actual_name.iter().position(|unit| *unit == 0).unwrap();
+            if String::from_utf16_lossy(&actual_name[..end]) != name
+                || unsafe { GetThreadDesktop(GetCurrentThreadId()) } != isolation.desktop
+            {
+                return Err(io::Error::other(
+                    "private clipboard station/desktop verification failed",
+                ));
+            }
+            eprintln!("CLIPBOARD_ISOLATION_READY station={name} desktop=verified");
+            Ok(isolation)
+        }
+
+        fn restore(&mut self) -> io::Result<()> {
+            if self.active {
+                // SetThreadDesktop's target must belong to the process's
+                // current station. Restore that station first.
+                if unsafe { SetProcessWindowStation(self.original_station) } == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if unsafe { SetThreadDesktop(self.original_desktop) } == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                self.active = false;
+            }
+            if !self.desktop.is_null() {
+                if unsafe { CloseDesktop(self.desktop) } == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                self.desktop = std::ptr::null_mut();
+            }
+            if !self.station.is_null() {
+                if unsafe { CloseWindowStation(self.station) } == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                self.station = std::ptr::null_mut();
+            }
+            Ok(())
+        }
+    }
+    impl Drop for IsolatedStation {
+        fn drop(&mut self) {
+            if let Err(error) = self.restore() {
+                eprintln!("CLIPBOARD_ISOLATION_RESTORE_FAILED: {error}");
+            }
+        }
+    }
+
+    fn isolated_test(name: &str, test: impl FnOnce()) {
+        if std::env::var("CODENESS_CLIPBOARD_SENTINEL_CHILD")
+            .ok()
+            .as_deref()
+            == Some(name)
+        {
+            let mut isolation = match IsolatedStation::enter() {
+                Ok(isolation) => isolation,
+                Err(error) => {
+                    eprintln!(
+                        "SKIP_UNAVAILABLE_CLIPBOARD: {name}: private isolation unavailable: {error}"
+                    );
+                    return;
+                }
+            };
+            test();
+            isolation
+                .restore()
+                .expect("private clipboard station restoration failed");
+            eprintln!("CLIPBOARD_ACCEPTANCE_EXECUTED: {name}");
+            return;
+        }
+        // Window-station selection is process-global. Use a dedicated exact
+        // test subprocess, never another thread beside concurrent TUI tests.
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("clipboard_fixture::{name}"),
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("CODENESS_CLIPBOARD_SENTINEL_CHILD", name)
+            .output()
+            .expect("start isolated clipboard sentinel child");
+        let output = String::from_utf8_lossy(&child.stdout).into_owned()
+            + &String::from_utf8_lossy(&child.stderr);
+        eprint!("{output}");
+        assert!(
+            child.status.success(),
+            "isolated clipboard sentinel child failed: {}",
+            child.status
+        );
+        assert!(
+            !output.contains("CLIPBOARD_ISOLATION_RESTORE_FAILED:"),
+            "private station restoration failed"
+        );
+        assert!(
+            !output.contains("CLIPBOARD_RESTORE_FAILED:"),
+            "clipboard fixture restoration failed"
+        );
+        if output.contains("SKIP_UNAVAILABLE_CLIPBOARD:") {
+            return;
+        }
+        assert!(
+            output.contains("CLIPBOARD_ISOLATION_READY"),
+            "sentinel child did not verify isolation"
+        );
+        assert!(
+            output.contains(&format!("CLIPBOARD_ACCEPTANCE_EXECUTED: {name}")),
+            "sentinel child did not execute its assertions"
+        );
+    }
+
+    struct Actor(*mut c_void);
+    impl Actor {
+        fn new() -> Self {
+            Self(window().unwrap())
+        }
+        fn copy(&self, text: &str, binary: Option<(u32, &[u8])>) {
+            let open = Open::new(self.0).unwrap();
+            assert_ne!(unsafe { EmptyClipboard() }, 0);
+            let bytes = text
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .flat_map(u16::to_ne_bytes)
+                .collect::<Vec<_>>();
+            let mut data = memory(&bytes).unwrap();
+            assert!(!unsafe { SetClipboardData(13, data.handle) }.is_null());
+            data.handle = std::ptr::null_mut();
+            if let Some((format, bytes)) = binary {
+                let mut data = memory(bytes).unwrap();
+                assert!(!unsafe { SetClipboardData(format, data.handle) }.is_null());
+                data.handle = std::ptr::null_mut();
+            }
+            trace("actor-set-before-close", self.0);
+            open.close().unwrap();
+            trace("actor-copy-closed", self.0);
+        }
+    }
+    impl Drop for Actor {
+        fn drop(&mut self) {
+            unsafe {
+                DestroyWindow(self.0);
+            }
+        }
+    }
+
+    fn sentinel_bytes(format: u32) -> Vec<u8> {
+        let _open = Open::new(std::ptr::null_mut()).unwrap();
+        unsafe {
+            let handle = GetClipboardData(format);
+            assert!(!handle.is_null(), "sentinel clipboard format absent");
+            let pointer = GlobalLock(handle);
+            assert!(
+                !pointer.is_null(),
+                "sentinel clipboard format could not be locked"
+            );
+            let bytes =
+                std::slice::from_raw_parts(pointer.cast::<u8>(), GlobalSize(handle)).to_vec();
+            GlobalUnlock(handle);
+            bytes
+        }
+    }
+
+    #[test]
+    fn clipboard_fixture_deep_copy_preserves_unicode_and_registered_binary_formats() {
+        isolated_test(
+            "clipboard_fixture_deep_copy_preserves_unicode_and_registered_binary_formats",
+            || {
+                let actor = Actor::new();
+                let name = "CodeNess clipboard acceptance sentinel\0"
+                    .encode_utf16()
+                    .collect::<Vec<_>>();
+                let format = unsafe { RegisterClipboardFormatW(name.as_ptr()) };
+                assert_ne!(format, 0);
+                actor.copy(
+                    "clipboard fixture sentinel 甲👩‍💻",
+                    Some((format, b"\x00\xff\x01binary\x00sentinel")),
+                );
+                let text_before = sentinel_bytes(13);
+                let binary_before = sentinel_bytes(format);
+                let mut fixture = Clipboard::replace("temporary acceptance clipboard").unwrap();
+                assert!(
+                    fixture.still_owned(),
+                    "published fixture ownership was lost"
+                );
+                assert!(
+                    fixture.restore().unwrap().is_some(),
+                    "sentinel restoration lost ownership"
+                );
+                let restored_sequence = unsafe { GetClipboardSequenceNumber() };
+                assert!(!fixture.publishing);
+                assert_eq!(fixture.owned_sequence, None);
+                assert_eq!(
+                    fixture.restore().unwrap(),
+                    None,
+                    "successful restore must be idempotent"
+                );
+                assert_eq!(
+                    unsafe { GetClipboardSequenceNumber() },
+                    restored_sequence,
+                    "a repeated restore modified the clipboard"
+                );
+                assert!(
+                    sentinel_bytes(13) == text_before,
+                    "Unicode sentinel failed to restore"
+                );
+                assert!(
+                    sentinel_bytes(format) == binary_before,
+                    "binary sentinel failed to restore"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn clipboard_fixture_external_copy_wins_during_publication_and_before_drop() {
+        isolated_test(
+            "clipboard_fixture_external_copy_wins_during_publication_and_before_drop",
+            || {
+                let actor = Actor::new();
+                actor.copy("original sentinel", None);
+                let external = Actor::new();
+                let result = Clipboard::replace_after_close("fixture sentinel", || {
+                    external.copy("external copy during publication", None);
+                });
+                assert!(
+                    matches!(result, Err(ref error) if error.kind() == io::ErrorKind::Interrupted),
+                    "an external publication owner was adopted"
+                );
+                assert_eq!(unsafe { GetClipboardOwner() }, external.0);
+                let expected = sentinel_bytes(13);
+                let seq = unsafe { GetClipboardSequenceNumber() };
+                assert!(!expected.is_empty());
+                assert_eq!(unsafe { GetClipboardSequenceNumber() }, seq);
+
+                let fixture = Clipboard::replace("published fixture sentinel").unwrap();
+                assert!(fixture.still_owned());
+                external.copy("external copy after publication", None);
+                let expected = sentinel_bytes(13);
+                let seq = unsafe { GetClipboardSequenceNumber() };
+                drop(fixture);
+                assert_eq!(
+                    unsafe { GetClipboardOwner() },
+                    external.0,
+                    "Drop took the external owner's clipboard"
+                );
+                assert_eq!(
+                    unsafe { GetClipboardSequenceNumber() },
+                    seq,
+                    "Drop modified the external clipboard sequence"
+                );
+                assert!(
+                    sentinel_bytes(13) == expected,
+                    "Drop overwrote external clipboard bytes"
+                );
+            },
+        );
+    }
+}
+/// A modal's temporary VT-input lease must leave the main composer's native
+/// key modifiers intact. This real ConPTY record retains Shift on Return.
+#[test]
+fn shift_enter_keeps_native_modifiers_and_waits_for_a_separate_submit() {
+    const FIRST: &str = "native ShiftEnter first";
+    const SECOND: &str = "native second line";
+    const REPLY: &str = "native modified Enter accepted";
+    let (cwd, config) = trusted_tui_scratch("native-shift-enter");
+    let provider = ScriptedProvider::start(vec![assistant_text(REPLY)]);
+    let size = PtySize::new(100, 30).unwrap();
+    let mut session = spawn_tui_at(
+        &cwd,
+        &cwd,
+        &config,
+        &["--base-url", &provider.address, "--tools", ""],
+        &[
+            ("CODENESS_BASE_URL", &provider.address),
+            ("ANTHROPIC_BASE_URL", &provider.address),
+            ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
+        ],
+        size,
+    );
+    let mut capture = ResizeCapture::new(size);
+    capture.wait(
+        &mut session,
+        "default composer ready for native ShiftEnter",
+        |view| view.contains(PROMPT_FOOTER),
+    );
+    // OpenConsole's Win32-input sequence synthesizes an actual INPUT_RECORD:
+    // Vk=RETURN, scan=28, Unicode=CR, down=1, state=SHIFT(0x10), repeat=1.
+    session
+        .write_input(format!("{FIRST}\x1b[13;28;13;1;16;1_{SECOND}!").as_bytes())
+        .unwrap();
+    let edited = format!("{SECOND}!");
+    capture.wait(
+        &mut session,
+        "native ShiftEnter inserts an editable newline",
+        |view| composer_footer_visible(view) && draft_lines(view, '❯', &[FIRST, &edited]),
+    );
+    assert_no_prompt_request(&provider, "after native ShiftEnter and the edit barrier");
+    session.write_input(b"\r").unwrap();
+    let request = provider.next_request(
+        &mut session,
+        &mut capture.bytes,
+        "separate Enter after native ShiftEnter",
+    );
+    assert_wire_user_turns(&request, &[&format!("{FIRST}\n{edited}")]);
+    wait_for_multiline_reply(&mut session, &mut capture, REPLY);
+    let (output, code) = quit_with_exit_command(&mut session, capture.bytes);
+    assert_eq!(code, 0, "{}", sample(&output));
+    assert_no_prompt_request(&provider, "after native ShiftEnter submission");
+}
+
+/// Exercise the real clipboard snapshot path without F6 or bracket framing.
+/// A later edit is the queue-processing barrier; only the separate Enter may
+/// make the first provider request.
+#[cfg(windows)]
+#[test]
+fn unframed_clipboard_paste_is_editable_in_the_default_composer() {
+    const FIRST: &str = "unframed clipboard first";
+    const SECOND: &str = "SECOND clipboard line";
+    const REPLY: &str = "unframed clipboard accepted";
+    let mut clipboard = match clipboard_fixture::Clipboard::set(&format!("{FIRST}\r\n{SECOND}")) {
+        Ok(clipboard) => clipboard,
+        Err(error) => {
+            eprintln!(
+                "SKIP_UNAVAILABLE_CLIPBOARD: unframed_clipboard_paste_is_editable_in_the_default_composer: {error}"
+            );
+            return;
+        }
+    };
+    let (cwd, config) = trusted_tui_scratch("unframed-clipboard-paste");
+    let provider = ScriptedProvider::start(vec![assistant_text(REPLY)]);
+    let size = PtySize::new(100, 30).unwrap();
+    let mut session = spawn_tui_at(
+        &cwd,
+        &cwd,
+        &config,
+        &["--base-url", &provider.address, "--tools", ""],
+        &[
+            ("CODENESS_BASE_URL", &provider.address),
+            ("ANTHROPIC_BASE_URL", &provider.address),
+            ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
+        ],
+        size,
+    );
+    let mut capture = ResizeCapture::new(size);
+    capture.wait(
+        &mut session,
+        "default composer ready for unframed clipboard",
+        |view| view.contains(PROMPT_FOOTER),
+    );
+    assert!(
+        clipboard.still_owned(),
+        "clipboard changed before the acceptance input"
+    );
+    session
+        .write_input(format!("{FIRST}\r\n{SECOND}!").as_bytes())
+        .unwrap();
+    let edited = format!("{SECOND}!");
+    capture.wait(
+        &mut session,
+        "unframed clipboard remains editable without F6",
+        |view| composer_footer_visible(view) && draft_lines(view, '❯', &[FIRST, &edited]),
+    );
+    assert_no_prompt_request(&provider, "after unframed clipboard paste and edit");
+    assert!(
+        clipboard.still_owned(),
+        "clipboard changed while the snapshot path was under test"
+    );
+    session.write_input(b"\r").unwrap();
+    let request = provider.next_request(
+        &mut session,
+        &mut capture.bytes,
+        "explicit Enter after unframed clipboard paste",
+    );
+    assert_wire_user_turns(&request, &[&format!("{FIRST}\n{edited}")]);
+    wait_for_multiline_reply(&mut session, &mut capture, REPLY);
+    let (output, code) = quit_with_exit_command(&mut session, capture.bytes);
+    assert_eq!(code, 0, "{}", sample(&output));
+    assert_no_prompt_request(&provider, "after the unframed clipboard turn");
+    clipboard
+        .restore()
+        .expect("acceptance clipboard restoration failed");
+    drop(clipboard);
+    eprintln!(
+        "CLIPBOARD_ACCEPTANCE_EXECUTED: unframed_clipboard_paste_is_editable_in_the_default_composer"
+    );
+}
+
+/// Inject an actual SGR right-button event while mouse capture is enabled.
+/// The only provider request is allowed after the user separately presses Enter.
+#[cfg(windows)]
+#[test]
+fn right_click_clipboard_paste_waits_for_explicit_enter() {
+    const FIRST: &str = "right click first line";
+    const SECOND: &str = "right click second line";
+    const REPLY: &str = "right click submitted once";
+    let mut clipboard = match clipboard_fixture::Clipboard::set(&format!("{FIRST}\r\n{SECOND}")) {
+        Ok(clipboard) => clipboard,
+        Err(error) => {
+            eprintln!(
+                "SKIP_UNAVAILABLE_CLIPBOARD: right_click_clipboard_paste_waits_for_explicit_enter: {error}"
+            );
+            return;
+        }
+    };
+    let (cwd, config) = trusted_tui_scratch("right-click-clipboard-paste");
+    let provider = ScriptedProvider::start(vec![assistant_text(REPLY)]);
+    let size = PtySize::new(100, 30).unwrap();
+    let mut session = spawn_tui_at(
+        &cwd,
+        &cwd,
+        &config,
+        &["--base-url", &provider.address, "--tools", ""],
+        &[
+            ("CODENESS_BASE_URL", &provider.address),
+            ("ANTHROPIC_BASE_URL", &provider.address),
+            ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
+            ("CLAUDE_CODE_NO_FLICKER", "1"),
+        ],
+        size,
+    );
+    let mut capture = ResizeCapture::new(size);
+    capture.wait(
+        &mut session,
+        "default composer ready for right-click paste",
+        |view| view.contains(PROMPT_FOOTER),
+    );
+    assert!(
+        clipboard.still_owned(),
+        "paste clipboard changed before click"
+    );
+
+    // SGR 1006 right-button press: crossterm reports MouseEventKind::Down(Right)
+    // while the TUI owns mouse capture. The production handler reads the local
+    // Windows clipboard once and routes Event::Paste through the composer.
+    session.write_input(b"\x1b[<2;10;5M").unwrap();
+    session.write_input(b"!").unwrap();
+    capture.wait(&mut session, "right-click paste remains editable", |view| {
+        composer_footer_visible(view) && draft_lines(view, '❯', &[FIRST, &format!("{SECOND}!")])
+    });
+    assert_no_prompt_request(&provider, "after right-click paste and edit");
+    assert!(
+        clipboard.still_owned(),
+        "paste clipboard changed while editing"
+    );
+
+    session.write_input(b"\r").unwrap();
+    let request = provider.next_request(
+        &mut session,
+        &mut capture.bytes,
+        "explicit Enter after right-click paste",
+    );
+    assert_wire_user_turns(&request, &[&format!("{FIRST}\n{SECOND}!")]);
+    wait_for_multiline_reply(&mut session, &mut capture, REPLY);
+    let (output, code) = quit_with_exit_command(&mut session, capture.bytes);
+    assert_eq!(code, 0, "{}", sample(&output));
+    assert_no_prompt_request(&provider, "after right-click paste was submitted");
+    clipboard
+        .restore()
+        .expect("right-click acceptance clipboard restoration failed");
+    drop(clipboard);
+    eprintln!(
+        "RIGHT_CLICK_ACCEPTANCE_EXECUTED: right_click_clipboard_paste_waits_for_explicit_enter"
+    );
+}
+/// A startup non-text modal uses the same input broker as the later composer.
+/// Down is an observable input barrier after the paste: a retained approval
+/// frame with the second server focused proves the pasted CRLF did not confirm.
+#[test]
+fn nontext_modal_paste_stays_editable_after_startup_mcp_rejection() {
+    const FIRST: &str = "keep the startup paste";
+    const SECOND: &str = "editable after rejection";
+    const REPLY: &str = "deferred startup paste accepted";
+    const ALPHA: &str = "nontext-modal-alpha";
+    const BETA: &str = "nontext-modal-beta";
+    let (cwd, config) = trusted_tui_scratch("nontext-modal-paste");
+    let markers = [
+        cwd.join("alpha-spawned.jsonl"),
+        cwd.join("beta-spawned.jsonl"),
+    ];
+    let mut servers = serde_json::Map::new();
+    for (name, marker) in [ALPHA, BETA].into_iter().zip(&markers) {
+        servers.insert(
+            name.to_owned(),
+            serde_json::json!({
+                "command": "python",
+                "args": trust_probe_args(marker),
+            }),
+        );
+    }
+    std::fs::write(
+        cwd.join(".mcp.json"),
+        serde_json::json!({"mcpServers": servers}).to_string(),
+    )
+    .expect("project MCP approvals fixture");
+    let provider = ScriptedProvider::start(vec![assistant_text(REPLY)]);
+    let size = PtySize::new(100, 30).unwrap();
+    let mut session = spawn_tui_at(
+        &cwd,
+        &cwd,
+        &config,
+        &["--base-url", &provider.address, "--tools", ""],
+        &[
+            ("CODENESS_BASE_URL", &provider.address),
+            ("ANTHROPIC_BASE_URL", &provider.address),
+            ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
+        ],
+        size,
+    );
+    let mut capture = ResizeCapture::new(size);
+    capture.wait(&mut session, "startup project MCP multiselect", |view| {
+        view.contains("2 new MCP servers found in .mcp.json")
+            && view.contains("Esc reject all")
+            && view
+                .lines()
+                .any(|row| row.trim_start() == format!("❯ ✔ {ALPHA}"))
+    });
+    assert!(
+        markers.iter().all(|marker| !marker.exists()),
+        "an unapproved MCP server started"
+    );
+    assert_no_prompt_request(&provider, "before the startup modal received input");
+
+    session
+        .write_input(format!("\x1b[200~{FIRST}\r\n{SECOND}\x1b[201~\x1b[B").as_bytes())
+        .unwrap();
+    capture.wait(
+        &mut session,
+        "Down after paste still belongs to the approval modal",
+        |view| {
+            view.contains("2 new MCP servers found in .mcp.json")
+                && view
+                    .lines()
+                    .any(|row| row.trim_start() == format!("❯ ✔ {BETA}"))
+                && !view.contains(PROMPT_FOOTER)
+        },
+    );
+    assert!(
+        markers.iter().all(|marker| !marker.exists()),
+        "pasted CRLF approved an MCP server"
+    );
+    assert_no_prompt_request(&provider, "after paste and the modal input barrier");
+
+    session.write_input(b"\x1b").unwrap();
+    capture.wait(
+        &mut session,
+        "rejected MCP dialog returns the deferred draft",
+        |view| composer_footer_visible(view) && draft_lines(view, '❯', &[FIRST, SECOND]),
+    );
+    let settings_path = cwd.join(".claude/settings.local.json");
+    let settings: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(&settings_path).expect("MCP rejection must be persisted"),
+    )
+    .unwrap();
+    assert_eq!(
+        settings["disabledMcpjsonServers"],
+        serde_json::json!([ALPHA, BETA])
+    );
+    assert!(
+        settings["enabledMcpjsonServers"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "pasted input granted approval: {settings}"
+    );
+    assert_ne!(
+        settings["enableAllProjectMcpServers"],
+        serde_json::json!(true)
+    );
+    assert!(
+        markers.iter().all(|marker| !marker.exists()),
+        "a rejected MCP server started"
+    );
+    assert_no_prompt_request(&provider, "after Escape returned the deferred draft");
+
+    session.write_input(b"!").unwrap();
+    let edited_second = format!("{SECOND}!");
+    capture.wait(
+        &mut session,
+        "deferred startup paste remains editable",
+        |view| composer_footer_visible(view) && draft_lines(view, '❯', &[FIRST, &edited_second]),
+    );
+    assert_no_prompt_request(&provider, "after editing and before physical Enter");
+    session.write_input(b"\r").unwrap();
+    let request = provider.next_request(
+        &mut session,
+        &mut capture.bytes,
+        "explicitly sending the deferred startup paste",
+    );
+    let prompt = format!("{FIRST}\n{edited_second}");
+    assert_wire_user_turns(&request, &[&prompt]);
+    wait_for_multiline_reply(&mut session, &mut capture, REPLY);
+    let (output, code) = quit_with_exit_command(&mut session, capture.bytes);
+    assert_eq!(code, 0, "{}", sample(&output));
+    assert_no_prompt_request(&provider, "after the deferred startup paste and clean exit");
+    assert!(
+        markers.iter().all(|marker| !marker.exists()),
+        "a rejected MCP server started later"
+    );
 }
 
 #[test]
@@ -7887,8 +9064,8 @@ fn mcp_elicitation_form_paints_errors_and_escapes_to_cancel() {
 // `Action::Prompt`, so a provider connection is the observable proof that the
 // turn started.
 //
-// Both base URLs point at this loopback listener. The test accepts the first
-// connection and reads the request body, which must carry the description.
+// Both base URLs point at this loopback provider. Startup may make a model-list
+// GET; only the real Messages POST can prove that the description was submitted.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -7896,19 +9073,16 @@ fn plan_description_is_submitted_immediately_through_the_pty() {
     const DESCRIPTION: &str = "build a tiny parser";
     let (cwd, config) = trusted_tui_scratch("plan-query");
 
-    let listener = TcpListener::bind("127.0.0.1:0").expect("the no-traffic endpoint binds");
-    listener
-        .set_nonblocking(true)
-        .expect("the no-traffic endpoint accepts without blocking");
-    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let provider = ScriptedProvider::start(vec![assistant_text("Plan received.")]);
 
     let mut session = spawn_tui(
         &cwd,
         &config,
         &[],
         &[
-            ("ANTHROPIC_BASE_URL", endpoint.as_str()),
-            ("CODENESS_BASE_URL", endpoint.as_str()),
+            ("ANTHROPIC_BASE_URL", provider.address.as_str()),
+            ("CODENESS_BASE_URL", provider.address.as_str()),
+            ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
         ],
     );
     let mut relay = Vec::new();
@@ -7932,43 +9106,9 @@ fn plan_description_is_submitted_immediately_through_the_pty() {
         sample(&relay)
     );
 
-    // `shouldQuery: true` means the description starts a provider turn in the
-    // same submission. Accept exactly one connection and read the body, which
-    // must carry the description; the queue-only implementation never connects.
-    let mut request = String::new();
-    let mut accepted = false;
-    for _ in 0..100 {
-        match listener.accept() {
-            Ok((mut socket, _address)) => {
-                accepted = true;
-                let _ = socket.set_nonblocking(false);
-                let _ = socket.set_read_timeout(Some(Duration::from_secs(5)));
-                let mut buf = [0u8; 8192];
-                while !request.contains(DESCRIPTION) {
-                    match std::io::Read::read(&mut socket, &mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => request.push_str(&String::from_utf8_lossy(&buf[..n])),
-                        Err(_) => break,
-                    }
-                }
-                break;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            Err(error) => panic!("the provider endpoint could not be polled: {error}"),
-        }
-    }
-    let bytes = finish_killed(&mut session, relay);
-    assert!(
-        accepted,
-        "`/plan <description>` did not immediately start a provider turn; relayed={}",
-        sample(&bytes)
-    );
-    assert!(
-        request.contains(DESCRIPTION),
-        "the immediate turn did not carry the description; request={request:?}"
-    );
+    let request = provider.next_request(&mut session, &mut relay, "the immediate plan turn");
+    assert_wire_user_turns(&request, &[DESCRIPTION]);
+    let _ = finish_killed(&mut session, relay);
 }
 
 /// True when one painted row is the live prompt carrying `text` verbatim and

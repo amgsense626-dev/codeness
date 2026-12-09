@@ -2505,38 +2505,38 @@ struct HostCore {
     /// Aborting the reader drops its half; clearing the writer sender drops the
     /// other. That pair IS legacy's `socket.destroy()` (`:199`, `:383`).
     readers: std::collections::HashMap<u32, tokio::task::AbortHandle>,
-    chrome_out: Box<dyn std::io::Write + Send>,
+    /// Queue to the dedicated stdout writer thread. The lock is never held
+    /// across a (potentially blocking) stdout write: `to_chrome` enqueues
+    /// with `try_send` and drops the frame when the queue is full, exactly
+    /// like `to_mcp_client`. A Chrome that stops reading stalls only the
+    /// writer thread — `stop()` can always take the lock and abort readers.
+    /// `stop()` takes the sender to close the queue; the writer then drains
+    /// and exits.
+    chrome_tx: Option<std::sync::mpsc::SyncSender<String>>,
 }
 
-/// Bridges [`ChromeHostSink`] onto the real transport: Chrome frames go to
-/// stdout via `send_chrome_message`, MCP-client frames go to that client's
-/// writer queue, and `log` mirrors `console.error` (`:45`) to stderr. Nothing
-/// here awaits, so it is safe to build inside a held `HostCore` lock.
-///
-/// KNOWN LIMITATION for the wiring, not a parity claim: `to_chrome` writes to
-/// stdout SYNCHRONOUSLY while the `HostCore` lock is held. If Chrome stops
-/// reading and the OS pipe buffer fills, that write blocks the runtime worker
-/// and the lock with it. Legacy has the same shape (its `process.stdout.write`
-/// is fire-and-forget into libuv's queue, so it buffers instead of blocking),
-/// which means this is a behavioural difference under back-pressure rather than
-/// a wire difference. Fixing it properly means moving the stdout writer onto its
-/// own task behind a channel; that is a larger change than a port and is left
-/// here as a flagged seam, not silently papered over.
+/// Bridges [`ChromeHostSink`] onto the real transport: Chrome frames are
+/// queued to the dedicated stdout writer thread, MCP-client frames go to
+/// that client's writer queue, and `log` mirrors `console.error` (`:45`) to
+/// stderr. Nothing here awaits or performs I/O, so it is safe to build
+/// inside a held `HostCore` lock — and the lock is never held across a
+/// stdout write: if Chrome stops reading and the OS pipe buffer fills, only
+/// the writer thread blocks, `stop()` can still take the lock and abort the
+/// readers (previously this deadlocked permanently).
 struct CoreSink<'a> {
     writers: &'a mut std::collections::HashMap<u32, Sender<Vec<u8>>>,
-    chrome_out: &'a mut (dyn std::io::Write + Send),
+    chrome_tx: Option<&'a std::sync::mpsc::SyncSender<String>>,
 }
 
 impl ChromeHostSink for CoreSink<'_> {
     fn to_chrome(&mut self, json: &str) {
-        // Legacy `process.stdout.write` is fire-and-forget (two writes, no
-        // await, no error handling). A failed write drops the frame, exactly as
-        // a closed stdout would; we do not turn it into a panic.
-        // The extra `&mut` is what makes this compile: `send_chrome_message`
-        // takes `impl Write`, which is `Sized`-bounded, and `dyn Write` is not —
-        // but `&mut dyn Write` implements `Write` (std forwards through the
-        // reference), so `&mut &mut dyn Write` satisfies the bound.
-        let _ = send_chrome_message(&mut self.chrome_out, json);
+        // Legacy `process.stdout.write` is fire-and-forget into libuv's
+        // queue. Mirror that: enqueue for the writer thread, and drop the
+        // frame when the queue is full (Chrome stopped reading — the same
+        // policy as `to_mcp_client`) or already closed by `stop()`.
+        if let Some(tx) = self.chrome_tx {
+            let _ = tx.try_send(json.to_owned());
+        }
     }
     fn to_mcp_client(&mut self, client: u32, frame: &[u8]) {
         if let Some(tx) = self.writers.get(&client) {
@@ -2590,6 +2590,9 @@ pub struct ChromeHost {
     core: Arc<StdMutex<HostCore>>,
     shutdown: ShutdownSignal,
     accept_task: Option<tokio::task::JoinHandle<()>>,
+    /// The stdout writer thread; joined (with a bounded drain wait) by
+    /// `stop()`. See `HostCore::chrome_tx`.
+    chrome_writer: Option<std::thread::JoinHandle<()>>,
     running: bool,
     bound_socket: Option<String>,
 }
@@ -2600,16 +2603,33 @@ impl ChromeHost {
     /// (production: `std::io::stdout()`), injected so a test can capture the
     /// exact frames the accept loop and pump emit.
     pub fn new(config: ChromeHostConfig, chrome_out: impl std::io::Write + Send + 'static) -> Self {
+        let (chrome_tx, chrome_rx) = std::sync::mpsc::sync_channel::<String>(64);
+        // Dedicated stdout writer: blocking writes happen here, never under
+        // the HostCore lock. The thread exits when every sender is dropped
+        // (stop() takes HostCore's, host drop takes the rest), after
+        // draining the queue.
+        let chrome_writer = std::thread::Builder::new()
+            .name("codeness-chrome-stdout".into())
+            .spawn(move || {
+                let mut out = chrome_out;
+                while let Ok(json) = chrome_rx.recv() {
+                    // A failed write drops the frame, mirroring legacy
+                    // fire-and-forget stdout semantics.
+                    let _ = send_chrome_message(&mut out, json.as_str());
+                }
+            })
+            .expect("spawn chrome stdout writer thread");
         Self {
             config,
             core: Arc::new(StdMutex::new(HostCore {
                 clients: ChromeMcpClients::new(),
                 writers: std::collections::HashMap::new(),
                 readers: std::collections::HashMap::new(),
-                chrome_out: Box::new(chrome_out),
+                chrome_tx: Some(chrome_tx),
             })),
             shutdown: ShutdownSignal::default(),
             accept_task: None,
+            chrome_writer: Some(chrome_writer),
             running: false,
             bound_socket: None,
         }
@@ -2686,7 +2706,7 @@ impl ChromeHost {
                 let core = &mut *self.core.lock().expect("host core lock");
                 let mut sink = CoreSink {
                     writers: &mut core.writers,
-                    chrome_out: &mut core.chrome_out,
+                    chrome_tx: core.chrome_tx.as_ref(),
                 };
                 handle_chrome_message(&core.clients, &body, now(), &mut sink);
                 None
@@ -2703,7 +2723,7 @@ impl ChromeHost {
                 let core = &mut *self.core.lock().expect("host core lock");
                 let mut sink = CoreSink {
                     writers: &mut core.writers,
-                    chrome_out: &mut core.chrome_out,
+                    chrome_tx: core.chrome_tx.as_ref(),
                 };
                 sink.log(&format!("Invalid message length: {length}"));
                 Some(ChromePumpEnd::InvalidLength(length))
@@ -2830,11 +2850,26 @@ impl ChromeHost {
                 finalize_client(guard, id);
             }
             guard.writers.clear();
+            // Close the Chrome frame queue last (finalize_client above may
+            // still enqueue disconnect frames): the writer thread drains
+            // what remains and exits.
+            guard.chrome_tx.take();
         }
         // Close the server (`server.close()`, `:205-210`).
         if let Some(task) = self.accept_task.take() {
             self.shutdown.fire();
             let _ = task.await;
+        }
+        // Bounded drain wait for the stdout writer: a healthy Chrome drains
+        // instantly, but one that stopped reading must not hang stop() —
+        // detach after the deadline and let process exit reap the thread.
+        if let Some(writer) = self.chrome_writer.take() {
+            let deadline =
+                std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !writer.is_finished() && std::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            drop(writer);
         }
         // Windows named pipes are released with the server handle, so there is
         // no socket file to unlink or rmdir here (legacy's `:213-232` is the unix
@@ -3110,7 +3145,7 @@ where
         let guard = &mut *core.lock().expect("host core lock");
         let mut sink = CoreSink {
             writers: &mut guard.writers,
-            chrome_out: &mut guard.chrome_out,
+            chrome_tx: guard.chrome_tx.as_ref(),
         };
         let id = guard.clients.connect(&mut sink);
         let (tx, rx) = channel::<Vec<u8>>(CHROME_MCP_CLIENT_QUEUE);
@@ -3147,7 +3182,7 @@ where
                         let guard = &mut *core_r.lock().expect("host core lock");
                         let mut sink = CoreSink {
                             writers: &mut guard.writers,
-                            chrome_out: &mut guard.chrome_out,
+                            chrome_tx: guard.chrome_tx.as_ref(),
                         };
                         let kill = guard
                             .clients
@@ -3188,7 +3223,7 @@ fn finalize_client(core: &mut HostCore, id: u32) {
     if core.clients.ids().any(|other| other == id) {
         let mut sink = CoreSink {
             writers: &mut core.writers,
-            chrome_out: &mut core.chrome_out,
+            chrome_tx: core.chrome_tx.as_ref(),
         };
         core.clients.disconnect(id, &mut sink);
     }
@@ -6390,6 +6425,15 @@ mod listener_tests {
         let end = host.run_stdio_async(host_stdin, || 12345f64).await;
         let _ = feeder.await;
         assert_eq!(end, ChromePumpEnd::Eof);
+        // Chrome frames are written by the dedicated writer thread; this
+        // direct pump call bypasses stop()'s bounded drain wait, so poll
+        // the capture buffer like the socket tests do.
+        for _ in 0..80 {
+            if decode_frames(&out.snapshot()).len() == 2 {
+                break;
+            }
+            settle().await;
+        }
         assert_eq!(
             decode_frames(&out.snapshot()),
             vec![

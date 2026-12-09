@@ -7,7 +7,8 @@
 //!
 //! * **Concurrency with an explicit exclusivity rule.** A concurrency-safe call
 //!   (legacy's `isConcurrencySafe(input)`; here [`crate::tools::is_parallel_batchable`])
-//!   may run beside other concurrency-safe calls. Every other call runs alone:
+//!   may run beside other concurrency-safe calls, up to four by default.
+//!   Every other call runs alone:
 //!   it can only start when nothing is executing, and once it starts no later
 //!   call may begin (`StreamingToolExecutor.ts:129-151`).
 //! * **Legacy completion order.** [`Self::next_action`] scans the calls in
@@ -119,6 +120,7 @@ use std::{
 /// How long [`StreamingToolExecutor::next_action`] blocks for a worker before
 /// returning [`ExecutorAction::Wait`] so the driver can check cancellation.
 const WAIT_SLICE: Duration = Duration::from_millis(50);
+const DEFAULT_MAX_PARALLEL: usize = 4;
 
 /// `TrackedTool.status` (`StreamingToolExecutor.ts:19`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -434,10 +436,16 @@ pub struct StreamingToolExecutor<A> {
     /// Executing counts keep `can_execute` and `has_executing` O(1).
     executing_total: usize,
     executing_safe: usize,
+    /// A wide provider batch must not create an unbounded number of native
+    /// workers. Streamed starts and end-of-turn starts share this budget.
+    max_parallel: usize,
     /// How many [`Self::add_tool`] calls were ignored because their `tool_use`
     /// id was already tracked (or empty). See `add_tool` for why an id may only
     /// own one slot.
     duplicate_adds: usize,
+    /// Durable settlement keeps what an already-started worker actually
+    /// reports, even if cancellation arrives before the driver observes it.
+    preserve_started_results: bool,
 }
 
 impl<A> Default for StreamingToolExecutor<A> {
@@ -467,8 +475,28 @@ impl<A> StreamingToolExecutor<A> {
             start_cursor: 0,
             executing_total: 0,
             executing_safe: 0,
+            max_parallel: DEFAULT_MAX_PARALLEL,
             duplicate_adds: 0,
+            preserve_started_results: false,
         }
+    }
+
+    /// Limit simultaneous safe calls. Zero selects one worker so the queue can
+    /// always make progress; exclusive calls still run alone in arrival order.
+    pub fn with_max_parallel(mut self, max_parallel: usize) -> Self {
+        self.max_parallel = max_parallel.max(1);
+        self
+    }
+
+    /// Keep real completions from started calls even if the external cancel
+    /// probe changes before the driver can enter its settlement path. Durable
+    /// callers must enable this before starting work: enabling preservation
+    /// only after observing cancellation cannot recover a result that
+    /// `apply_completion` already replaced. Queued calls still obey cancellation
+    /// and an explicitly discarded batch still yields nothing.
+    pub fn with_preserved_started_results(mut self) -> Self {
+        self.preserve_started_results = true;
+        self
     }
 
     /// Lend the executor the throttle state the driver already uses for
@@ -598,6 +626,43 @@ impl<A> StreamingToolExecutor<A> {
         self.abort_all();
     }
 
+    /// Stop admission after a provider protocol failure. Calls already running
+    /// retain their real completion; calls that never started get an explicit
+    /// non-execution result. Unlike cancel/discard this does not replace a
+    /// successful worker result with a synthetic interruption.
+    pub fn stop_queued(&mut self, reason: &str) {
+        self.preserve_started_results = true;
+        for tool in &mut self.tools {
+            if tool.status == ToolStatus::Queued {
+                tool.status = ToolStatus::Completed;
+                tool.result = Some(ToolResult::failure(&tool.id, reason));
+            }
+        }
+    }
+
+    /// Stop admitting calls, request cancellation of in-flight work, and keep
+    /// its eventual real result for durable settlement. Calls that never
+    /// started receive an explicit non-execution result.
+    pub fn cancel_and_preserve_started(&mut self, reason: &str) {
+        self.preserve_started_results = true;
+        for tool in &mut self.tools {
+            match tool.status {
+                ToolStatus::Queued => {
+                    tool.status = ToolStatus::Completed;
+                    tool.result = Some(ToolResult::failure(&tool.id, reason));
+                }
+                ToolStatus::Executing => tool.abort.store(true, Ordering::SeqCst),
+                ToolStatus::Completed | ToolStatus::Yielded => {}
+            }
+        }
+    }
+
+    /// Validated calls admitted by the stream, in arrival order. The caller
+    /// uses this snapshot to pair results when no completed provider turn exists.
+    pub fn calls(&self) -> Vec<ToolCall> {
+        self.tools.iter().map(|tool| tool.call.clone()).collect()
+    }
+
     /// Queue a progress message for a call.
     ///
     /// Legacy's progress arrives from inside `runToolUse`; a runner here can
@@ -662,6 +727,9 @@ impl<A> StreamingToolExecutor<A> {
     /// [`Self::next_action`] does.
     pub fn start_ready_safe(&mut self) -> Option<ToolStart> {
         self.drain_live_progress();
+        while let Ok(completion) = self.rx.try_recv() {
+            self.apply_completion(completion);
+        }
         loop {
             match self.start_next_filtered(true) {
                 StartOutcome::Started(start) => return Some(start),
@@ -828,13 +896,10 @@ impl<A> StreamingToolExecutor<A> {
                 break;
             }
             if !self.can_execute(concurrency_safe) {
-                if !concurrency_safe {
-                    // `:147-149`: stop, because order matters for exclusive
-                    // calls and nothing behind them may start.
-                    break;
-                }
-                index += 1;
-                continue;
+                // A full safe group cannot admit any later safe call either.
+                // Stop here so queued calls keep their arrival order and no
+                // call behind an exclusive barrier can jump ahead.
+                break;
             }
             let id = self.tools[index].id.clone();
             let call = self.tools[index].call.clone();
@@ -865,7 +930,9 @@ impl<A> StreamingToolExecutor<A> {
 
     fn can_execute(&self, concurrency_safe: bool) -> bool {
         self.executing_total == 0
-            || (concurrency_safe && self.executing_total == self.executing_safe)
+            || (concurrency_safe
+                && self.executing_total == self.executing_safe
+                && self.executing_total < self.max_parallel)
     }
 
     fn apply_completion(&mut self, completion: Completion<A>) {
@@ -887,7 +954,9 @@ impl<A> StreamingToolExecutor<A> {
         // is cancelled by the synthetic message in `synthetic_result`.
         let cascade = completion.result.is_error && self.tools[index].call.name == "Bash";
         let result = match self.abort_reason(index) {
-            Some(reason) if !completion.result.is_error => self.synthetic_result(index, reason),
+            Some(reason) if !completion.result.is_error && !self.preserve_started_results => {
+                self.synthetic_result(index, reason)
+            }
             _ => completion.result,
         };
         let description = describe_call(&self.tools[index].call);
@@ -1074,6 +1143,207 @@ mod tests {
         }
     }
 
+    mod durable_receipt_properties {
+        use super::*;
+        use proptest::prelude::*;
+        use std::collections::VecDeque;
+
+        type Tag = (usize, u64);
+        const FROZEN: &str = "not executed: property driver froze admission";
+        #[derive(Default)]
+        struct Receipt {
+            started: bool,
+            yielded: bool,
+            safe: bool,
+            first: Option<(ToolResult, Option<Tag>)>,
+        }
+        struct Model {
+            executor: StreamingToolExecutor<Tag>,
+            slots: Vec<Receipt>,
+            mailbox: VecDeque<(usize, ToolResult, Option<Tag>)>,
+            cancelled: Arc<AtomicBool>,
+            frozen: bool,
+            limit: usize,
+        }
+        impl Model {
+            fn new(safe: &[bool], limit: usize) -> Self {
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let probe = Arc::clone(&cancelled);
+                let mut executor = StreamingToolExecutor::new()
+                    .with_preserved_started_results()
+                    .with_max_parallel(limit)
+                    .with_cancel(Arc::new(move || probe.load(Ordering::SeqCst)));
+                for (i, safe) in safe.iter().enumerate() {
+                    let name = if *safe { "Read" } else { "Write" };
+                    executor.add_tool(call(&format!("receipt-{i}"), name, json!({})), ToolSpec::known_call(name));
+                }
+                Self { executor, slots: safe.iter().map(|safe| Receipt { safe: *safe, ..Default::default() }).collect(), mailbox: VecDeque::new(), cancelled, frozen: false, limit }
+            }
+            // Receipt oracle: first delivery accepted only after admission.
+            // It has no cursor, priority rule, or expected start/yield ordering.
+            fn accept(&mut self, i: usize, result: ToolResult, tag: Option<Tag>) {
+                if let Some(slot) = self.slots.get_mut(i) {
+                    if slot.started && !slot.yielded && slot.first.is_none() {
+                        slot.first = Some((result, tag));
+                    }
+                }
+            }
+            fn submit(&mut self, i: usize, serial: u64, failed: bool, channel: bool) {
+                let id = format!("receipt-{i}");
+                let mut result = if failed {
+                    ToolResult::failure(&id, format!("real failure {serial}"))
+                } else {
+                    ToolResult::success(&id, format!("real success {serial}"))
+                };
+                result.error_flag = Some(failed);
+                result.content_blocks = Some(vec![json!({"type":"text", "text":format!("payload {serial}")})]);
+                let tag = Some((i, serial));
+                let completion = Completion { id, result: result.clone(), progress: Vec::new(), attachment: tag };
+                if channel {
+                    self.mailbox.push_back((i, result, tag));
+                    self.executor.sender().send(completion).unwrap();
+                } else {
+                    self.accept(i, result, tag);
+                    self.executor.complete(completion);
+                }
+            }
+            fn observe(&mut self, message: ExecutorMessage<Tag>) {
+                let ExecutorMessage::Result { result, attachment } = message else {
+                    panic!("this receipt-only model never sends progress");
+                };
+                let i: usize = result.id.strip_prefix("receipt-").unwrap().parse().unwrap();
+                let cancelled = self.cancelled.load(Ordering::SeqCst);
+                let slot = self.slots.get_mut(i).expect("unknown IDs cannot yield");
+                assert!(!slot.yielded, "a receipt yielded twice: {i}");
+                if slot.started {
+                    let expected = slot.first.as_ref().expect("started calls require real receipts");
+                    assert_eq!((&result, &attachment), (&expected.0, &expected.1));
+                } else {
+                    assert!(result.is_error, "an unstarted call cannot claim success");
+                    assert_eq!(attachment, None);
+                    assert!((cancelled && result == ToolResult::failure(&result.id, crate::permissions::REJECT_MESSAGE))
+                        || (self.frozen && result == ToolResult::failure(&result.id, FROZEN)));
+                }
+                slot.yielded = true;
+            }
+            fn started(&mut self, start: ToolStart) {
+                let i: usize = start.id.strip_prefix("receipt-").unwrap().parse().unwrap();
+                assert!(!self.frozen && !self.cancelled.load(Ordering::SeqCst));
+                let active: Vec<_> = self.slots.iter().filter(|s| s.started && s.first.is_none() && !s.yielded).collect();
+                assert!(active.is_empty() || (start.concurrency_safe && active.iter().all(|s| s.safe) && active.len() < self.limit));
+                let slot = &mut self.slots[i];
+                assert!(!slot.started && !slot.yielded, "a call started twice");
+                assert_eq!(start.concurrency_safe, slot.safe);
+                slot.started = true;
+            }
+            fn flush(&mut self) {
+                while let Some((i, result, tag)) = self.mailbox.pop_front() {
+                    self.accept(i, result, tag);
+                }
+                for message in self.executor.finish() {
+                    self.observe(message);
+                }
+            }
+            fn pump(&mut self) {
+                self.flush();
+                // Never enter next_action's 50ms wait: the random schedule
+                // uses the nonblocking safe pump while a receipt is owed.
+                if self.slots.iter().any(|s| s.started && s.first.is_none() && !s.yielded) {
+                    if let Some(start) = self.executor.start_ready_safe() {
+                        self.started(start);
+                    }
+                } else {
+                    match self.executor.next_action() {
+                        ExecutorAction::Start(start) => self.started(start),
+                        ExecutorAction::Update(message) => self.observe(message),
+                        ExecutorAction::Done => assert!(self.slots.iter().all(|s| s.yielded)),
+                        ExecutorAction::Wait => panic!("no admitted call owes a receipt"),
+                    }
+                }
+            }
+            fn cancel(&mut self) {
+                self.cancelled.store(true, Ordering::SeqCst);
+            }
+            fn freeze(&mut self) {
+                self.frozen = true;
+                self.executor.cancel_and_preserve_started(FROZEN);
+            }
+            fn finish_case(mut self) {
+                // Fair tail: stop remaining admission, consume buffered FIFO
+                // deliveries, then ensure every started worker reports once.
+                self.freeze();
+                self.flush();
+                for i in 0..self.slots.len() {
+                    if self.slots[i].started && self.slots[i].first.is_none() && !self.slots[i].yielded {
+                        self.submit(i, 10_000 + i as u64, false, false);
+                    }
+                }
+                self.flush();
+                assert!(self.slots.iter().all(|s| s.yielded));
+                // Late duplicates and unknown IDs cannot reopen terminal calls.
+                for i in 0..self.slots.len() + 1 {
+                    self.submit(i, 20_000 + i as u64, true, i % 2 == 0);
+                }
+                self.flush();
+                for _ in 0..2 {
+                    assert!(matches!(self.executor.next_action(), ExecutorAction::Done));
+                    assert!(self.executor.finish().is_empty());
+                }
+            }
+        }
+
+        proptest! {
+            #![proptest_config(proptest::test_runner::Config::with_cases(128))]
+            #[test]
+            fn started_receipts_survive_cancel_freeze_and_delivery_interleavings(
+                rest in prop::collection::vec(any::<bool>(), 0..6),
+                limit in 1usize..5,
+                events in prop::collection::vec((0u8..8, any::<u8>(), any::<bool>()), 0..32),
+            ) {
+                let safe: Vec<_> = std::iter::once(true).chain(rest).collect();
+                let orders = [[0,1,2], [0,2,1], [1,0,2], [1,2,0], [2,0,1], [2,1,0]];
+                // Every generated case covers both receipt routes and every
+                // cancel/freeze vs completion vs pump permutation after Start.
+                for freeze in [false, true] {
+                    for channel in [false, true] {
+                        for order in orders {
+                            let mut model = Model::new(&safe, limit);
+                            model.submit(safe.len(), 0, false, false);
+                            model.submit(safe.len() + 1, 1, true, true);
+                            model.pump(); // First Read is admitted, no real I/O.
+                            for action in order {
+                                match action {
+                                    0 if freeze => model.freeze(),
+                                    0 => model.cancel(),
+                                    1 => {
+                                        model.submit(0, 2, false, channel);
+                                        model.submit(0, 3, true, channel); // contradictory duplicate
+                                    }
+                                    _ => model.pump(),
+                                }
+                            }
+                            for (step, &(kind, raw, failed)) in events.iter().enumerate() {
+                                let i = usize::from(raw) % (safe.len() + 2);
+                                let serial = 10 + step as u64 * 2;
+                                match kind {
+                                    0..=3 => {
+                                        model.submit(i, serial, failed, kind % 2 != 0);
+                                        if kind >= 2 { model.submit(i, serial + 1, !failed, kind % 2 != 0); }
+                                    }
+                                    4 => model.cancel(),
+                                    5 => model.freeze(),
+                                    6 => model.pump(),
+                                    _ => model.flush(),
+                                }
+                            }
+                            model.finish_case();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn tools(dir: &std::path::Path) -> LocalTools {
         LocalTools::new(dir).unwrap()
     }
@@ -1194,6 +1464,36 @@ mod tests {
     }
 
     #[test]
+    fn malformed_tool_arguments_stop_admission_without_erasing_running_results() {
+        let mut executor = StreamingToolExecutor::<()>::new();
+        executor.add_tool(
+            call("running", "Read", json!({"file_path":"a"})),
+            ToolSpec::known_call("Read"),
+        );
+        executor.add_tool(
+            call("queued", "Write", json!({"file_path":"b","content":"x"})),
+            ToolSpec::known_call("Write"),
+        );
+        let start = executor.start_ready_safe().expect("the safe call starts early");
+        executor.stop_queued("not executed: provider supplied invalid tool arguments");
+        assert!(!start.abort.load(Ordering::SeqCst));
+        assert!(executor.start_ready_safe().is_none());
+        assert_eq!(executor.calls().iter().map(|call| call.id.as_str()).collect::<Vec<_>>(), ["running", "queued"]);
+        // Cancellation during settlement cannot rewrite an action that the
+        // worker already completed into a fictional non-execution result.
+        executor.cancel();
+        executor.complete(Completion::new("running", ToolResult::success("running", "actual file bytes")));
+        let messages = drive_inline(&mut executor, |_| panic!("no new call may start"));
+        assert_eq!(result_ids(&messages), ["running", "queued"]);
+        let ExecutorMessage::Result { result: running, .. } = &messages[0] else { panic!("running result missing") };
+        assert!(!running.is_error);
+        assert_eq!(running.content, "actual file bytes");
+        let ExecutorMessage::Result { result: queued, .. } = &messages[1] else { panic!("queued result missing") };
+        assert!(queued.is_error);
+        assert!(queued.content.contains("not executed"));
+    }
+
+    #[test]
     fn a_safe_call_may_start_beside_another_safe_call() {
         let mut executor = StreamingToolExecutor::<()>::new();
         for id in ["a", "b"] {
@@ -1210,6 +1510,90 @@ mod tests {
             panic!("the second safe call must start beside the first");
         };
         assert_eq!(second.id, "b");
+    }
+
+    #[test]
+    fn a_wide_streamed_batch_uses_four_slots_and_refills_after_completion() {
+        let mut executor = StreamingToolExecutor::<()>::new();
+        for index in 0..20 {
+            executor.add_tool(
+                call(&format!("read-{index}"), "Read", json!({"file_path":"x"})),
+                ToolSpec::known_call("Read"),
+            );
+        }
+        for index in 0..4 {
+            let start = executor.start_ready_safe().expect("a slot is available");
+            assert_eq!(start.id, format!("read-{index}"));
+        }
+        assert!(executor.start_ready_safe().is_none());
+        assert_eq!(executor.status("read-4"), Some(ToolStatus::Queued));
+        assert!(matches!(executor.next_action(), ExecutorAction::Wait));
+        executor
+            .sender()
+            .send(Completion::new(
+                "read-1",
+                ToolResult::success("read-1", "done"),
+            ))
+            .unwrap();
+        assert_eq!(
+            executor.start_ready_safe().map(|start| start.id),
+            Some("read-4".to_owned()),
+            "one completion releases exactly one slot, including mid-stream"
+        );
+        assert!(executor.start_ready_safe().is_none());
+        assert_eq!(executor.executing_total, 4);
+        assert_eq!(executor.status("read-5"), Some(ToolStatus::Queued));
+    }
+
+    #[test]
+    fn configured_parallel_slots_preserve_exclusive_barriers() {
+        let mut executor = StreamingToolExecutor::<()>::new().with_max_parallel(2);
+        for (id, name) in [
+            ("a", "Read"),
+            ("b", "Read"),
+            ("c", "Read"),
+            ("write", "Write"),
+            ("after", "Read"),
+        ] {
+            executor.add_tool(call(id, name, json!({})), ToolSpec::known_call(name));
+        }
+        assert_eq!(executor.start_ready_safe().unwrap().id, "a");
+        assert_eq!(executor.start_ready_safe().unwrap().id, "b");
+        assert!(executor.start_ready_safe().is_none());
+        executor.complete(Completion::new("a", ToolResult::success("a", "done")));
+        assert_eq!(executor.start_ready_safe().unwrap().id, "c");
+        assert!(executor.start_ready_safe().is_none());
+        executor.complete(Completion::new("b", ToolResult::success("b", "done")));
+        assert!(executor.start_ready_safe().is_none());
+        assert_eq!(executor.status("after"), Some(ToolStatus::Queued));
+        executor.complete(Completion::new("c", ToolResult::success("c", "done")));
+        let write = loop {
+            match executor.next_action() {
+                ExecutorAction::Update(_) => {}
+                ExecutorAction::Start(start) => break start,
+                other => panic!("the exclusive call must start next: {other:?}"),
+            }
+        };
+        assert_eq!(write.id, "write");
+        assert_eq!(executor.executing_total, 1);
+        assert!(executor.start_ready_safe().is_none());
+        executor.complete(Completion::new(
+            "write",
+            ToolResult::success("write", "done"),
+        ));
+        assert_eq!(executor.start_ready_safe().unwrap().id, "after");
+    }
+
+    #[test]
+    fn a_zero_parallel_limit_still_allows_one_call_to_make_progress() {
+        let mut executor = StreamingToolExecutor::<()>::new().with_max_parallel(0);
+        for id in ["a", "b"] {
+            executor.add_tool(call(id, "Read", json!({})), ToolSpec::known_call("Read"));
+        }
+        assert_eq!(executor.start_ready_safe().unwrap().id, "a");
+        assert!(executor.start_ready_safe().is_none());
+        executor.complete(Completion::new("a", ToolResult::success("a", "done")));
+        assert_eq!(executor.start_ready_safe().unwrap().id, "b");
     }
 
     #[test]
@@ -1558,6 +1942,151 @@ mod tests {
         };
         assert!(result.is_error);
         assert_eq!(result.content, crate::permissions::REJECT_MESSAGE);
+    }
+
+    #[test]
+    fn cancellation_stops_queued_calls_but_preserves_started_results() {
+        let mut executor = StreamingToolExecutor::<()>::new();
+        executor.add_tool(
+            call("started", "Read", json!({"file_path":"a"})),
+            ToolSpec::known_call("Read"),
+        );
+        executor.add_tool(
+            call("queued", "Write", json!({"file_path":"b","content":"x"})),
+            ToolSpec::known_call("Write"),
+        );
+        let ExecutorAction::Start(start) = executor.next_action() else {
+            panic!("the first call should start before cancellation");
+        };
+
+        executor.cancel_and_preserve_started("not executed: request cancelled");
+        assert!(start.abort.load(Ordering::SeqCst));
+        // The worker may have crossed its side-effect boundary before seeing
+        // cancellation. Its real completion must remain paired with the call.
+        executor.complete(Completion::new(
+            "started",
+            ToolResult::success("started", "side effect completed"),
+        ));
+
+        let messages = drive_inline(&mut executor, |start| {
+            panic!("a queued call must not start after cancellation: {}", start.id)
+        });
+        assert_eq!(result_ids(&messages), ["started", "queued"]);
+        let ExecutorMessage::Result { result, .. } = &messages[0] else {
+            panic!("started result expected");
+        };
+        assert!(!result.is_error);
+        assert_eq!(result.content, "side effect completed");
+        let ExecutorMessage::Result { result, .. } = &messages[1] else {
+            panic!("queued result expected");
+        };
+        assert!(result.is_error);
+        assert_eq!(result.content, "not executed: request cancelled");
+    }
+
+    #[test]
+    fn preserved_result_survives_external_cancel_before_inline_completion() {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let probe = Arc::clone(&cancelled);
+        let mut executor = StreamingToolExecutor::<&str>::new()
+            .with_preserved_started_results()
+            .with_cancel(Arc::new(move || probe.load(Ordering::SeqCst)));
+        executor.add_tool(
+            call("started", "Read", json!({"file_path":"a"})),
+            ToolSpec::known_call("Read"),
+        );
+        executor.add_tool(
+            call("queued", "Write", json!({"file_path":"b","content":"x"})),
+            ToolSpec::known_call("Write"),
+        );
+        let ExecutorAction::Start(_) = executor.next_action() else {
+            panic!("the first call starts before cancellation");
+        };
+
+        // The driver's previous cancellation check saw false. The tool has
+        // crossed its side-effect boundary when the token changes, and inline
+        // completion reaches apply_completion before the next driver check.
+        cancelled.store(true, Ordering::SeqCst);
+        executor.complete(Completion {
+            id: "started".into(),
+            result: ToolResult::success("started", "actual inline result"),
+            progress: Vec::new(),
+            attachment: Some("inline attachment"),
+        });
+        executor.cancel_and_preserve_started("not executed: request cancelled");
+
+        let ExecutorAction::Update(ExecutorMessage::Result { result, attachment }) =
+            executor.next_action()
+        else {
+            panic!("the started call must retain its result");
+        };
+        assert_eq!(result.id, "started");
+        assert!(!result.is_error);
+        assert_eq!(result.content, "actual inline result");
+        assert_eq!(attachment, Some("inline attachment"));
+        let ExecutorAction::Update(ExecutorMessage::Result { result, .. }) = executor.next_action()
+        else {
+            panic!("the queued call must receive a non-execution result");
+        };
+        assert_eq!(result.id, "queued");
+        assert!(result.is_error);
+        assert_eq!(result.content, "not executed: request cancelled");
+        assert!(matches!(executor.next_action(), ExecutorAction::Done));
+    }
+
+    #[test]
+    fn preserved_result_survives_external_cancel_before_channel_drain() {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let probe = Arc::clone(&cancelled);
+        let mut executor = StreamingToolExecutor::<&str>::new()
+            .with_preserved_started_results()
+            .with_cancel(Arc::new(move || probe.load(Ordering::SeqCst)));
+        executor.add_tool(
+            call("started", "Read", json!({"file_path":"a"})),
+            ToolSpec::known_call("Read"),
+        );
+        executor.add_tool(
+            call("queued", "Write", json!({"file_path":"b","content":"x"})),
+            ToolSpec::known_call("Write"),
+        );
+        let ExecutorAction::Start(_) = executor.next_action() else {
+            panic!("the first call starts before cancellation");
+        };
+        executor
+            .sender()
+            .send(Completion {
+                id: "started".into(),
+                result: ToolResult::success("started", "actual worker result"),
+                progress: Vec::new(),
+                attachment: Some("worker attachment"),
+            })
+            .unwrap();
+
+        // A worker already reported success, but next_action has not consumed
+        // its channel yet. Cancellation changes after the driver's check and
+        // before next_action folds that completion into executor state.
+        cancelled.store(true, Ordering::SeqCst);
+        let ExecutorAction::Update(ExecutorMessage::Result { result, attachment }) =
+            executor.next_action()
+        else {
+            panic!("the worker completion must retain its result");
+        };
+        assert_eq!(result.id, "started");
+        assert!(!result.is_error);
+        assert_eq!(result.content, "actual worker result");
+        assert_eq!(attachment, Some("worker attachment"));
+
+        // The later driver check may now request settlement. It must not be
+        // needed to save the already-consumed real completion above.
+        executor.cancel_and_preserve_started("not executed: request cancelled");
+        let ExecutorAction::Update(ExecutorMessage::Result { result, .. }) = executor.next_action()
+        else {
+            panic!("the queued call must receive a non-execution result");
+        };
+        assert_eq!(result.id, "queued");
+        assert!(result.is_error);
+        assert_eq!(result.content, "not executed: request cancelled");
+        assert!(matches!(executor.next_action(), ExecutorAction::Done));
     }
 
     #[test]

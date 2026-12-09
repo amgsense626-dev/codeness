@@ -149,7 +149,7 @@ pub fn is_prompt_input_mode_editable(mode: PromptInputMode) -> bool {
 pub type ContentBlock = Value;
 
 /// The `value` field: `string | Array<ContentBlockParam>`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum PromptValue {
     Text(String),
@@ -184,7 +184,7 @@ impl PromptValue {
 /// does *not* batch with `undefined` (probe trace `11.canbatch-isMeta-false-vs-undef`),
 /// and `enqueue` normalises `priority` with `??`, which fires for `undefined`
 /// but not for an explicit `false`-like value.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueuedCommand {
     pub value: PromptValue,
     pub mode: PromptInputMode,
@@ -359,7 +359,12 @@ pub struct CommandQueue {
     ops: Vec<QueueOperation>,
     audit_dropped: u64,
     audit_sink: Option<Arc<dyn QueueAuditSink>>,
+    notification_session: Arc<u8>,
 }
+
+/// Opaque capability bound to the queue's active session generation.
+#[derive(Clone, Debug)]
+pub(crate) struct TaskNotificationSession(Arc<u8>);
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 impl CommandQueue {
@@ -489,18 +494,38 @@ impl CommandQueue {
     /// host. Array order is kept because both the snapshot and the removal are
     /// plain array scans, not priority sorts.
     pub fn take_mid_turn(&mut self, max_priority: QueuePriority) -> Vec<QueuedCommand> {
-        let threshold = max_priority.rank();
-        let (matched, ops) = dequeue_all_matching(&mut self.commands, &|cmd| {
-            cmd.is_main_thread()
-                && !is_slash_command(cmd)
-                && matches!(
-                    cmd.mode,
-                    PromptInputMode::Prompt | PromptInputMode::TaskNotification
-                )
-                && cmd.effective_priority().rank() <= threshold
-        });
-        self.append_ops(ops);
-        matched
+        self.take_model_prefix(max_priority)
+    }
+
+    fn take_model_prefix(&mut self, max_priority: QueuePriority) -> Vec<QueuedCommand> {
+        let barrier = self
+            .commands
+            .iter()
+            .enumerate()
+            .filter(|(_, command)| is_host_command(command))
+            .map(|(index, command)| (command.effective_priority().rank(), index))
+            .min();
+        let mut ready = Vec::new();
+        let mut retained = Vec::new();
+        let mut operations = Vec::new();
+        for (index, command) in std::mem::take(&mut self.commands).into_iter().enumerate() {
+            let key = (command.effective_priority().rank(), index);
+            if is_model_turn_command(&command)
+                && key.0 <= max_priority.rank()
+                && barrier.is_none_or(|barrier| key < barrier)
+            {
+                operations.push(QueueOperation {
+                    operation: QueueOperationKind::Dequeue,
+                    content: None,
+                });
+                ready.push(command);
+            } else {
+                retained.push(command);
+            }
+        }
+        self.commands = retained;
+        self.append_ops(operations);
+        ready
     }
 
     /// Turn-end consumption, the port of `src/print.ts:1934-1961`'s
@@ -514,24 +539,36 @@ impl CommandQueue {
     /// the shell handler through the host's queue processor
     /// (`src/utils/queueProcessor.ts:66-92`), which this module cannot invoke.
     pub fn take_turn_end(&mut self) -> Vec<BatchedDrain> {
-        let (mut ready, ops) = dequeue_all_matching(&mut self.commands, &|cmd| {
-            cmd.is_main_thread()
-                && !is_slash_command(cmd)
-                && matches!(
-                    cmd.mode,
-                    PromptInputMode::Prompt | PromptInputMode::TaskNotification
-                )
-        });
-        self.append_ops(ops);
-        if ready.is_empty() {
-            return Vec::new();
+        let mut batches = Vec::new();
+        while let Some(batch) = self.take_next_turn_end() {
+            batches.push(batch);
         }
-        let (batches, error) = drain_all_batched(&mut ready, &is_main_thread);
-        debug_assert!(
-            error.is_none(),
-            "take_turn_end filters out the only unsupported mode (bash)"
-        );
         batches
+    }
+
+    fn take_next_turn_end(&mut self) -> Option<BatchedDrain> {
+        if !self
+            .peek(Some(&is_interactive_command))
+            .is_some_and(is_model_turn_command)
+        {
+            return None;
+        }
+        let head = self.dequeue(Some(&is_interactive_command))?;
+        let mut batch = vec![head.clone()];
+        if head.mode == PromptInputMode::Prompt {
+            while self
+                .peek(Some(&is_interactive_command))
+                .is_some_and(|next| {
+                    is_model_turn_command(next) && can_batch_with(&head, Some(next))
+                })
+            {
+                batch.push(self.dequeue(Some(&is_interactive_command))?);
+            }
+        }
+        Some(BatchedDrain {
+            command: merge_batch(&head, &batch),
+            batch,
+        })
     }
 
     /// `clearCommandQueue` (`messageQueueManager.ts:318-324`): empty the queue,
@@ -671,6 +708,36 @@ impl TurnQueue {
         })
     }
 
+    /// Capture the active session identity for detached notification
+    /// producers. Reset replaces this identity under the queue lock.
+    pub(crate) fn notification_session(&self) -> TaskNotificationSession {
+        self.with(|queue| TaskNotificationSession(queue.notification_session.clone()))
+    }
+
+    /// Enqueue only while the captured session identity remains active.
+    /// Returns false when a reset invalidated this producer.
+    pub(crate) fn enqueue_task_notification_for_session(
+        &self,
+        session: &TaskNotificationSession,
+        value: &str,
+        agent_id: Option<&str>,
+    ) -> bool {
+        let command = QueuedCommand {
+            mode: PromptInputMode::TaskNotification,
+            agent_id: agent_id.map(str::to_string),
+            priority: None,
+            ..QueuedCommand::prompt(value)
+        };
+        self.with(|queue| {
+            if !Arc::ptr_eq(&queue.notification_session, &session.0) {
+                return false;
+            }
+            let (_, op) = enqueue_pending_notification(queue.commands_mut(), command);
+            queue.push_op(op);
+            true
+        })
+    }
+
     pub fn len(&self) -> usize {
         self.with(|queue| queue.len())
     }
@@ -728,6 +795,7 @@ impl TurnQueue {
             queue.audit_dropped += queue.ops.len() as u64;
             queue.ops.clear();
             queue.commands.clear();
+            queue.notification_session = Arc::new(0);
             QueueAuditFlush {
                 sent: flushed.sent,
                 dropped: queue.audit_dropped,
@@ -743,6 +811,26 @@ impl TurnQueue {
     /// The turn-end drain (`src/print.ts:1934-1961`).
     pub fn take_turn_end(&self) -> Vec<BatchedDrain> {
         self.with(|queue| queue.take_turn_end())
+    }
+
+    pub(crate) fn take_next_turn_end(&self) -> Option<BatchedDrain> {
+        self.with(CommandQueue::take_next_turn_end)
+    }
+
+    pub(crate) fn take_host_command(&self) -> Option<QueuedCommand> {
+        self.with(|queue| {
+            if !queue
+                .peek(Some(&is_interactive_command))
+                .is_some_and(is_host_command)
+            {
+                return None;
+            }
+            queue.dequeue(Some(&is_interactive_command))
+        })
+    }
+
+    pub(crate) fn take_interactive_command(&self) -> Option<QueuedCommand> {
+        self.with(|queue| queue.dequeue(Some(&is_interactive_command)))
     }
 
     /// `clearCommandQueue`: ESC cancellation discards queued work.
@@ -776,6 +864,7 @@ impl TurnQueue {
     pub fn reset_for_session(&self) -> Vec<QueueOperation> {
         self.with(|queue| {
             queue.commands.clear();
+            queue.notification_session = Arc::new(0);
             std::mem::take(&mut queue.ops)
         })
     }
@@ -790,6 +879,16 @@ impl TurnQueue {
         pasted_contents: Vec<Value>,
         limit: usize,
     ) -> PromptEnqueueOutcome {
+        self.try_enqueue_user_prompt_with_routing(value, pasted_contents, limit, false)
+    }
+
+    pub(crate) fn try_enqueue_user_prompt_with_routing(
+        &self,
+        value: &str,
+        pasted_contents: Vec<Value>,
+        limit: usize,
+        skip_slash_commands: bool,
+    ) -> PromptEnqueueOutcome {
         let trimmed = value.trim();
         if trimmed.is_empty() {
             return PromptEnqueueOutcome::Empty;
@@ -802,16 +901,16 @@ impl TurnQueue {
                 command.is_main_thread()
                     && command.mode == PromptInputMode::Prompt
                     && command.origin.is_none()
+                    && command.skip_slash_commands.unwrap_or(false) == skip_slash_commands
                     && command.pasted_contents == pasted_contents
                     && matches!(&command.value, PromptValue::Text(text) if text == trimmed)
             });
             if duplicate {
                 return PromptEnqueueOutcome::Duplicate;
             }
-            let (stored, op) = enqueue(
-                queue.commands_mut(),
-                QueuedCommand::prompt(trimmed).with_pasted_contents(pasted_contents),
-            );
+            let mut command = QueuedCommand::prompt(trimmed).with_pasted_contents(pasted_contents);
+            command.skip_slash_commands = skip_slash_commands.then_some(true);
+            let (stored, op) = enqueue(queue.commands_mut(), command);
             queue.push_op(op);
             PromptEnqueueOutcome::Enqueued(stored)
         })
@@ -1203,7 +1302,53 @@ pub fn pop_all_editable(
         return None;
     }
 
-    let queued_texts: Vec<String> = editable.iter().map(|c| c.value.extract_text()).collect();
+    let mut images = Vec::new();
+    let mut used_ids: std::collections::BTreeSet<u64> =
+        paste_reference_ids(current_input).into_iter().collect();
+    let mut next_image_id = image_id_base.max(1);
+    let mut queued_texts = Vec::new();
+    for command in &editable {
+        let mut replacements = std::collections::BTreeMap::new();
+        let mut extra_chips = Vec::new();
+        for image in &command.pasted_contents {
+            if image["type"] != "image" {
+                continue;
+            }
+            let Some(original_id) = image.get("id").and_then(Value::as_u64) else {
+                continue;
+            };
+            let id = if original_id > 0 && used_ids.insert(original_id) {
+                original_id
+            } else {
+                reserve_image_id(&mut next_image_id, &mut used_ids)
+            };
+            let mut image = image.clone();
+            image["id"] = serde_json::json!(id);
+            if let std::collections::btree_map::Entry::Vacant(entry) =
+                replacements.entry(original_id)
+            {
+                entry.insert(id);
+            } else {
+                extra_chips.push(format!("[Image #{id}]"));
+            }
+            images.push(image);
+        }
+        let source = command.value.extract_text();
+        let mut text = remap_image_references(&source, &replacements);
+        for mut image in extract_images_from_value(&command.value, 1).0 {
+            let id = reserve_image_id(&mut next_image_id, &mut used_ids);
+            image["id"] = serde_json::json!(id);
+            extra_chips.push(format!("[Image #{id}]"));
+            images.push(image);
+        }
+        if !extra_chips.is_empty() {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&extra_chips.join("\n"));
+        }
+        queued_texts.push(text);
+    }
     let mut parts: Vec<&str> = queued_texts.iter().map(String::as_str).collect();
     parts.push(current_input);
     let text = parts
@@ -1214,23 +1359,6 @@ pub fn pop_all_editable(
     // Legacy measures with JS `String.length` = UTF-16 code units, not
     // characters: an astral-plane emoji counts 2 here and 1 in `chars()`.
     let cursor_offset = queued_texts.join("\n").encode_utf16().count() + 1 + current_cursor_offset;
-
-    let mut images = Vec::new();
-    let mut next_image_id = image_id_base;
-    for command in &editable {
-        // `cmd.pastedContents` records keep their original id so image-store
-        // lookups still resolve after the edit (`:452-457`).
-        images.extend(
-            command
-                .pasted_contents
-                .iter()
-                .filter(|content| content.get("type").and_then(Value::as_str) == Some("image"))
-                .cloned(),
-        );
-        let (command_images, next) = extract_images_from_value(&command.value, next_image_id);
-        images.extend(command_images);
-        next_image_id = next;
-    }
 
     let ops = editable
         .iter()
@@ -1253,6 +1381,59 @@ pub fn pop_all_editable(
         },
         ops,
     ))
+}
+
+fn paste_reference_ids(text: &str) -> Vec<u64> {
+    let mut ids = Vec::new();
+    for prefix in ["[Image #", "[Pasted text #", "[...Truncated text #"] {
+        let mut remaining = text;
+        while let Some(start) = remaining.find(prefix) {
+            remaining = &remaining[start + prefix.len()..];
+            let end = remaining.bytes().take_while(u8::is_ascii_digit).count();
+            if let Ok(id) = remaining[..end].parse() {
+                ids.push(id);
+            }
+            remaining = &remaining[end..];
+        }
+    }
+    ids
+}
+
+fn reserve_image_id(next: &mut u64, used: &mut std::collections::BTreeSet<u64>) -> u64 {
+    while !used.insert(*next) {
+        *next = next.wrapping_add(1).max(1);
+    }
+    let id = *next;
+    *next = next.wrapping_add(1).max(1);
+    id
+}
+
+fn remap_image_references(
+    text: &str,
+    replacements: &std::collections::BTreeMap<u64, u64>,
+) -> String {
+    let mut remaining = text;
+    let mut result = String::new();
+    while let Some(start) = remaining.find("[Image #") {
+        result.push_str(&remaining[..start]);
+        remaining = &remaining[start..];
+        let Some(end) = remaining.find(']') else {
+            break;
+        };
+        let chip = &remaining[..=end];
+        if let Some(id) = chip["[Image #".len()..chip.len() - 1]
+            .parse::<u64>()
+            .ok()
+            .and_then(|id| replacements.get(&id))
+        {
+            result.push_str(&format!("[Image #{id}]"));
+        } else {
+            result.push_str(chip);
+        }
+        remaining = &remaining[end + 1..];
+    }
+    result.push_str(remaining);
+    result
 }
 
 /// `extractImagesFromValue` (`messageQueueManager.ts:387-411`): the base64
@@ -1369,6 +1550,29 @@ pub fn is_slash_command(cmd: &QueuedCommand) -> bool {
     value.trim_start().starts_with('/') && cmd.skip_slash_commands != Some(true)
 }
 
+pub(crate) fn is_host_command(command: &QueuedCommand) -> bool {
+    command.is_main_thread()
+        && command.is_meta != Some(true)
+        && (command.mode == PromptInputMode::Bash
+            || (command.mode == PromptInputMode::Prompt
+                && command.skip_slash_commands != Some(true)
+                && (is_slash_command(command)
+                    || matches!(&command.value, PromptValue::Text(text) if text.trim_start().starts_with('!')))))
+}
+
+fn is_model_turn_command(command: &QueuedCommand) -> bool {
+    command.is_main_thread()
+        && !is_host_command(command)
+        && matches!(
+            command.mode,
+            PromptInputMode::Prompt | PromptInputMode::TaskNotification
+        )
+}
+
+fn is_interactive_command(command: &QueuedCommand) -> bool {
+    is_host_command(command) || is_model_turn_command(command)
+}
+
 /// `hasCommandsInQueue` (`messageQueueManager.ts:104-106`).
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn has_commands_in_queue(queue: &[QueuedCommand]) -> bool {
@@ -1425,11 +1629,84 @@ pub fn merge_batch(head: &QueuedCommand, batch: &[QueuedCommand]) -> QueuedComma
     if batch.len() < 2 {
         return head.clone();
     }
-    let values: Vec<PromptValue> = batch.iter().map(|c| c.value.clone()).collect();
+    let mut used_ids = std::collections::BTreeSet::new();
+    let mut next_id = batch
+        .iter()
+        .flat_map(|command| &command.pasted_contents)
+        .filter_map(|paste| paste["id"].as_u64())
+        .max()
+        .unwrap_or(0)
+        .wrapping_add(1)
+        .max(1);
+    let normalized: Vec<_> = batch
+        .iter()
+        .map(|command| {
+            let mut command = command.clone();
+            let mut replacements = std::collections::BTreeMap::new();
+            let mut extra_chips = Vec::new();
+            for paste in &mut command.pasted_contents {
+                if paste["type"] != "image" {
+                    continue;
+                }
+                let Some(original_id) = paste["id"].as_u64() else {
+                    continue;
+                };
+                let id = if original_id > 0 && used_ids.insert(original_id) {
+                    original_id
+                } else {
+                    reserve_image_id(&mut next_id, &mut used_ids)
+                };
+                if let std::collections::btree_map::Entry::Vacant(entry) =
+                    replacements.entry(original_id)
+                {
+                    entry.insert(id);
+                } else {
+                    extra_chips.push(format!("[Image #{id}]"));
+                }
+                paste["id"] = serde_json::json!(id);
+            }
+            match &mut command.value {
+                PromptValue::Text(text) => *text = remap_image_references(text, &replacements),
+                PromptValue::Blocks(blocks) => {
+                    for block in blocks {
+                        if block["type"] == "text"
+                            && let Some(text) = block["text"].as_str()
+                        {
+                            block["text"] =
+                                serde_json::json!(remap_image_references(text, &replacements));
+                        }
+                    }
+                }
+            }
+            if !extra_chips.is_empty() {
+                let chips = extra_chips.join("\n");
+                match &mut command.value {
+                    PromptValue::Text(text) => {
+                        if !text.is_empty() {
+                            text.push('\n');
+                        }
+                        text.push_str(&chips);
+                    }
+                    PromptValue::Blocks(blocks) => {
+                        blocks.push(serde_json::json!({"type":"text","text":chips}))
+                    }
+                }
+            }
+            command
+        })
+        .collect();
+    let values: Vec<PromptValue> = normalized
+        .iter()
+        .map(|command| command.value.clone())
+        .collect();
     let last_uuid = batch.iter().rev().find_map(|c| c.uuid.clone());
     QueuedCommand {
         value: join_prompt_values(&values),
         uuid: last_uuid.or_else(|| head.uuid.clone()),
+        pasted_contents: normalized
+            .iter()
+            .flat_map(|command| command.pasted_contents.iter().cloned())
+            .collect(),
         ..head.clone()
     }
 }
@@ -2058,7 +2335,7 @@ mod tests {
         );
         enqueue(&mut q, cmd("second", PromptInputMode::Prompt, None));
         let (result, _) = pop_all_editable(&mut q, "", 0, 40).unwrap();
-        assert_eq!(result.text, "bridge\nsecond");
+        assert_eq!(result.text, "bridge\n[Image #40]\n[Image #41]\nsecond");
         assert_eq!(
             result.images,
             vec![
@@ -2638,6 +2915,323 @@ mod tests {
     }
 
     #[test]
+    fn host_command_drain_preserves_literal_routing_and_distinguishes_duplicate_intents() {
+        let queue = TurnQueue::new();
+        assert!(matches!(
+            queue.try_enqueue_user_prompt_with_routing("/status", Vec::new(), 8, true),
+            PromptEnqueueOutcome::Enqueued(_)
+        ));
+        assert!(matches!(
+            queue.try_enqueue_user_prompt_with_routing("/status", Vec::new(), 8, false),
+            PromptEnqueueOutcome::Enqueued(_)
+        ));
+        assert!(matches!(
+            queue.try_enqueue_user_prompt_with_routing("/status", Vec::new(), 8, true),
+            PromptEnqueueOutcome::Duplicate
+        ));
+        assert_eq!(queue.len(), 2);
+        assert!(queue.take_host_command().is_none());
+        let ordinary = queue.take_turn_end();
+        assert_eq!(ordinary.len(), 1);
+        assert_eq!(ordinary[0].command.skip_slash_commands, Some(true));
+        assert_eq!(ordinary[0].command.value.extract_text(), "/status");
+        let host = queue.take_host_command().unwrap();
+        assert_eq!(host.value.extract_text(), "/status");
+        assert_eq!(host.skip_slash_commands, None);
+        assert!(queue.take_host_command().is_none());
+    }
+
+    #[test]
+    fn host_barriers_stop_mid_between_and_end_drains_without_erasing_later_work() {
+        for host in ["/exit", "/model replacement", "!echo host"] {
+            for threshold in [QueuePriority::Next, QueuePriority::Later] {
+                let queue = TurnQueue::new();
+                queue.enqueue_user_prompt("before");
+                let barrier = queue.enqueue_user_prompt(host).unwrap();
+                let after = queue.enqueue_user_prompt("after").unwrap();
+                assert_eq!(
+                    queue
+                        .take_between_rounds(threshold)
+                        .iter()
+                        .map(|command| command.value.extract_text())
+                        .collect::<Vec<_>>(),
+                    vec!["before"]
+                );
+                assert!(queue.take_between_rounds(threshold).is_empty());
+                assert!(queue.take_turn_end().is_empty());
+                assert_eq!(queue.snapshot(), vec![barrier.clone(), after.clone()]);
+                assert_eq!(queue.take_host_command(), Some(barrier));
+                assert_eq!(queue.take_next_turn_end().unwrap().batch, vec![after]);
+                assert!(queue.is_empty());
+            }
+        }
+        let queue = TurnQueue::new();
+        queue.enqueue_user_prompt("A");
+        queue.enqueue_user_prompt("/exit");
+        queue.enqueue_user_prompt("B");
+        let first = queue.take_next_turn_end().unwrap();
+        assert_eq!(first.command.value.extract_text(), "A");
+        assert_eq!(first.batch.len(), 1);
+        assert!(queue.take_next_turn_end().is_none());
+        assert_eq!(
+            queue
+                .snapshot()
+                .iter()
+                .map(|command| command.value.extract_text())
+                .collect::<Vec<_>>(),
+            vec!["/exit", "B"]
+        );
+    }
+
+    #[test]
+    fn later_host_barrier_does_not_block_earlier_rank_notifications_or_literal_meta_work() {
+        let queue = TurnQueue::new();
+        let mut host = QueuedCommand::prompt("/exit");
+        host.priority = Some(QueuePriority::Later);
+        queue.enqueue_command(host);
+        let mut child = QueuedCommand::prompt("/child");
+        child.agent_id = Some("child".into());
+        child.priority = Some(QueuePriority::Now);
+        let child = queue.enqueue_command(child);
+        let mut literal = QueuedCommand::prompt("/status");
+        literal.skip_slash_commands = Some(true);
+        let literal = queue.enqueue_command(literal);
+        let mut meta = QueuedCommand::prompt("/bypass on");
+        meta.is_meta = Some(true);
+        let meta = queue.enqueue_command(meta);
+        let mut notification = QueuedCommand::prompt("notice");
+        notification.mode = PromptInputMode::TaskNotification;
+        notification.priority = Some(QueuePriority::Now);
+        let notification = queue.enqueue_command(notification);
+        assert_eq!(
+            queue.take_between_rounds(QueuePriority::Next),
+            vec![literal, meta, notification]
+        );
+        assert_eq!(
+            queue.take_host_command().unwrap().value.extract_text(),
+            "/exit"
+        );
+        assert_eq!(queue.snapshot(), vec![child]);
+    }
+
+    #[test]
+    fn next_turn_end_takes_only_one_batch_and_keeps_later_uuid_payload_and_audit() {
+        let queue = TurnQueue::new();
+        let mut first = QueuedCommand::prompt("first");
+        first.workload = Some("first-workload".into());
+        let first = queue.enqueue_command(first);
+        let mut second = QueuedCommand::prompt("second [Image #1]").with_pasted_contents(vec![
+            serde_json::json!({"id":1,"type":"image","content":"BBBB"}),
+        ]);
+        second.workload = Some("second-workload".into());
+        second.uuid = Some("untouched-second".into());
+        second.priority = Some(QueuePriority::Later);
+        let second = queue.enqueue_command(second);
+        queue.drain_ops();
+        assert_eq!(queue.take_next_turn_end().unwrap().batch, vec![first]);
+        assert_eq!(queue.snapshot(), vec![second]);
+        assert_eq!(queue.drain_ops().len(), 1);
+    }
+
+    #[test]
+    fn queued_image_id_collisions_and_embedded_images_survive_edit_and_resubmit() {
+        let queue = TurnQueue::new();
+        for body in ["AAAA", "BBBB"] {
+            queue.enqueue_command(
+                QueuedCommand::prompt("look [Image #1]").with_pasted_contents(vec![
+                    serde_json::json!({"id":1,"type":"image","content":body,"filename":body}),
+                ]),
+            );
+        }
+        queue.enqueue_command(QueuedCommand {
+            value: PromptValue::Blocks(vec![
+                serde_json::json!({"type":"text","text":"embedded"}),
+                serde_json::json!({"type":"image","source":{"type":"base64","data":"CCCC","media_type":"image/png"}}),
+            ]),
+            ..QueuedCommand::prompt("")
+        });
+        let restored = queue.pop_all_editable("current [Image #1]", 0, 40).unwrap();
+        assert_eq!(
+            restored
+                .images
+                .iter()
+                .map(|image| image["id"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            vec![40, 41, 42]
+        );
+        assert_eq!(
+            restored.text,
+            "look [Image #40]\nlook [Image #41]\nembedded\n[Image #42]\ncurrent [Image #1]"
+        );
+        assert_eq!(
+            restored
+                .images
+                .iter()
+                .map(|image| image["content"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["AAAA", "BBBB", "CCCC"]
+        );
+    }
+
+    #[test]
+    fn merged_duplicate_image_ids_inside_one_command_keep_every_payload_referenced() {
+        for block_valued in [false, true] {
+            let mut first = QueuedCommand::prompt("A [Image #1]").with_pasted_contents(vec![
+                serde_json::json!({"id":1,"type":"image","content":"FIRST"}),
+                serde_json::json!({"id":1,"type":"image","content":"SECOND"}),
+            ]);
+            if block_valued {
+                first.value = PromptValue::Blocks(vec![
+                    serde_json::json!({"type":"text","text":"A [Image #1]"}),
+                ]);
+            }
+            let batch = vec![first.clone(), QueuedCommand::prompt("B")];
+            let merged = merge_batch(&first, &batch);
+            assert_eq!(
+                merged
+                    .pasted_contents
+                    .iter()
+                    .map(|paste| paste["id"].as_u64().unwrap())
+                    .collect::<Vec<_>>(),
+                vec![1, 2]
+            );
+            assert_eq!(
+                paste_reference_ids(&merged.value.extract_text()),
+                vec![1, 2]
+            );
+            let mut commands = vec![merged];
+            let (recovered, _) = pop_all_editable(&mut commands, "", 0, 100).unwrap();
+            assert_eq!(paste_reference_ids(&recovered.text), vec![1, 2]);
+            assert_eq!(
+                recovered
+                    .images
+                    .iter()
+                    .map(|paste| paste["content"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                vec!["FIRST", "SECOND"]
+            );
+            let references = paste_reference_ids(&recovered.text);
+            assert!(
+                recovered
+                    .images
+                    .iter()
+                    .all(|paste| references.contains(&paste["id"].as_u64().unwrap()))
+            );
+            assert_eq!(batch[0].pasted_contents[0]["id"], 1);
+            assert_eq!(batch[0].pasted_contents[1]["id"], 1);
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn model_drains_are_exact_rank_fifo_prefixes_before_the_first_host_barrier(
+            records in proptest::collection::vec((0u8..8, 0u8..3), 0..60),
+            threshold in 0u8..3,
+        ) {
+            let queue = TurnQueue::new();
+            let mut ordered = Vec::new();
+            for (index, (kind, rank)) in records.into_iter().enumerate() {
+                let priority = [QueuePriority::Now, QueuePriority::Next, QueuePriority::Later][usize::from(rank)];
+                let mut command = cmd(&format!("record-{index}"), PromptInputMode::Prompt, Some(priority));
+                match kind {
+                    1 => command.value = text("/exit"),
+                    2 => command.mode = PromptInputMode::Bash,
+                    3 => command.agent_id = Some("child".into()),
+                    4 => { command.value = text("/literal"); command.skip_slash_commands = Some(true); },
+                    5 => { command.value = text("/meta"); command.is_meta = Some(true); },
+                    6 => command.mode = PromptInputMode::TaskNotification,
+                    7 => command.mode = PromptInputMode::OrphanedPermission,
+                    _ => {},
+                }
+                ordered.push((rank, index, kind, queue.enqueue_command(command)));
+            }
+            let barrier = ordered.iter().filter(|(_,_,kind,_)| matches!(kind, 1 | 2)).map(|(rank,index,_,_)| (*rank,*index)).min();
+            let eligible = |rank: u8, index: usize, kind: u8| {
+                matches!(kind, 0 | 4 | 5 | 6) && rank <= threshold && barrier.is_none_or(|barrier| (rank,index) < barrier)
+            };
+            let expected: Vec<_> = ordered.iter().filter(|(rank,index,kind,_)| eligible(*rank,*index,*kind)).map(|(_,_,_,command)| command.clone()).collect();
+            let retained: Vec<_> = ordered.iter().filter(|(rank,index,kind,_)| !eligible(*rank,*index,*kind)).map(|(_,_,_,command)| command.clone()).collect();
+            let max_priority = [QueuePriority::Now, QueuePriority::Next, QueuePriority::Later][usize::from(threshold)];
+            proptest::prop_assert_eq!(queue.take_between_rounds(max_priority), expected);
+            proptest::prop_assert_eq!(queue.snapshot(), retained);
+            let mut remaining = ordered.into_iter().filter(|(rank,index,kind,_)| !eligible(*rank,*index,*kind)).collect::<Vec<_>>();
+            remaining.sort_by_key(|(rank,index,_,_)| (*rank,*index));
+            let expected_end: Vec<_> = remaining.iter().filter(|(_,_,kind,_)| !matches!(kind, 3 | 7)).take_while(|(_,_,kind,_)| !matches!(kind, 1 | 2)).map(|(_,_,_,command)| command.clone()).collect();
+            let actual_end: Vec<_> = queue.take_turn_end().into_iter().flat_map(|batch| batch.batch).collect();
+            proptest::prop_assert_eq!(actual_end, expected_end);
+        }
+
+        #[test]
+        fn queued_image_edit_recovery_never_aliases_payloads_with_duplicate_ids(
+            bodies in proptest::collection::vec("[A-Z]{1,12}", 1..20),
+            original_id in 1u64..5,
+        ) {
+            let queue = TurnQueue::new();
+            for body in &bodies {
+                queue.enqueue_command(QueuedCommand::prompt(&format!("[Image #{original_id}]")).with_pasted_contents(vec![serde_json::json!({"id":original_id,"type":"image","content":body})]));
+            }
+            let recovered = queue.pop_all_editable("", 0, 100).unwrap();
+            let ids: std::collections::BTreeSet<_> = recovered.images.iter().map(|image| image["id"].as_u64().unwrap()).collect();
+            proptest::prop_assert_eq!(ids.len(), bodies.len());
+            let payloads: Vec<_> = recovered.images.iter().map(|image| image["content"].as_str().unwrap().to_owned()).collect();
+            proptest::prop_assert_eq!(&payloads, &bodies);
+            let references = paste_reference_ids(&recovered.text);
+            proptest::prop_assert_eq!(references.len(), bodies.len());
+            proptest::prop_assert_eq!(references.into_iter().collect::<std::collections::BTreeSet<_>>(), ids);
+        }
+
+        #[test]
+        fn host_command_drain_obeys_priority_fifo_and_leaves_other_work_byte_identical(
+            records in proptest::collection::vec((0u8..6, 0u8..3), 0..50),
+        ) {
+            let queue = TurnQueue::new();
+            let mut expected = Vec::new();
+            let mut retained = Vec::new();
+            for (position, (kind, priority)) in records.into_iter().enumerate() {
+                let priority = match priority {
+                    0 => QueuePriority::Now,
+                    1 => QueuePriority::Next,
+                    _ => QueuePriority::Later,
+                };
+                let mut command = cmd(
+                    &format!("/record-{position}"),
+                    if kind == 2 { PromptInputMode::Bash } else { PromptInputMode::Prompt },
+                    Some(priority),
+                );
+                match kind {
+                    0 => command.value = text(&format!("ordinary-{position}")),
+                    3 => command.skip_slash_commands = Some(true),
+                    4 => command.agent_id = Some("child-agent".into()),
+                    5 => command.is_meta = Some(true),
+                    _ => {}
+                }
+                let stored = queue.enqueue_command(command);
+                if kind != 4 {
+                    expected.push((priority.rank(), position, stored));
+                } else {
+                    retained.push(stored);
+                }
+            }
+            queue.drain_ops();
+            expected.sort_by_key(|(priority, position, _)| (*priority, *position));
+            for (_, _, expected) in &expected {
+                let actual = if is_host_command(expected) {
+                    queue.take_host_command()
+                } else {
+                    proptest::prop_assert!(queue.take_host_command().is_none());
+                    queue.take_interactive_command()
+                };
+                proptest::prop_assert_eq!(actual.as_ref(), Some(expected));
+            }
+            proptest::prop_assert!(queue.take_host_command().is_none());
+            proptest::prop_assert_eq!(queue.snapshot(), retained);
+            let operations = queue.drain_ops();
+            proptest::prop_assert_eq!(operations.len(), expected.len());
+            proptest::prop_assert!(operations.iter().all(|operation| operation.operation == QueueOperationKind::Dequeue));
+        }
+    }
+
+    #[test]
     fn try_enqueue_user_prompt_rejects_empty_duplicate_and_full() {
         let queue = TurnQueue::new();
         assert_eq!(
@@ -2669,6 +3263,33 @@ mod tests {
         assert!(queue.drain_ops().is_empty());
         queue.enqueue_user_prompt("new session").unwrap();
         assert_eq!(queue.len(), 1);
+    }
+
+    #[test]
+    fn late_task_notification_is_rejected_after_session_reset() {
+        let queue = TurnQueue::new();
+        let old_session = queue.notification_session();
+
+        queue.flush_and_reset_for_session();
+        let current_session = queue.notification_session();
+
+        assert!(!queue.enqueue_task_notification_for_session(
+            &old_session,
+            "stale background completion",
+            None,
+        ));
+        assert!(queue.is_empty());
+        assert!(queue.enqueue_task_notification_for_session(
+            &current_session,
+            "current background completion",
+            None,
+        ));
+        let drained = queue.take_turn_end();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(
+            drained[0].command.value.extract_text(),
+            "current background completion"
+        );
     }
 
     #[derive(Debug, Default)]
@@ -2916,18 +3537,15 @@ mod tests {
             ],
             "slash + bash are the host's, and later waits for turn end"
         );
-        // Sleep did run: the same call at the `later` threshold consumes `late`.
         let after_sleep = queue.take_between_rounds(QueuePriority::Later);
-        assert_eq!(
-            after_sleep
-                .iter()
-                .map(|command| command.value.extract_text())
-                .collect::<Vec<_>>(),
-            vec!["late"]
-        );
+        assert!(after_sleep.is_empty());
         assert_eq!(
             tags(&queue.snapshot()),
-            vec!["/model|prompt|next|-", "shell|bash|next|-"]
+            vec![
+                "/model|prompt|next|-",
+                "shell|bash|next|-",
+                "late|prompt|later|-"
+            ]
         );
     }
 

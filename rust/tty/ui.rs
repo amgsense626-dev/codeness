@@ -22,7 +22,8 @@ use super::copy_layout::{CopyLayout, MessageRow, RowBreak};
 #[cfg(test)]
 pub(super) use messages::assistant_themed_rows as assistant_review_rows;
 pub(super) use messages::{
-    assistant_rows, assistant_tail_rows, plain_rows as literal_message_rows, tool_activity,
+    assistant_rows, assistant_tail_rows, plain_rows as literal_message_rows,
+    session_canonical_assistant, session_canonical_prompt, tool_activity,
 };
 pub(super) use transcript_cache::TranscriptCache;
 
@@ -652,7 +653,7 @@ fn prompt_layout(state: &InteractiveState, width: u16, now: Instant) -> PromptLa
     // model (`Balance`) and empty usage, which competes with the one actionable
     // startup prompt. It returns as soon as the session can authenticate.
     let credential_missing = credential_warning(state).is_some();
-    let metrics = if state.chrome
+    let mut metrics = if state.chrome
         && !credential_missing
         && !state.help_open
         && !suggestions
@@ -670,7 +671,7 @@ fn prompt_layout(state: &InteractiveState, width: u16, now: Instant) -> PromptLa
     };
     let footer_budget = available_footer - metrics.len();
     let input = state.input.text();
-    let (footer, wrapped_status_rows) = if state.help_open {
+    let (mut footer, wrapped_status_rows) = if state.help_open {
         (shortcut_menu_lines(state, width, footer_budget), 0)
     } else if suggestions {
         (suggestion_menu_lines(state, width, footer_budget), 0)
@@ -682,6 +683,13 @@ fn prompt_layout(state: &InteractiveState, width: u16, now: Instant) -> PromptLa
         };
         status_rows(state, width, status_budget, &input)
     };
+    if metrics.len() == 1
+        && let Some(status) = footer.first_mut()
+        && let Some(joined) = join_footer_status(status.clone(), &metrics[0], width)
+    {
+        *status = joined;
+        metrics.clear();
+    }
     let mut spare = footer_budget - footer.len();
     // A single-line status row must not hand the row it saved to the welcome
     // header: keep the header's budget exactly where the wrapped layout left
@@ -962,6 +970,31 @@ fn transcript_preview_source_rows(state: &InteractiveState, width: u16) -> Vec<T
 /// [`design::progress_lines`] for the rail and its budget.
 fn progress_lines(state: &InteractiveState, now: Instant, width: u16) -> Vec<Line<'static>> {
     design::progress_lines(state, now, width)
+}
+
+/// Keep the request metadata together at the right edge of the status row.
+/// A narrow surface keeps the complete metadata on its following row instead
+/// of clipping working controls or separating capacity from the model.
+pub(super) fn join_footer_status(
+    mut left: Line<'static>,
+    right: &Line<'static>,
+    width: u16,
+) -> Option<Line<'static>> {
+    let text = right.to_string();
+    let text = text.trim_start();
+    if text.is_empty() {
+        return None;
+    }
+    let group_width = Span::raw(text).width();
+    let width = usize::from(width);
+    let minimum = left.width() + 2 + group_width;
+    if minimum > width {
+        return None;
+    }
+    let gap = width - left.width() - group_width;
+    left.spans.push(Span::raw(" ".repeat(gap)));
+    left.spans.push(Span::styled(text.to_owned(), right.style));
+    Some(left)
 }
 
 /// The status area is one fixed row: leading label, hint, and the optional
@@ -2664,7 +2697,7 @@ fn suggestion_menu_lines(
             } else {
                 Style::default()
             };
-            if content_width < 30 {
+            if content_width < 30 || suggestion.description.trim().is_empty() {
                 return Line::from(Span::styled(
                     format!(
                         "{gutter}{}",
@@ -2706,6 +2739,108 @@ fn suggestion_menu_lines(
             ])
         })
         .collect()
+}
+
+#[cfg(test)]
+mod suggestion_menu_width_tests {
+    use super::*;
+    use crate::tty::{HistoryStore, Suggestion};
+    use proptest::prelude::*;
+
+    fn state() -> InteractiveState {
+        InteractiveState::with_history(HistoryStore::in_memory("suggestion-width", None), (300, 30))
+    }
+
+    fn text(line: &Line<'_>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn file_suggestion_retains_long_path_when_terminal_has_room() {
+        let mut state = state();
+        let path = format!(
+            "E:/claudex/claudex-rust-main/target/workspace-temp/{}/legacy/commands/r144-at.md",
+            "long-run-".repeat(10)
+        );
+        state.suggestions = vec![
+            Suggestion::file(&path),
+            Suggestion::command("help", "Show help"),
+        ];
+        let lines = suggestion_menu_lines(&state, 300, 2);
+        assert_eq!(text(&lines[0]), format!("  + {path}"));
+        assert!(text(&lines[1]).contains("Show help"));
+        assert_eq!(state.suggestions[0].display_text, path);
+    }
+
+    #[test]
+    fn descriptionless_suggestions_fit_every_terminal_width_and_keep_focus() {
+        let path = "E:/claudex/目录/👩‍💻/a-very-long-config-directory/commands/r144-at.md";
+        for width in 1u16..=320 {
+            for selected in [None, Some(0)] {
+                let mut state = state();
+                state.selected_suggestion = selected;
+                state.suggestions = vec![Suggestion::file(path)];
+                let lines = suggestion_menu_lines(&state, width, 1);
+                assert_eq!(lines.len(), 1);
+                assert!(lines[0].width() <= usize::from(width));
+                let gutter = match (width, selected.is_some()) {
+                    (1, false) => "",
+                    (1..=11, true) => ">",
+                    (2..=11, false) => " ",
+                    (_, true) => "› ",
+                    (_, false) => "  ",
+                };
+                let name = format!("+ {path}");
+                let expected = format!(
+                    "{gutter}{}",
+                    truncate_to_width(
+                        &name,
+                        usize::from(width).saturating_sub(Span::raw(gutter).width())
+                    )
+                );
+                assert_eq!(text(&lines[0]), expected, "width={width}");
+            }
+        }
+    }
+
+    #[test]
+    fn described_command_suggestions_keep_the_description_column() {
+        let mut state = state();
+        state.suggestions = vec![Suggestion::command("help", "Show help")];
+        for width in [30u16, 40, 80, 300] {
+            let lines = suggestion_menu_lines(&state, width, 1);
+            let row = text(&lines[0]);
+            assert!(row.starts_with("  /help"), "{row}");
+            let name_column = 24usize.min((usize::from(width) * 2 / 5).max(8));
+            assert_eq!(row.find("Show help"), Some(name_column + 2));
+            assert!(lines[0].width() <= usize::from(width));
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn descriptionless_suggestions_preserve_generated_names_when_they_fit(
+            atoms in prop::collection::vec(prop_oneof![Just("a"), Just("/"), Just("界"), Just("👩‍💻"), Just(" ")], 1..100),
+            width in 30u16..321,
+            selected in any::<bool>(),
+        ) {
+            let mut state = state();
+            let name = atoms.concat();
+            state.suggestions = vec![Suggestion::file(&name)];
+            state.selected_suggestion = selected.then_some(0);
+            let lines = suggestion_menu_lines(&state, width, 1);
+            prop_assert_eq!(lines.len(), 1);
+            prop_assert!(lines[0].width() <= usize::from(width));
+            if Span::raw(format!("+ {name}")).width() + 2 <= usize::from(width) {
+                let gutter = if selected { "› " } else { "  " };
+                prop_assert_eq!(text(&lines[0]), format!("{gutter}+ {name}"));
+            }
+            prop_assert_eq!(&state.suggestions[0].display_text, &name);
+        }
+    }
 }
 
 /// One chrome row: `left` padded to the full terminal width, with the
@@ -3042,7 +3177,22 @@ fn status_line_with_hint(
                 status_style(state, status),
             ));
         }
-        return Line::from(Span::styled(status.clone(), status_style(state, status)));
+        let mut line = Line::from(Span::styled(status.clone(), status_style(state, status)));
+        let help = " · F1 for shortcuts";
+        if status == super::CLIPBOARD_RECOVERY_NOTICE
+            && show_shortcut_hint
+            && state.show_shortcut_hint
+            && !state.input.is_empty()
+            && !state.multiline.active()
+            && state.map_key(&super::KeyEvent::new(
+                super::KeyCode::F(1),
+                super::KeyModifiers::NONE,
+            )) == super::InputEvent::ShortcutMenu
+            && line.width() + Span::raw(help).width() <= room
+        {
+            line.spans.push(Span::styled(help, dim_style(state)));
+        }
+        return line;
     }
     if let Some(index) = state.selected_suggestion {
         if let Some(suggestion) = state.suggestions.get(index) {
@@ -3495,7 +3645,9 @@ pub(super) fn scroll_dialog(state: &mut InteractiveState, direction: isize, page
     let limit = surface_row_limit(state);
     let Some(start) = dialog_scroll_start(&dialog, limit, state.overlay_scroll, direction, page)
     else {
-        return false;
+        // The dialog still owns paging when its contents already fit. Letting
+        // the event reach session history would hide the active input owner.
+        return true;
     };
     state.overlay_scroll = Some(start);
     true
@@ -4005,11 +4157,103 @@ mod composer_frame_tests {
                 "{width}: {rows:?}"
             );
             assert!(
-                below.iter().any(|row| row.contains("上下文")),
+                below.iter().any(|row| row.contains('%')),
                 "{width}: {rows:?}"
             );
             assert!(!rows.iter().any(|row| row.contains("ctrl+o history")));
         }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn footer_status_group_preserves_fields_alignment_and_controls(
+            width in 0u16..=200,
+            label in "[a-zA-Z0-9]{0,18}",
+        ) {
+            let controls = format!("控制{label}");
+            let group = "—% 1M  部署[1m] max";
+            let left = Line::raw(controls.clone());
+            let right = Line::raw(format!("     {group}"));
+            let minimum = left.width() + 2 + Span::raw(group).width();
+            let joined = join_footer_status(left, &right, width);
+            if usize::from(width) >= minimum {
+                let joined = joined.expect("the complete group fits beside the controls");
+                let text = joined.to_string();
+                proptest::prop_assert_eq!(joined.width(), usize::from(width));
+                proptest::prop_assert!(text.starts_with(&controls));
+                proptest::prop_assert!(text.ends_with(group));
+                proptest::prop_assert_eq!(text.matches(group).count(), 1);
+                proptest::prop_assert_eq!(text.matches(&controls).count(), 1);
+            } else {
+                proptest::prop_assert!(joined.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn permission_and_request_metadata_share_a_row_and_wrap_as_a_group() {
+        use crate::{api::EffortReport, permissions::PermissionMode};
+        let mut state = editor();
+        state.permission_mode = PermissionMode::BypassPermissions;
+        state.identity.model = "部署[1m]".into();
+        state.identity.effort = EffortReport::Requested("max".into());
+        state.input.set_text("可编辑😀");
+        let group = "—% 1M  部署[1m] max";
+        for width in [125, 90, 64, 48, 32, 125] {
+            state.resize(width, 20);
+            let (frame, rows) = draw(&state);
+            let caret = frame.caret.unwrap();
+            assert!(rows[usize::from(caret.1)].contains("可编辑😀"));
+            let at = rows
+                .iter()
+                .position(|row| row.contains("—% 1M") && row.ends_with("部署[1m] max"))
+                .unwrap_or_else(|| panic!("request metadata row missing at {width}: {rows:?}"));
+            let permission = rows
+                .iter()
+                .position(|row| row.contains("bypass permissions"))
+                .unwrap();
+            assert!(at > usize::from(caret.1), "{width}: {rows:?}");
+            assert_eq!(rows.iter().filter(|row| row.contains("—% 1M")).count(), 1);
+            assert_eq!(
+                rows.iter()
+                    .filter(|row| row.contains("部署[1m] max"))
+                    .count(),
+                1
+            );
+            assert_eq!(Span::raw(&rows[at]).width(), usize::from(width));
+            if width >= 90 {
+                assert_eq!(permission, at, "{width}: {rows:?}");
+                assert!(rows[at].contains("  —% 1M") && rows[at].ends_with("部署[1m] max"));
+            } else {
+                assert_eq!(permission + 1, at, "{width}: {rows:?}");
+            }
+            let cell = &frame.buffer[(design::content_inset(width) as u16, permission as u16)];
+            assert_eq!(cell.fg, state.theme.style("error").unwrap().fg.unwrap());
+            assert!(!rows.iter().any(|row| row.contains("上下文")));
+        }
+    }
+
+    #[test]
+    fn composer_recovery_notice_keeps_effective_shortcuts_without_hiding_the_failure() {
+        let mut state = editor();
+        state.input.set_text("问题一");
+        state.status = Some(super::super::CLIPBOARD_RECOVERY_NOTICE.into());
+        for width in [74, 120] {
+            state.resize(width, 30);
+            let (_, rows) = draw(&state);
+            let text = rows.join("\n");
+            assert!(text.contains(super::super::CLIPBOARD_RECOVERY_NOTICE));
+            assert!(text.contains("F1 for shortcuts"));
+            assert_eq!(state.input.text(), "问题一");
+        }
+        state.user_bindings.push(keybindings::Binding {
+            context: Some("Chat".into()),
+            chord: keybindings::parse_chord("f1"),
+            action: None,
+        });
+        let text = draw(&state).1.join("\n");
+        assert!(text.contains(super::super::CLIPBOARD_RECOVERY_NOTICE));
+        assert!(!text.contains("F1 for shortcuts"));
     }
 
     #[test]
@@ -4061,7 +4305,7 @@ mod composer_frame_tests {
                             .iter()
                             .any(|row| row.contains("Sonnet 4.6 · Team API"))
                     );
-                    assert!(rows.iter().any(|row| row.contains("上下文")));
+                    assert!(rows.iter().any(|row| row.contains('%')));
                     assert!(!rows.iter().any(|row| row.contains("Start ·")));
                 }
                 5 => assert_eq!(header, ["Sonnet 4.6 · Team API", state.project.as_str()]),
@@ -4157,10 +4401,18 @@ mod composer_frame_tests {
             .position(|s| s.contains("Ready · ? for shortcuts"))
             .unwrap_or_else(|| panic!("the status row is missing: {rows:?}"));
         assert!(
-            rows[status + 1..]
-                .iter()
-                .any(|row| row.contains("Balance auto"))
+            rows[status].ends_with("—% ~200k  Balance auto"),
+            "request metadata must share the status row as one right-aligned group: {rows:?}"
         );
+        assert_eq!(Span::raw(&rows[status]).width(), usize::from(state.size.0));
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.contains("Balance auto"))
+                .count(),
+            1,
+            "the metadata must appear exactly once: {rows:?}"
+        );
+        assert!(!rows[status].contains("上下文"));
         state.input.set_text("界e\u{301}");
         let (frame, rows) = draw(&state);
         assert_eq!(frame.caret.unwrap().0, 5);
@@ -4664,7 +4916,29 @@ mod first_run_tests {
         let rows = plain_rows(&render(&state, 100, now).buffer);
         let text = rows.join("\n");
         assert!(text.contains("Getting started"), "{text}");
-        assert!(text.contains("Balance auto · 上下文"), "{text}");
+        let footer = rows
+            .iter()
+            .find(|row| row.ends_with("Balance auto"))
+            .unwrap();
+        assert!(
+            footer.trim_start().starts_with("Ready · ? for shortcuts")
+                && footer.ends_with("—% ~200k  Balance auto"),
+            "status and compact request metadata must share the footer row: {text}"
+        );
+        assert_eq!(
+            rows.iter().filter(|row| row.contains("—% ~200k")).count(),
+            1,
+            "the context group must appear exactly once: {text}"
+        );
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.contains("Balance auto"))
+                .count(),
+            1,
+            "the model and effort must appear exactly once: {text}"
+        );
+        assert_eq!(Span::raw(footer.as_str()).width(), 100);
+        assert!(!footer.contains("上下文"), "{text}");
         assert!(!text.contains("No credential configured"), "{text}");
         assert!(
             rows.iter()

@@ -1028,7 +1028,6 @@ pub(crate) enum Patch {
     Stdout(String),
     Clear(i32),
     ClearTerminal,
-    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     CursorHide,
     CursorShow,
     CursorMove(i32, i32),
@@ -1045,7 +1044,6 @@ pub(crate) struct Frame {
     pub viewport_height: i32,
     pub cursor_x: i32,
     pub cursor_y: i32,
-    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub cursor_visible: bool,
 }
 
@@ -1066,31 +1064,51 @@ pub(super) fn reflow_line(cells: impl Iterator<Item = usize>, width: usize) -> (
 impl Frame {
     pub(super) fn caret_row_after_resize(&self, width: i32) -> i32 {
         let width = width.max(1);
-        if width >= self.viewport_width {
+        if width == self.viewport_width {
             return self.cursor_y;
         }
-        let mut row = self.cursor_y;
-        for y in 0..=self.cursor_y.min(self.screen.height) {
+        // Terminals reflow soft-wrapped rows in both directions. When the
+        // window widens, adjacent rows whose previous row reached the right
+        // margin collapse back into one physical row. Counting only newly
+        // added wraps (the old shrink-only calculation) left the erase cursor
+        // too low after a widen, so the next paint could overwrite scrollback.
+        // Group those continuation rows first, then count their rows at the
+        // new width; explicit short lines remain separate hard rows.
+        let mut cursor_row = 0i32;
+        let mut logical_line = Vec::new();
+        for y in 0..=self.cursor_y {
             let end = if y == self.cursor_y {
                 self.cursor_x.min(self.screen.width)
+            } else if y >= self.screen.height {
+                0
             } else {
                 (0..self.screen.width)
                     .rev()
                     .find(|&x| !self.screen.is_empty_cell(x, y))
                     .map_or(0, |x| x + 1)
             };
-            let cells = (0..end).filter_map(|x| match self.screen.cell_at(x, y).map(|c| c.width) {
-                Some(CellWidth::Wide) => Some(2),
-                Some(CellWidth::SpacerTail | CellWidth::SpacerHead) => None,
-                _ => Some(1),
-            });
-            let (wraps, column) = reflow_line(cells, width as usize);
-            row += wraps as i32;
-            if y == self.cursor_y && column == width as usize {
-                row += 1;
+            logical_line.extend((0..end).filter_map(|x| {
+                match self.screen.cell_at(x, y).map(|cell| cell.width) {
+                    Some(CellWidth::Wide) => Some(2),
+                    Some(CellWidth::SpacerTail | CellWidth::SpacerHead) => None,
+                    _ => Some(1),
+                }
+            }));
+            let cursor_line = y == self.cursor_y;
+            // A previous row that filled the old right margin is a soft wrap;
+            // the following physical row continues the same logical line.
+            // The current cursor row is always the end of the portion we need
+            // to map, including the terminal's pending-wrap cell when exact.
+            let soft_wrap = !cursor_line && end >= self.screen.width;
+            if !soft_wrap {
+                let (wraps, column) = reflow_line(logical_line.drain(..), width as usize);
+                if cursor_line {
+                    return cursor_row + wraps as i32 + i32::from(column == width as usize);
+                }
+                cursor_row += wraps as i32 + 1;
             }
         }
-        row
+        cursor_row
     }
 
     pub(crate) fn empty(viewport_width: i32, viewport_height: i32) -> Self {
@@ -1122,6 +1140,25 @@ impl VirtualScreen {
 
 /// `LogUpdate.render` for the main screen (the only mode this TUI uses).
 pub(crate) fn render(
+    prev: &Frame,
+    next: &Frame,
+    styles: &mut StylePool,
+    alt_screen: bool,
+    decstbm_safe: bool,
+) -> Vec<Patch> {
+    let mut diff = render_frame_diff(prev, next, styles, alt_screen, decstbm_safe);
+    if prev.cursor_visible != next.cursor_visible {
+        if next.cursor_visible {
+            // Finish repainting before showing the caret, including after a reset.
+            diff.push(Patch::CursorShow);
+        } else {
+            diff.insert(0, Patch::CursorHide);
+        }
+    }
+    diff
+}
+
+fn render_frame_diff(
     prev: &Frame,
     next: &Frame,
     styles: &mut StylePool,
@@ -1640,6 +1677,151 @@ pub(crate) fn write_diff(diff: &[Patch], skip_sync_markers: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caret_row_after_resize_reflows_soft_wrapped_rows_when_width_grows_or_shrinks() {
+        let mut frame = Frame::empty(10, 10);
+        frame.screen = Screen::new(10, 2);
+        for (x, ch) in "abcdefghij".chars().enumerate() {
+            frame.screen.set_cell_at(
+                x as i32,
+                0,
+                Cell {
+                    ch: ch.to_string(),
+                    style_id: 0,
+                    width: CellWidth::Narrow,
+                    hyperlink: None,
+                },
+            );
+        }
+        for (x, ch) in "kl".chars().enumerate() {
+            frame.screen.set_cell_at(
+                x as i32,
+                1,
+                Cell {
+                    ch: ch.to_string(),
+                    style_id: 0,
+                    width: CellWidth::Narrow,
+                    hyperlink: None,
+                },
+            );
+        }
+        frame.cursor_x = 2;
+        frame.cursor_y = 1;
+
+        assert_eq!(
+            frame.caret_row_after_resize(20),
+            0,
+            "widening joins the soft-wrapped rows"
+        );
+        assert_eq!(
+            frame.caret_row_after_resize(5),
+            2,
+            "narrowing rewraps the joined text"
+        );
+
+        // A short first row is a hard line break and must not collapse when
+        // the terminal widens.
+        let mut hard_lines = Frame::empty(10, 10);
+        hard_lines.screen = Screen::new(10, 2);
+        for (x, ch) in "abc".chars().enumerate() {
+            hard_lines.screen.set_cell_at(
+                x as i32,
+                0,
+                Cell {
+                    ch: ch.to_string(),
+                    style_id: 0,
+                    width: CellWidth::Narrow,
+                    hyperlink: None,
+                },
+            );
+        }
+        hard_lines.cursor_x = 1;
+        hard_lines.cursor_y = 1;
+        assert_eq!(hard_lines.caret_row_after_resize(20), 1);
+    }
+
+    fn cursor_frame(visible: bool) -> Frame {
+        let mut frame = Frame::empty(20, 10);
+        frame.screen = Screen::new(20, 1);
+        frame.screen.set_cell_at(
+            0,
+            0,
+            Cell {
+                ch: "a".to_owned(),
+                style_id: 0,
+                width: CellWidth::Narrow,
+                hyperlink: None,
+            },
+        );
+        frame.cursor_visible = visible;
+        frame
+    }
+
+    fn cursor_diff(prev: &Frame, next: &Frame) -> String {
+        let mut styles = StylePool::new();
+        write_diff(
+            &optimize(render(prev, next, &mut styles, false, true)),
+            true,
+        )
+    }
+
+    #[test]
+    fn cursor_visibility_only_changes_reach_the_terminal_and_idle_stays_silent() {
+        let caret = cursor_frame(true);
+        let hidden = cursor_frame(false);
+        assert_eq!(cursor_diff(&caret, &hidden), "\u{1b}[?25l");
+        assert_eq!(cursor_diff(&hidden, &caret), "\u{1b}[?25h");
+        assert_eq!(cursor_diff(&caret, &caret), "");
+        assert_eq!(cursor_diff(&hidden, &hidden), "");
+    }
+
+    #[test]
+    fn a_first_hidden_frame_hides_before_paint_and_repaints_do_not_show_it() {
+        let empty = Frame::empty(20, 10);
+        let hidden = cursor_frame(false);
+        let first = cursor_diff(&empty, &hidden);
+        assert!(first.starts_with("\u{1b}[?25l"), "{first:?}");
+        assert!(!first.contains("\u{1b}[?25h"), "{first:?}");
+        assert!(first.contains('a'), "{first:?}");
+
+        let mut updated = hidden.clone();
+        updated.screen.set_cell_at(
+            0,
+            0,
+            Cell {
+                ch: "b".to_owned(),
+                style_id: 0,
+                width: CellWidth::Narrow,
+                hyperlink: None,
+            },
+        );
+        let repaint = cursor_diff(&hidden, &updated);
+        assert!(repaint.contains('b'), "{repaint:?}");
+        assert!(!repaint.contains("\u{1b}[?25h"), "{repaint:?}");
+    }
+
+    #[test]
+    fn cursor_visibility_is_applied_to_full_resets_after_resize() {
+        for (width, height) in [(10, 10), (20, 5)] {
+            let caret = cursor_frame(true);
+            let mut resized = cursor_frame(false);
+            resized.viewport_width = width;
+            resized.viewport_height = height;
+            let hide = cursor_diff(&caret, &resized);
+            assert!(hide.starts_with("\u{1b}[?25l"), "{hide:?}");
+            assert!(hide.contains("\u{1b}[2J"), "{hide:?}");
+            assert!(!hide.contains("\u{1b}[?25h"), "{hide:?}");
+
+            let mut hidden = cursor_frame(false);
+            hidden.viewport_width = 30;
+            hidden.viewport_height = 15;
+            resized.cursor_visible = true;
+            let show = cursor_diff(&hidden, &resized);
+            assert!(show.contains("\u{1b}[2J"), "{show:?}");
+            assert!(show.ends_with("\u{1b}[?25h"), "{show:?}");
+        }
+    }
 
     fn codes(names: &[(&str, &str)]) -> Vec<AnsiCode> {
         names

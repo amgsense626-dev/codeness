@@ -1161,7 +1161,7 @@ pub fn input_schema() -> Value {
             "effort": {
                 "description": "Optional reasoning effort for this run. Omit to use the agent definition's effort or the parent's selection. Cannot enable thinking when the parent has turned it off.",
                 "type": "string",
-                "enum": ["none", "low", "medium", "high", "max"]
+                "enum": ["none", "low", "medium", "high", "xhigh", "max"]
             },
             "run_in_background": {
                 "description": "Set to true to run this agent in the background. You will be notified when it completes.",
@@ -1580,7 +1580,7 @@ mod tests {
         let effort = fields.remove("effort").unwrap();
         assert_eq!(
             effort["enum"],
-            json!(["none", "low", "medium", "high", "max"])
+            json!(["none", "low", "medium", "high", "xhigh", "max"])
         );
         assert_eq!(actual, expected);
         // Arrays keep their order, so these pin the measured sequence.

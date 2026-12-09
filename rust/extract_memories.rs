@@ -1367,6 +1367,9 @@ pub fn render_conversation(history: &[RichMessage]) -> String {
                 ContentBlock::Reasoning(text) => {
                     out.push_str(&format!("{} reasoning: {text}\n", message.role));
                 }
+                ContentBlock::ResponsesReasoning(item) => {
+                    out.push_str(&format!("{} reasoning summary: {}\n", message.role, item.summary_text()));
+                }
                 ContentBlock::Thinking { thinking, .. } => {
                     out.push_str(&format!("{} thinking: {thinking}\n", message.role));
                 }

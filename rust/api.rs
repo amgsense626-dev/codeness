@@ -158,6 +158,7 @@ pub enum ContentBlock {
     /// `reasoning_content`, Gemini thought parts, and thinking imported from a
     /// legacy transcript (`session_jsonl.rs` keeps the text, not the signature).
     Reasoning(String),
+    ResponsesReasoning(ResponsesReasoningItem),
     /// An Anthropic `thinking` block, kept whole so the Anthropic wire can
     /// replay it. Legacy stores the API block itself in the assistant message:
     /// the stream opens it with `thinking: ''` and `signature: ''`
@@ -1080,6 +1081,9 @@ mod chat_effort;
 pub(crate) use chat_effort::EffortReport;
 #[path = "providers.rs"]
 mod providers;
+#[path = "responses_reasoning.rs"]
+pub(crate) mod responses_reasoning;
+pub use responses_reasoning::{ResponsesReasoningItem, ResponsesReasoningSource};
 pub(crate) use providers::max_effort_reaches_the_wire;
 pub(crate) use providers::model_supports_effort_for_provider;
 
@@ -1504,6 +1508,7 @@ impl Default for RequestTiming {
 /// non-streaming `--output-format text` run bills on) but reports no tokens.
 trait Accounted {
     fn accounted_usage(&self) -> Option<Value>;
+    fn redact_responses_diagnostics(&mut self) {}
 }
 
 impl Accounted for String {
@@ -1515,6 +1520,18 @@ impl Accounted for String {
 impl Accounted for ProviderTurn {
     fn accounted_usage(&self) -> Option<Value> {
         self.usage.clone()
+    }
+
+    fn redact_responses_diagnostics(&mut self) {
+        match &mut self.status {
+            TurnStatus::Failed(reason) => {
+                *reason = "Responses provider failed; remote diagnostic withheld to protect opaque reasoning state".into();
+            }
+            TurnStatus::Incomplete(reason) if !matches!(reason.as_str(), "max_output_tokens" | "content_filter") => {
+                *reason = "Responses provider incomplete; remote diagnostic withheld to protect opaque reasoning state".into();
+            }
+            _ => {}
+        }
     }
 }
 
@@ -3621,6 +3638,101 @@ impl std::fmt::Display for ProviderSseError {
 
 impl std::error::Error for ProviderSseError {}
 
+fn responses_diagnostic_code(kind: ProviderErrorKind) -> &'static str {
+    match kind {
+        ProviderErrorKind::Retryable(RetryableErrorKind::Transport) => "transport",
+        ProviderErrorKind::Retryable(RetryableErrorKind::Overloaded) => "overloaded",
+        ProviderErrorKind::Retryable(RetryableErrorKind::RateLimited) => "rate_limited",
+        ProviderErrorKind::Retryable(RetryableErrorKind::Server) => "server",
+        ProviderErrorKind::Permission(PermissionErrorKind::Revoked) => "revoked",
+        ProviderErrorKind::Permission(PermissionErrorKind::Denied) => "permission_denied",
+        ProviderErrorKind::Quota => "quota",
+        ProviderErrorKind::Protocol(ProtocolErrorKind::PromptTooLong) => "prompt_too_long",
+        ProviderErrorKind::Protocol(ProtocolErrorKind::ContextOverflow) => "context_overflow",
+        ProviderErrorKind::Protocol(ProtocolErrorKind::InvalidModel) => "invalid_model",
+        ProviderErrorKind::Protocol(ProtocolErrorKind::MalformedSse) => "malformed_sse",
+        ProviderErrorKind::Protocol(ProtocolErrorKind::Other) => "protocol_refused",
+        ProviderErrorKind::Cancelled => "cancelled",
+    }
+}
+
+fn responses_diagnostic_message(kind: ProviderErrorKind) -> String {
+    format!("{} Responses {}: remote diagnostic withheld to protect opaque reasoning state.", kind.user_message(), responses_diagnostic_code(kind))
+}
+
+fn redact_responses_error(error: anyhow::Error) -> anyhow::Error {
+    if let Some(arguments) = InvalidProviderToolArguments::find(&error) {
+        return (*arguments).into();
+    }
+    if let Some(local) = find_typed::<responses_reasoning::ResponsesProtocolError>(&error) {
+        return (*local).into();
+    }
+    if error.is::<StreamIterationFailure>() {
+        let iteration = error.downcast::<StreamIterationFailure>().unwrap();
+        return StreamIterationFailure(redact_responses_error(iteration.0)).into();
+    }
+    if let Some(provider) = find_typed::<ProviderError>(&error) {
+        let kind = provider.kind();
+        let mut safe = provider.clone();
+        safe.provider_type = format!("codeness.responses.{}", responses_diagnostic_code(kind));
+        safe.message = if let Some(prompt) = provider.prompt_too_long() {
+            match (prompt.counts.actual_tokens, prompt.counts.limit_tokens) {
+                (Some(actual), Some(limit)) => format!("Prompt is too long: {actual} tokens > {limit} maximum"),
+                _ => PROMPT_TOO_LONG_ERROR_MESSAGE.into(),
+            }
+        } else if let Some(overflow) = parse_max_tokens_context_overflow(provider.status, &provider.message) {
+            format!("input length and `max_tokens` exceed context limit: {} + {} > {}", overflow.input_tokens, overflow.max_tokens, overflow.context_limit)
+        } else {
+            let classified = match kind {
+                ProviderErrorKind::Retryable(RetryableErrorKind::Overloaded) => "{\"type\":\"overloaded_error\"}",
+                ProviderErrorKind::Permission(PermissionErrorKind::Revoked) => "OAuth token has been revoked",
+                ProviderErrorKind::Quota => "credit balance is too low",
+                ProviderErrorKind::Protocol(ProtocolErrorKind::InvalidModel) => "invalid model",
+                _ => kind.user_message(),
+            };
+            format!("{classified}. Remote Responses diagnostic withheld to protect opaque reasoning state.")
+        };
+        safe.request_id = None;
+        safe.error_kind = safe.error_kind.filter(|code| matches!(code.as_str(), "invalid_request" | "billing_error" | "authentication_failed"));
+        return safe.into();
+    }
+    if let Some(overload) = find_typed::<StreamOverload>(&error) {
+        return StreamOverload {
+            reason: responses_diagnostic_message(overload.kind),
+            before_output: overload.before_output,
+            previously_retryable: overload.previously_retryable,
+            kind: overload.kind,
+        }.into();
+    }
+    if let Some(limit) = find_typed::<StreamReasoningLimit>(&error) {
+        return StreamReasoningLimit {
+            limit: limit.limit,
+            before_output: limit.before_output,
+            message: format!("Responses reasoning output allowance {} exhausted; remote diagnostic withheld to protect opaque reasoning state", limit.limit),
+        }.into();
+    }
+    if let Some(retryable) = find_typed::<StreamRetryable>(&error) {
+        return StreamRetryable { reason: responses_diagnostic_message(retryable.kind), kind: retryable.kind }.into();
+    }
+    if find_typed::<ProviderCancelled>(&error).is_some() {
+        return ProviderCancelled.into();
+    }
+    if find_typed::<StreamIdleTimeout>(&error).is_some() {
+        return StreamIdleTimeout.into();
+    }
+    if IncompleteProviderStream::is(&error) {
+        return IncompleteProviderStream.into();
+    }
+    if let Some(transport) = find_typed::<ProviderTransportFailure>(&error) {
+        let code = transport.code.as_deref().filter(|code| {
+            crate::retry::SSL_ERROR_CODES.contains(code) || matches!(*code, "ECONNRESET" | "ECONNREFUSED" | "ECONNABORTED" | "ETIMEDOUT" | "EPIPE" | "EHOSTUNREACH" | "ENETUNREACH")
+        }).map(str::to_owned);
+        return ProviderTransportFailure::new(responses_diagnostic_message(transport.kind()), code).into();
+    }
+    let kind = stream_error_kind(&error);
+    ProviderSseError { message: responses_diagnostic_message(kind), kind }.into()
+}
+
 /// The typed error behind one SSE error frame, from the frame's own body.
 fn classify_sse_error_data(data: &str) -> ProviderErrorKind {
     let text = data.to_ascii_lowercase();
@@ -3662,6 +3774,9 @@ where
 /// errors win; only messages from `providers.rs` (which this lane may not edit)
 /// need the fallback text pass.
 fn stream_error_kind(error: &anyhow::Error) -> ProviderErrorKind {
+    if InvalidProviderToolArguments::is(error) {
+        return ProviderErrorKind::Protocol(ProtocolErrorKind::Other);
+    }
     if let Some(provider) = find_typed::<ProviderError>(error) {
         return provider.kind();
     }
@@ -3676,6 +3791,9 @@ fn stream_error_kind(error: &anyhow::Error) -> ProviderErrorKind {
     }
     if let Some(overload) = find_typed::<StreamOverload>(error) {
         return overload.kind;
+    }
+    if let Some(retryable) = find_typed::<StreamRetryable>(error) {
+        return retryable.kind;
     }
     if let Some(sse) = find_typed::<ProviderSseError>(error) {
         return sse.kind();
@@ -3757,6 +3875,7 @@ impl std::error::Error for StreamOverload {}
 #[derive(Debug)]
 struct StreamRetryable {
     reason: String,
+    kind: ProviderErrorKind,
 }
 
 impl std::fmt::Display for StreamRetryable {
@@ -3785,6 +3904,9 @@ impl std::error::Error for StreamReasoningLimit {}
 // The request retry loop has already decided whether this failure can be
 // recovered. Starting a fresh non-streaming request would reset that decision.
 fn skip_stream_fallback(error: &anyhow::Error) -> bool {
+    if InvalidProviderToolArguments::is(error) || find_typed::<ProviderCancelled>(error).is_some() {
+        return true;
+    }
     if error.is::<StreamOverload>()
         || error.is::<StreamReasoningLimit>()
         || error.is::<StreamRetryable>()
@@ -4326,10 +4448,16 @@ impl ApiClient {
             .get("model")
             .and_then(Value::as_str)
             .unwrap_or(&settings.model);
+        let source = if self.kind == ProviderKind::OpenAiResponses {
+            Some(ResponsesReasoningSource::new(&self.endpoint(stream)?, wire_model)?)
+        } else {
+            None
+        };
+        responses_reasoning::validate_history(messages, self.kind, source.as_ref())?;
         let effort =
             self.output_limit_effort(wire_model, options.reasoning_effort.as_deref(), &extra);
         let mut body = adapter_for(self.kind).rich_body_with_source(
-            &settings.model,
+            if self.kind == ProviderKind::OpenAiResponses { wire_model } else { &settings.model },
             self.output_token_limit_for(wire_model, effort),
             messages,
             &options,
@@ -4742,25 +4870,21 @@ impl ApiClient {
         }
     }
 
-    /// The allowance for a self-hosted deployment whose `/models` row (and
+    /// The allowance for a compat deployment whose `/models` row (and
     /// cache) says nothing about this model.
     ///
     /// The legacy 8192 fallback is right for a plain text completion and wrong
     /// for a reasoning turn: reasoning and the answer share `max_tokens`, so an
     /// 8k ceiling can be spent before the first visible token, truncating the
-    /// answer and forcing a continuation request. A requested level raises the
-    /// guess; an operator ceiling still wins (it is checked before this
-    /// function), and a gateway that rejects the guess gets one lower retry
+    /// answer and forcing a continuation request. The guess is therefore
+    /// effort-independent at the reasoning-capable 32k rung: an operator
+    /// ceiling still wins (it is checked before this function), and a gateway
+    /// that rejects the guess gets one lower retry
     /// (`Self::too_large_output_limit`) after which the ceiling is cached.
-    fn adaptive_compat_output_limit(&self, effort: Option<&str>) -> u32 {
-        if !self.is_self_hosted() {
-            return COMPAT_OUTPUT_DEFAULT;
-        }
-        match effort {
-            Some("high" | "xhigh" | "max") => COMPAT_ADAPTIVE_HIGH_OUTPUT,
-            Some("medium") => COMPAT_ADAPTIVE_MEDIUM_OUTPUT,
-            _ => COMPAT_OUTPUT_DEFAULT,
-        }
+    /// Guessing high costs at most one rejected request; guessing low
+    /// truncates answers.
+    fn adaptive_compat_output_limit(&self, _effort: Option<&str>) -> u32 {
+        COMPAT_ADAPTIVE_HIGH_OUTPUT
     }
 
     fn output_token_limit_for(&self, model: &str, effort: Option<&str>) -> u32 {
@@ -5624,6 +5748,26 @@ impl ApiClient {
         cancel: &CancellationToken,
         thinking: AuxThinking,
     ) -> Result<String> {
+        self.send_cancelable_aux_inner(messages, cancel, thinking, false)
+    }
+
+    /// A loss-aware summary must never replace history with a truncated reply.
+    pub fn send_complete_cancelable_aux(
+        &self,
+        messages: &[Message],
+        cancel: &CancellationToken,
+        thinking: AuxThinking,
+    ) -> Result<String> {
+        self.send_cancelable_aux_inner(messages, cancel, thinking, true)
+    }
+
+    fn send_cancelable_aux_inner(
+        &self,
+        messages: &[Message],
+        cancel: &CancellationToken,
+        thinking: AuxThinking,
+        require_complete: bool,
+    ) -> Result<String> {
         let body = self.body_aux(messages, thinking)?;
         // Only `Disabled` needs to say anything: an absent intent must stay
         // absent (`None`), never become `RichOptions::default()`, whose
@@ -5638,10 +5782,15 @@ impl ApiClient {
             cancel,
             false,
             options.as_ref(),
-            |response, cancel| {
+            None,
+            |response, cancel, _source| {
                 let text = String::from_utf8(read_response_cancelable(response, cancel)?)
                     .context("provider response body is not UTF-8")?;
-                Ok(Attempt::Done(parse_response(self.kind, &text)?))
+                Ok(Attempt::Done(if require_complete {
+                    parse_complete_response(self.kind, &text)?
+                } else {
+                    parse_response(self.kind, &text)?
+                }))
             },
         )
     }
@@ -5704,7 +5853,7 @@ impl ApiClient {
         }
         Some((|| {
             let body = self.body(messages, false)?;
-            self.send_with_retries(&body, false, cancel, false, None, |response, cancel| {
+            self.send_with_retries(&body, false, cancel, false, None, None, |response, cancel, _source| {
                 let text = String::from_utf8(read_response_cancelable(response, cancel)?)
                     .context("provider response body is not UTF-8")?;
                 Ok(Attempt::Done(parse_response(self.kind, &text)?))
@@ -5724,7 +5873,7 @@ impl ApiClient {
         let body = self.body(messages, true)?;
         let mut started = false;
         let idle = self.stream_idle_guard();
-        self.send_with_retries(&body, true, cancel, false, None, |response, cancel| {
+        self.send_with_retries(&body, true, cancel, false, None, None, |response, cancel, _source| {
             if !started {
                 started = true;
                 emit(StreamEvent::Start);
@@ -5860,12 +6009,16 @@ impl ApiClient {
             cancel,
             true,
             Some(options),
-            |response, cancel| {
+            None,
+            |response, cancel, source| {
                 let text = String::from_utf8(read_response_cancelable(response, cancel)?)
                     .context("provider response body is not UTF-8")?;
                 let value: Value =
                     serde_json::from_str(&text).context("provider returned invalid JSON")?;
-                let turn = adapter_for(self.kind).turn(&value)?;
+                let mut turn = adapter_for(self.kind).turn(&value)?;
+                if let Some(source) = source {
+                    responses_reasoning::bind_turn(&mut turn, source)?;
+                }
                 cancel.check()?;
                 Ok(Attempt::Done(turn))
             },
@@ -5972,9 +6125,10 @@ impl ApiClient {
             cancel,
             true,
             Some(options),
-            |response, cancel| match &mut observe {
-                Some(observer) => self.blocking_rich_turn(response, cancel, Some(&mut **observer)),
-                None => self.blocking_rich_turn(response, cancel, None),
+            None,
+            |response, cancel, source| match &mut observe {
+                Some(observer) => self.blocking_rich_turn(response, cancel, Some(&mut **observer), source),
+                None => self.blocking_rich_turn(response, cancel, None, source),
             },
         );
         outcome
@@ -5995,6 +6149,7 @@ impl ApiClient {
         response: Response,
         cancel: &CancellationToken,
         mut observe: Option<&mut dyn FnMut(RichEvent)>,
+        source: Option<&ResponsesReasoningSource>,
     ) -> Result<Attempt<ProviderTurn>> {
         let content_type = response
             .headers()
@@ -6005,7 +6160,7 @@ impl ApiClient {
         let declared_stream = content_type.contains("text/event-stream")
             || content_type.contains("application/vnd.amazon.eventstream");
         let mut decoder = FrameSource::for_kind(self.kind);
-        let mut state = providers::RichStream::for_kind(self.kind);
+        let mut state = providers::RichStream::for_kind(self.kind).without_early_tools();
         let live_preview = declared_stream && observe.is_some();
         let mut emit = |event| {
             // Also track tool deltas in buffered SSE from gateways that sent no
@@ -6018,7 +6173,7 @@ impl ApiClient {
         };
         if live_preview {
             let idle = self.stream_idle_guard();
-            for_each_response_chunk_cancelable(response, cancel, idle.clone(), |chunk| {
+            let read = for_each_response_chunk_cancelable(response, cancel, idle.clone(), |chunk| {
                 for frame in decoder.push(chunk)? {
                     cancel.check()?;
                     idle.touch();
@@ -6027,7 +6182,11 @@ impl ApiClient {
                     })?;
                 }
                 Ok(ChunkFlow::Continue)
-            })?;
+            });
+            if let Err(error) = read {
+                cancel.check()?;
+                return Err(state.tool_argument_error().map_or(error, Into::into));
+            }
         } else {
             let bytes = read_response_cancelable(response, cancel)?;
             let looks_sse =
@@ -6037,15 +6196,24 @@ impl ApiClient {
                     String::from_utf8(bytes).context("provider response body is not UTF-8")?;
                 let value: Value =
                     serde_json::from_str(&text).context("provider returned invalid JSON")?;
-                let turn = adapter_for(self.kind).turn(&value)?;
+                let mut turn = adapter_for(self.kind).turn(&value)?;
+                if let Some(source) = source {
+                    responses_reasoning::bind_turn(&mut turn, source)?;
+                }
                 cancel.check()?;
                 return Ok(Attempt::Done(turn));
             }
-            for frame in decoder.push(&bytes)? {
+            let frames = decoder.push(&bytes)
+                .map_err(|error| state.tool_argument_error().map_or(error, Into::into))?;
+            for frame in frames {
                 cancel.check()?;
-                self.accept_stream_frame(frame, state.emitted_any_content(), false, |frame| {
+                let accepted = self.accept_stream_frame(frame, state.emitted_any_content(), false, |frame| {
                     state.accept(frame, &mut emit)
-                })?;
+                });
+                if let Err(error) = accepted {
+                    cancel.check()?;
+                    return Err(state.tool_argument_error().map_or(error, Into::into));
+                }
             }
         }
         cancel.check()?;
@@ -6059,6 +6227,9 @@ impl ApiClient {
             })?;
         }
         if !decoder.is_clean() {
+            if let Some(arguments) = state.tool_argument_error() {
+                return Err(arguments.into());
+            }
             bail!("incomplete provider SSE frame");
         }
         if !state.is_complete() && !state.emitted_any_content() {
@@ -6068,7 +6239,10 @@ impl ApiClient {
                 "provider stream closed before completion".into(),
             ));
         }
-        let turn = state.finish()?;
+        let mut turn = state.finish()?;
+        if let Some(source) = source {
+            responses_reasoning::bind_turn(&mut turn, source)?;
+        }
         cancel.check()?;
         Ok(Attempt::Done(turn))
     }
@@ -6080,15 +6254,60 @@ impl ApiClient {
         messages: &[RichMessage],
         options: &RichOptions,
         cancel: &CancellationToken,
+        emit: F,
+    ) -> Result<ProviderTurn>
+    where
+        F: FnMut(RichEvent),
+    {
+        self.stream_rich_with_admission_state(messages, options, cancel, None, emit)
+    }
+
+    /// Stream a rich provider turn while allowing the tool driver to tell the
+    /// transport when a tool has actually been admitted. Once that happens,
+    /// retry and fallback would replay a request whose side effects may already
+    /// be running, so the caller must settle that batch against this response.
+    pub(crate) fn stream_rich_with_tool_admission<F>(
+        &self,
+        messages: &[RichMessage],
+        options: &RichOptions,
+        cancel: &CancellationToken,
+        tool_admitted: &std::sync::atomic::AtomicBool,
+        emit: F,
+    ) -> Result<ProviderTurn>
+    where
+        F: FnMut(RichEvent),
+    {
+        self.stream_rich_with_admission_state(
+            messages,
+            options,
+            cancel,
+            Some(tool_admitted),
+            emit,
+        )
+    }
+
+    fn stream_rich_with_admission_state<F>(
+        &self,
+        messages: &[RichMessage],
+        options: &RichOptions,
+        cancel: &CancellationToken,
+        tool_admitted: Option<&std::sync::atomic::AtomicBool>,
         mut emit: F,
     ) -> Result<ProviderTurn>
     where
         F: FnMut(RichEvent),
     {
-        let outcome = self.try_stream_rich(messages, options, cancel, &mut emit);
+        let outcome = self.try_stream_rich(messages, options, cancel, tool_admitted, &mut emit);
         let outcome = match outcome {
             Ok(turn) => Ok(turn),
             Err(error) if skip_stream_fallback(&error) => Err(error),
+            Err(error)
+                if tool_admitted.is_some_and(|admitted| {
+                    admitted.load(std::sync::atomic::Ordering::Acquire)
+                }) =>
+            {
+                Err(error)
+            }
             Err(error) => {
                 // Legacy seeds the non-streaming retry with
                 // `initialConsecutive529Errors: is529Error(streamingError) ? 1 : 0`
@@ -6146,11 +6365,95 @@ impl ApiClient {
         outcome
     }
 
+    fn complete_rich_response(
+        &self,
+        mut turn: ProviderTurn,
+        source: Option<&ResponsesReasoningSource>,
+        streamed: Option<&std::collections::BTreeSet<String>>,
+        cancel: &CancellationToken,
+        emit: &mut impl FnMut(RichEvent),
+    ) -> Result<Attempt<ProviderTurn>> {
+        if let Some(source) = source {
+            responses_reasoning::bind_turn(&mut turn, source)?;
+            turn.redact_responses_diagnostics();
+        }
+        cancel.check()?;
+        if streamed.is_none() {
+            if let Some(id) = &turn.message_id {
+                emit(RichEvent::MessageId(id.clone()));
+                cancel.check()?;
+            }
+            let mut first_token = false;
+            for block in &turn.content {
+                let event = match block {
+                    ContentBlock::Text(text) if !text.is_empty() => {
+                        Some(RichEvent::Text(text.clone()))
+                    }
+                    ContentBlock::Reasoning(text) if !text.is_empty() => {
+                        Some(RichEvent::Reasoning(text.clone()))
+                    }
+                    ContentBlock::Thinking { thinking, .. } if !thinking.is_empty() => {
+                        Some(RichEvent::Reasoning(thinking.clone()))
+                    }
+                    ContentBlock::ResponsesReasoning(item) => {
+                        let summary = item.summary_text();
+                        (!summary.is_empty()).then_some(RichEvent::Reasoning(summary))
+                    }
+                    _ => None,
+                };
+                if let Some(event) = event {
+                    if !first_token {
+                        first_token = true;
+                        emit(RichEvent::FirstToken);
+                        cancel.check()?;
+                    }
+                    emit(event);
+                    cancel.check()?;
+                }
+            }
+            if !first_token && !turn.tool_calls.is_empty() && turn.status == TurnStatus::Completed {
+                emit(RichEvent::FirstToken);
+                cancel.check()?;
+            }
+            if let Some(usage) = &turn.usage {
+                emit(RichEvent::Usage(usage.clone()));
+                cancel.check()?;
+            }
+            if let Some(reason) = &turn.stop_reason {
+                emit(RichEvent::StopReason(reason.clone()));
+                cancel.check()?;
+            }
+        }
+        match &turn.status {
+            TurnStatus::Completed => {
+                for call in &turn.tool_calls {
+                    if !streamed.is_some_and(|ids| ids.contains(&call.id)) {
+                        emit(RichEvent::ToolUse(call.clone()));
+                        cancel.check()?;
+                    }
+                }
+                emit(RichEvent::Complete(turn.clone()));
+                cancel.check()?;
+            }
+            TurnStatus::Failed(reason) | TurnStatus::Incomplete(reason) => {
+                emit(RichEvent::Error(reason.clone()));
+            }
+            TurnStatus::TruncatedToolBatch => {
+                emit(RichEvent::Error(TRUNCATED_TOOL_BATCH.into()));
+            }
+            TurnStatus::Cancelled => {
+                emit(RichEvent::Error("provider request cancelled".into()));
+            }
+        }
+        Ok(Attempt::Done(turn))
+    }
+
     fn try_stream_rich(
         &self,
         messages: &[RichMessage],
         options: &RichOptions,
         cancel: &CancellationToken,
+        tool_admitted: Option<&std::sync::atomic::AtomicBool>,
         emit: &mut impl FnMut(RichEvent),
     ) -> Result<ProviderTurn> {
         let messages = crate::instruction_context::request_history(messages)?;
@@ -6162,6 +6465,7 @@ impl ApiClient {
         let messages = crate::tool_pairing::repair_history(&messages);
         let body = self.rich_request_body(&messages, options, true)?;
         let mut started = false;
+        let mut sse_iteration = false;
         let idle = self.stream_idle_guard();
         let outcome = self.send_with_retries(
             &body,
@@ -6169,10 +6473,23 @@ impl ApiClient {
             cancel,
             true,
             Some(options),
-            |response, cancel| {
+            tool_admitted,
+            |response, cancel, source| {
                 if !started {
                     started = true;
                     emit(RichEvent::Start);
+                }
+                sse_iteration = !response
+                    .headers()
+                    .get("content-type")
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(is_json_response_content_type);
+                if !sse_iteration {
+                    let bytes = read_response_cancelable(response, cancel)?;
+                    let value: Value = serde_json::from_slice(&bytes)
+                        .context("provider returned invalid JSON")?;
+                    let turn = adapter_for(self.kind).turn(&value)?;
+                    return self.complete_rich_response(turn, source, None, cancel, emit);
                 }
                 let mut decoder = FrameSource::for_kind(self.kind);
                 let mut state = providers::RichStream::for_kind(self.kind);
@@ -6213,6 +6530,10 @@ impl ApiClient {
                         Ok(ChunkFlow::Continue)
                     });
                 if let Err(error) = read {
+                    cancel.check()?;
+                    if let Some(arguments) = state.tool_argument_error() {
+                        return Err(arguments.into());
+                    }
                     // Same failure-mode decision as `try_stream`: the watchdog
                     // abort replays while nothing has been emitted, and is
                     // terminal when the non-streaming fallback is disabled.
@@ -6240,43 +6561,19 @@ impl ApiClient {
                     ));
                 }
                 if !decoder.is_clean() {
+                    if let Some(arguments) = state.tool_argument_error() {
+                        return Err(arguments.into());
+                    }
                     bail!("incomplete provider SSE frame");
                 }
                 // Blocks already emitted at `content_block_stop` (the
                 // Anthropic-shaped wires) must not be emitted again here.
                 let streamed = state.streamed_tool_ids().clone();
-                let turn = state.finish()?;
-                cancel.check()?;
-                match &turn.status {
-                    TurnStatus::Completed => {
-                        for call in &turn.tool_calls {
-                            if !streamed.contains(&call.id) {
-                                emit(RichEvent::ToolUse(call.clone()));
-                                cancel.check()?;
-                            }
-                        }
-                        emit(RichEvent::Complete(turn.clone()));
-                        cancel.check()?;
-                    }
-                    TurnStatus::Failed(reason) | TurnStatus::Incomplete(reason) => {
-                        emit(RichEvent::Error(reason.clone()));
-                    }
-                    TurnStatus::TruncatedToolBatch => {
-                        emit(RichEvent::Error(TRUNCATED_TOOL_BATCH.into()));
-                    }
-                    TurnStatus::Cancelled => {
-                        emit(RichEvent::Error("provider request cancelled".into()))
-                    }
-                }
-                Ok(Attempt::Done(turn))
+                self.complete_rich_response(state.finish()?, source, Some(&streamed), cancel, emit)
             },
         );
-        // `started` flips at the top of the consume closure, i.e. only after a
-        // successful HTTP response. Tagging the error here is what lets
-        // `stream_rich` distinguish legacy's iteration-catch fallback from a
-        // creation error the outer catch rethrows (`claude.ts:2600-2720`).
         match outcome {
-            Err(error) if started && !skip_stream_fallback(&error) => {
+            Err(error) if sse_iteration && !skip_stream_fallback(&error) => {
                 Err(StreamIterationFailure(error).into())
             }
             other => other,
@@ -6301,7 +6598,8 @@ impl ApiClient {
         cancel: &CancellationToken,
         agentic_query: bool,
         thinking: Option<&RichOptions>,
-        consume: impl FnMut(Response, &CancellationToken) -> Result<Attempt<T>>,
+        tool_admitted: Option<&std::sync::atomic::AtomicBool>,
+        consume: impl FnMut(Response, &CancellationToken, Option<&ResponsesReasoningSource>) -> Result<Attempt<T>>,
     ) -> Result<T>
     where
         T: Accounted,
@@ -6313,6 +6611,7 @@ impl ApiClient {
             cancel,
             agentic_query,
             thinking,
+            tool_admitted,
             &mut timing,
             consume,
         );
@@ -6336,7 +6635,14 @@ impl ApiClient {
                     .as_ref(),
             );
         }
-        outcome
+        if self.kind == ProviderKind::OpenAiResponses && agentic_query && timing.dispatched {
+            outcome.map(|mut value| {
+                value.redact_responses_diagnostics();
+                value
+            }).map_err(redact_responses_error)
+        } else {
+            outcome
+        }
     }
 
     /// One provider request with legacy retry semantics. `consume` runs only on
@@ -6350,8 +6656,9 @@ impl ApiClient {
         cancel: &CancellationToken,
         agentic_query: bool,
         thinking: Option<&RichOptions>,
+        tool_admitted: Option<&std::sync::atomic::AtomicBool>,
         timing: &mut RequestTiming,
-        mut consume: impl FnMut(Response, &CancellationToken) -> Result<Attempt<T>>,
+        mut consume: impl FnMut(Response, &CancellationToken, Option<&ResponsesReasoningSource>) -> Result<Attempt<T>>,
     ) -> Result<T> {
         let mut last_reason = None;
         let mut overloads = self
@@ -6418,7 +6725,7 @@ impl ApiClient {
                 }
             }
             let was_fast_mode_active = self.is_fast_mode_active();
-            let request = self.request(
+            let (request, response_source) = self.request_with_source(
                 downgraded.as_ref().unwrap_or(body),
                 stream,
                 agentic_query,
@@ -6745,10 +7052,31 @@ impl ApiClient {
             // Once a streaming response has started, only its body can report
             // the upstream failure. Keep the retry directives from the headers.
             let stream_headers = stream.then(|| response.headers().clone());
-            match consume(response, cancel) {
+            match consume(response, cancel, response_source.as_ref()) {
                 Ok(Attempt::Done(value)) => return Ok(value),
-                Ok(Attempt::Retry(reason)) => last_reason = Some(reason),
+                Ok(Attempt::Retry(reason)) => {
+                    if tool_admitted.is_some_and(|admitted| {
+                        admitted.load(std::sync::atomic::Ordering::Acquire)
+                    }) {
+                        bail!("provider stream requested retry after a tool was admitted: {reason}");
+                    }
+                    last_reason = Some(reason)
+                }
                 Err(error) => {
+                    // The stream consumer can synchronously start safe tools
+                    // while parsing a completed tool block. Replaying the
+                    // request after that point could repeat a side effect.
+                    if tool_admitted.is_some_and(|admitted| {
+                        admitted.load(std::sync::atomic::Ordering::Acquire)
+                    }) {
+                        return Err(error);
+                    }
+                    // A completed tool block is evidence from this attempt,
+                    // even when its arguments are unusable. Reissuing the
+                    // request could repeat an earlier, already running call.
+                    if InvalidProviderToolArguments::is(&error) {
+                        return Err(error);
+                    }
                     if let Some(exhausted) = error.downcast_ref::<StreamReasoningLimit>() {
                         cancel.check()?;
                         let delay = stream_headers.as_ref().and_then(|headers| {
@@ -6958,6 +7286,11 @@ impl ApiClient {
     ) -> Result<()> {
         let overload = frame.is_overload();
         accept(frame).map_err(|error| {
+            // Do not turn a local argument validation failure into a retry
+            // directive because remote text happens to contain an error word.
+            if InvalidProviderToolArguments::is(&error) {
+                return error;
+            }
             if matches!(
                 self.kind,
                 ProviderKind::OpenAiChat | ProviderKind::OpenAiResponses
@@ -6991,6 +7324,7 @@ impl ApiClient {
                 // the answer.
                 StreamRetryable {
                     reason: error.to_string(),
+                    kind: stream_error_kind(&error),
                 }
                 .into()
             } else {
@@ -7146,7 +7480,11 @@ impl ApiClient {
             return;
         };
         if let Ok(mut slot) = self.last_request_id.lock() {
-            *slot = Some(request_id);
+            *slot = Some(if self.kind == ProviderKind::OpenAiResponses {
+                format!("sha256:{:x}", Sha256::digest(request_id.as_bytes()))
+            } else {
+                request_id
+            });
         }
     }
 
@@ -7240,6 +7578,17 @@ impl ApiClient {
         thinking: Option<&RichOptions>,
         max_tokens_override: Option<u32>,
     ) -> Result<RequestBuilder> {
+        Ok(self.request_with_source(body, stream, agentic_query, thinking, max_tokens_override)?.0)
+    }
+
+    fn request_with_source(
+        &self,
+        body: &Value,
+        stream: bool,
+        agentic_query: bool,
+        thinking: Option<&RichOptions>,
+        max_tokens_override: Option<u32>,
+    ) -> Result<(RequestBuilder, Option<ResponsesReasoningSource>)> {
         let endpoint = self.endpoint(stream)?;
         // Keep a per-request copy because a few Anthropic capabilities are
         // expressed in the JSON body as well as the beta header.  The adapter
@@ -7476,6 +7825,23 @@ impl ApiClient {
         };
         let extra = extra_body_params(&extra_beta_headers);
         merge_extra_body_params(&mut wire_body, &extra);
+        let response_source = if self.kind == ProviderKind::OpenAiResponses {
+            responses_reasoning::prepare_request(&mut wire_body)?;
+            if agentic_query {
+                if extra.contains_key("input") {
+                    bail!("Responses input is managed by the conversation; remove the conflicting extra-body input override");
+                }
+                let expected = body["input"].as_array().context("Responses input must be a history array")?
+                    .clone();
+                responses_reasoning::verify_final_input(&wire_body, &expected)?;
+                if expected.iter().any(|item| item["type"] == "reasoning") && wire_body["model"] != body["model"] {
+                    bail!("Responses wire model changed after native reasoning history validation");
+                }
+            }
+            Some(ResponsesReasoningSource::new(&endpoint, wire_body["model"].as_str().context("Responses wire model is missing")?)?)
+        } else {
+            None
+        };
         // Legacy `retryContext.maxTokensOverride` (`withRetry.ts:416`): after a
         // `max_tokens` context-overflow 400 the retry loop lowers the ceiling
         // for the following attempt only. `None` leaves the caller's
@@ -7520,11 +7886,11 @@ impl ApiClient {
         // payload.
         let payload = crate::json::to_string_js(&wire_body)
             .context("could not encode provider request body")?;
-        Ok(self.decorate(
+        Ok((self.decorate(
             request
                 .header("content-type", "application/json")
                 .body(payload),
-        ))
+        ), response_source))
     }
 
     /// The headers every provider request carries beyond auth and betas:
@@ -9047,6 +9413,84 @@ impl std::error::Error for StreamIdleTimeout {}
 #[derive(Debug)]
 pub(crate) struct IncompleteProviderStream;
 
+/// A provider tool call whose arguments cannot safely reach a tool host.
+/// Contains no remote argument text, tool name, or id: diagnostics (including
+/// Debug and Responses redaction) must not expose opaque provider state.
+#[derive(Clone, Copy, Debug)]
+pub struct InvalidProviderToolArguments {
+    reason: &'static str,
+    incomplete_json: bool,
+}
+
+impl InvalidProviderToolArguments {
+    pub(crate) fn invalid_json(error: &serde_json::Error) -> Self {
+        Self {
+            reason: "expected one complete JSON object",
+            incomplete_json: error.is_eof(),
+        }
+    }
+
+    pub(crate) fn invalid_field() -> Self {
+        Self {
+            reason: "missing or invalid arguments field",
+            incomplete_json: false,
+        }
+    }
+
+    pub(crate) fn invalid_identity() -> Self {
+        Self {
+            reason: "missing, blank, duplicate, or changed tool call identity",
+            incomplete_json: false,
+        }
+    }
+
+    pub(crate) fn invalid_block_update() -> Self {
+        Self {
+            reason: "native block delta does not match an open block",
+            incomplete_json: false,
+        }
+    }
+
+    pub(crate) fn expected_object() -> Self {
+        Self {
+            reason: "expected a JSON object",
+            incomplete_json: false,
+        }
+    }
+
+    pub(crate) fn inconsistent_snapshot() -> Self {
+        Self {
+            reason: "arguments snapshot differs from streamed deltas",
+            incomplete_json: false,
+        }
+    }
+
+    pub(crate) fn is_incomplete_json(&self) -> bool {
+        self.incomplete_json
+    }
+
+    fn find(error: &anyhow::Error) -> Option<&Self> {
+        find_typed::<Self>(error).or_else(|| {
+            find_typed::<StreamIterationFailure>(error)
+                .and_then(|iteration| Self::find(&iteration.0))
+        })
+    }
+
+    /// Recognizes validation failures through anyhow context and the stream
+    /// iteration wrapper, which intentionally does not expose its source.
+    pub fn is(error: &anyhow::Error) -> bool {
+        Self::find(error).is_some()
+    }
+}
+
+impl std::fmt::Display for InvalidProviderToolArguments {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "invalid provider tool arguments: {}", self.reason)
+    }
+}
+
+impl std::error::Error for InvalidProviderToolArguments {}
+
 impl IncompleteProviderStream {
     pub(crate) fn is(error: &anyhow::Error) -> bool {
         find_typed::<Self>(error).is_some()
@@ -9535,6 +9979,23 @@ fn request_error_kind(error: &reqwest::Error) -> ProviderErrorKind {
     } else {
         ProviderErrorKind::Protocol(ProtocolErrorKind::Other)
     }
+}
+
+fn is_json_response_content_type(content_type: &str) -> bool {
+    let media_type = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    media_type == "application/json"
+        || media_type.strip_prefix("application/").is_some_and(|subtype| {
+            subtype.len() > "+json".len()
+                && subtype.ends_with("+json")
+                && subtype.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
+                })
+        })
 }
 
 /// Read a response body off the caller thread. The worker checks the shared
@@ -10683,6 +11144,19 @@ fn provider_error(text: &str) -> (String, String) {
 fn parse_response(kind: ProviderKind, text: &str) -> Result<String> {
     let value: Value = serde_json::from_str(text).context("provider returned invalid JSON")?;
     adapter_for(kind).text(&value)
+}
+
+fn parse_complete_response(kind: ProviderKind, text: &str) -> Result<String> {
+    let value: Value = serde_json::from_str(text).context("provider returned invalid JSON")?;
+    let adapter = adapter_for(kind);
+    let turn = adapter.turn(&value)?;
+    if turn.status != TurnStatus::Completed {
+        bail!(
+            "Compaction summary did not complete ({:?}); original conversation was preserved",
+            turn.status
+        );
+    }
+    adapter.text(&value)
 }
 
 // ---------------------------------------------------------------------------
@@ -12438,6 +12912,47 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("non-text")
+        );
+    }
+
+    #[test]
+    fn complete_summary_rejects_nonempty_truncated_provider_replies() {
+        for (kind, body) in [
+            (
+                ProviderKind::Anthropic,
+                serde_json::json!({
+                    "content":[{"type":"text","text":"partial constraints"}],
+                    "stop_reason":"max_tokens"
+                }),
+            ),
+            (
+                ProviderKind::OpenAiChat,
+                serde_json::json!({
+                    "choices":[{"message":{"content":"partial constraints"},"finish_reason":"length"}]
+                }),
+            ),
+            (
+                ProviderKind::OpenAiResponses,
+                serde_json::json!({
+                    "status":"incomplete", "incomplete_details":{"reason":"max_output_tokens"},
+                    "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"partial constraints"}]}]
+                }),
+            ),
+        ] {
+            let error = parse_complete_response(kind, &body.to_string()).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("original conversation was preserved"),
+                "{kind:?}: {error:#}"
+            );
+        }
+        let complete = serde_json::json!({
+            "content":[{"type":"text","text":"all constraints"}], "stop_reason":"end_turn"
+        });
+        assert_eq!(
+            parse_complete_response(ProviderKind::Anthropic, &complete.to_string()).unwrap(),
+            "all constraints"
         );
     }
 
@@ -16467,6 +16982,724 @@ mod tests {
     }
 
     #[test]
+    fn xhigh_anthropic_family_request_and_report_match_supported_named_effort() {
+        let _guard = crate::env_guard::EnvGuard::set_multiple(&[
+            ("CLAUDE_CODE_ALWAYS_ENABLE_EFFORT", "0"),
+            ("CLAUDE_CODE_DISABLE_THINKING", "0"),
+            ("CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING", "0"),
+            ("CLAUDE_CODE_MODEL_CAPABILITIES", ""),
+            ("CLAUDE_CODE_EXTRA_BODY", "{}"),
+            ("MAX_THINKING_TOKENS", ""),
+        ]);
+        for kind in [
+            ProviderKind::Anthropic,
+            ProviderKind::Bedrock,
+            ProviderKind::Vertex,
+        ] {
+            for (model, expected) in [
+                ("claude-opus-4-6", Some("max")),
+                ("claude-sonnet-4-6", Some("high")),
+                ("claude-sonnet-4-5", None),
+            ] {
+                let mut settings = local_client(ApiFormat::Anthropic, "http://127.0.0.1:9".into())
+                    .settings_snapshot();
+                settings.model = model.into();
+                settings.max_tokens = Some(32_000);
+                let client = ApiClient::new_for_provider(settings, kind).unwrap();
+                for requested in ["xhigh", "max"] {
+                    let options = RichOptions {
+                        reasoning_effort: Some(requested.into()),
+                        thinking_mode: Some("adaptive".into()),
+                        ..Default::default()
+                    };
+                    let body = client
+                        .rich_request_body(&[RichMessage::user("hi")], &options, false)
+                        .unwrap();
+                    assert_eq!(
+                        body.pointer("/output_config/effort")
+                            .and_then(Value::as_str),
+                        expected,
+                        "{kind:?}/{model}/{requested}: {body}"
+                    );
+                    if let Some(expected) = expected {
+                        assert_eq!(
+                            client.effort_report(&options),
+                            EffortReport::Requested(expected.into()),
+                            "{kind:?}/{model}/{requested}: {body}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn responses_native_source_uses_final_wire_model_and_include_merge() {
+        let _guard = crate::env_guard::EnvGuard::set_multiple(&[
+            ("CLAUDE_CODE_EXTRA_BODY",r#"{"model":"wire-fixture","include":["message.output_text.logprobs"]}"#),
+            ("CLAUDE_CODE_DISABLE_THINKING","0"),
+            ("MAX_THINKING_TOKENS",""),
+        ]);
+        let client = local_client(ApiFormat::OpenaiResponses,"http://127.0.0.1:9/v1".into());
+        let options = RichOptions::default();
+        let body = client.rich_request_body(&[RichMessage::user("fixture")],&options,false).unwrap();
+        let (request,source) = client.request_with_source(&body,false,true,Some(&options),None).unwrap();
+        let source = source.unwrap();
+        assert_eq!(source,ResponsesReasoningSource::new(&client.endpoint(false).unwrap(),"wire-fixture").unwrap());
+        let wire = built_request_body(request);
+        assert_eq!(wire["model"],"wire-fixture");
+        assert_eq!(wire["store"],false);
+        assert_eq!(wire["include"],json!(["message.output_text.logprobs","reasoning.encrypted_content"]));
+        let mut native = ResponsesReasoningItem::received(&json!({"type":"reasoning","id":"rs-wire","summary":[],"encrypted_content":"opaque-wire"})).unwrap();
+        native.bind_received(&source).unwrap();
+        let history = [RichMessage::user("fixture"),RichMessage {role:"assistant".into(),content:vec![ContentBlock::ResponsesReasoning(native)],is_meta:None}];
+        assert!(client.rich_request_body(&history,&options,false).is_ok());
+    }
+
+    #[test]
+    fn responses_native_extra_body_cannot_override_managed_input() {
+        let _guard = crate::env_guard::EnvGuard::set_multiple(&[("CLAUDE_CODE_EXTRA_BODY",r#"{"input":[]}"#)]);
+        let client = local_client(ApiFormat::OpenaiResponses,"http://127.0.0.1:9/v1".into());
+        let options = RichOptions::default();
+        let body = client.rich_request_body(&[RichMessage::user("fixture")],&options,false).unwrap();
+        let error = client.request_with_source(&body,false,true,Some(&options),None).unwrap_err().to_string();
+        assert!(error.contains("input is managed"));
+    }
+
+    #[test]
+    fn responses_native_remote_error_redaction_preserves_typed_contracts() {
+        for (status, remote) in [
+            (400, "provider refused opaque-canary \"opaque-canary\""),
+            (401, "opaque-canary"),
+            (403, "OAuth token has been revoked opaque-canary"),
+            (402, "credit balance is too low opaque-canary"),
+            (429, "opaque-canary"),
+            (502, "opaque-canary"),
+            (400, "{\"type\":\"overloaded_error\"} opaque-canary"),
+            (400, "invalid model opaque-canary"),
+            (400, "Prompt is too long: 210000 tokens > 200000 maximum opaque-canary"),
+            (400, "input length and `max_tokens` exceed context limit: 188059 + 20000 > 200000 opaque-canary"),
+        ] {
+            let original = ProviderError {
+                status,
+                provider_type: "opaque-canary".into(),
+                message: remote.into(),
+                request_id: Some("opaque-canary".into()),
+                error_kind: None,
+                class: classify_status_kind(status, remote).class(),
+                fallback: None,
+            };
+            let expected_kind = original.kind();
+            let expected_prompt = original.prompt_too_long();
+            let expected_overflow = parse_max_tokens_context_overflow(status, remote);
+            let safe = redact_responses_error(original.into());
+            let safe = safe.downcast_ref::<ProviderError>().unwrap();
+            assert_eq!(safe.kind(), expected_kind);
+            assert_eq!(safe.prompt_too_long(), expected_prompt);
+            assert_eq!(parse_max_tokens_context_overflow(status, &safe.message), expected_overflow);
+            assert!(!format!("{safe:?} {safe}").contains("opaque-canary"));
+        }
+        for remote in [
+            r#"{"error":{"type":"rate_limit_error","message":"opaque-canary"}}"#,
+            r#"{"error":{"type":"overloaded_error","message":"\"opaque-canary\""}}"#,
+        ] {
+            let original = provider_sse_error(remote);
+            let expected = stream_error_kind(&original);
+            let safe = redact_responses_error(original);
+            assert_eq!(stream_error_kind(&safe), expected);
+            assert!(!format!("{safe:?} {safe:#}").contains("opaque-canary"));
+            assert_eq!(safe.chain().count(), 1);
+        }
+    }
+
+    #[test]
+    fn responses_native_first_request_remote_echo_is_safe_on_every_rich_error_wire() {
+        let _guard = crate::env_guard::EnvGuard::set_multiple(&[("CLAUDE_CODE_EXTRA_BODY", "{}")]);
+        let native = json!({"type":"reasoning","id":"rs-error","summary":[],"encrypted_content":"opaque-error-canary"});
+        let mut cases = Vec::new();
+        for status in [400, 429, 502] {
+            cases.push((status,"application/json",json!({"error":{"type":"invalid_request_error","message":"refused opaque-error-canary and quoted \"opaque-error-canary\""}}).to_string()));
+        }
+        cases.push((200,"text/event-stream",format!("event: error\ndata: {}\n\n",json!({"error":{"type":"invalid_request_error","message":"opaque-error-canary"}}))));
+        cases.push((200,"text/event-stream",format!("data: {}\n\ndata: {}\n\n",json!({"type":"response.output_item.done","output_index":0,"item":native}),json!({"type":"error","error":{"type":"invalid_request_error","message":"quoted \"opaque-error-canary\""}}))));
+        cases.push((200,"application/json",json!({"status":"failed","error":{"message":"opaque-error-canary"},"output":[]}).to_string()));
+        cases.push((200,"text/event-stream",format!("data: {}\n\ndata: {}\n\n",json!({"type":"response.output_item.done","output_index":0,"item":native}),json!({"type":"response.failed","response":{"status":"failed","error":{"message":"opaque-error-canary"}}}))));
+        for (status,content_type,payload) in cases {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base_url = format!("http://{}",listener.local_addr().unwrap());
+            let server = thread::spawn(move || {
+                let (mut socket,_) = accept_or_stop(&listener).expect("one Responses fixture POST");
+                let request = read_request(&mut socket);
+                let response = format!("HTTP/1.1 {status} fixture\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",payload.len());
+                socket.write_all(response.as_bytes()).unwrap();
+                request
+            });
+            let mut client = local_client(ApiFormat::OpenaiResponses,base_url);
+            client.set_retry_policy(RetryPolicy {max_retries:0,..RetryPolicy::default()});
+            let result = client.send_rich(&[RichMessage::user("fixture")],&RichOptions::default(),&CancellationToken::new());
+            let public = match result {
+                Ok(turn) => {
+                    assert_ne!(turn.status, TurnStatus::Completed);
+                    format!("{:?}",turn.status)
+                }
+                Err(error) => format!("{error:#} {error:?}"),
+            };
+            assert!(!public.contains("opaque-error-canary"),"status={status} {content_type}: {public}");
+            let request = server.join().unwrap();
+            assert!(!request.contains("opaque-error-canary"));
+            assert!(request.contains("reasoning.encrypted_content"));
+        }
+    }
+
+    struct CompatibilityJsonServer {
+        base_url: String,
+        kind: ProviderKind,
+        accepted: Arc<std::sync::atomic::AtomicUsize>,
+        stop: mpsc::Sender<()>,
+        worker: Option<thread::JoinHandle<Vec<String>>>,
+    }
+
+    impl CompatibilityJsonServer {
+        fn start(kind: ProviderKind, content_type: &str, first_body: String) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
+            let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let accepted_worker = accepted.clone();
+            let (stop, stopped) = mpsc::channel();
+            let content_type = content_type.to_owned();
+            let safe_extra_body = match kind {
+                ProviderKind::Anthropic => json!({"content":[{"type":"text","text":"unexpected extra request"}],"stop_reason":"end_turn"}),
+                ProviderKind::OpenAiChat => json!({"choices":[{"message":{"role":"assistant","content":"unexpected extra request"},"finish_reason":"stop"}]}),
+                ProviderKind::OpenAiResponses => json!({"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"unexpected extra request"}]}]}),
+                ProviderKind::Gemini => json!({"candidates":[{"content":{"parts":[{"text":"unexpected extra request"}]},"finishReason":"STOP"}]}),
+                _ => panic!("unsupported compatibility fixture kind"),
+            }.to_string();
+            let worker = thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(20);
+                let mut requests = Vec::new();
+                while Instant::now() < deadline && requests.len() < 8 {
+                    if stopped.try_recv().is_ok() {
+                        break;
+                    }
+                    match listener.accept() {
+                        Ok((mut socket, _)) => {
+                            socket.set_nonblocking(false).unwrap();
+                            accepted_worker.fetch_add(1, Ordering::SeqCst);
+                            requests.push(read_request(&mut socket));
+                            let (mime, body) = if requests.len() == 1 {
+                                (content_type.as_str(), first_body.as_str())
+                            } else {
+                                ("application/json", safe_extra_body.as_str())
+                            };
+                            let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                            let _ = socket.write_all(reply.as_bytes());
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(error) => panic!("compatibility JSON fixture failed: {error}"),
+                    }
+                }
+                requests
+            });
+            Self { base_url, kind, accepted, stop, worker: Some(worker) }
+        }
+
+        fn client(&self, kind: ProviderKind) -> ApiClient {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let settings = local_client(ApiFormat::Anthropic, self.base_url.clone()).settings_snapshot();
+            let mut client = ApiClient::new_for_provider(settings, kind).unwrap().with_nonstreaming_fallback(true);
+            client.set_model(format!("compat-json-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))).unwrap();
+            client.set_retry_policy(RetryPolicy {
+                max_retries: 1,
+                base_delay: Duration::ZERO,
+                max_backoff: Duration::ZERO,
+                ..RetryPolicy::default()
+            });
+            client
+        }
+
+        fn finish(self) -> Vec<String> {
+            self.finish_with_stream(true)
+        }
+
+        fn finish_with_stream(mut self, stream: bool) -> Vec<String> {
+            let _ = self.stop.send(());
+            let requests = self.worker.take().unwrap().join().unwrap();
+            assert_eq!(self.accepted.load(Ordering::SeqCst), requests.len());
+            for request in &requests {
+                assert!(request.starts_with("POST "));
+                assert!(captured_body(request).is_object());
+            }
+            if let Some(first) = requests.first() {
+                let body = captured_body(first);
+                if self.kind == ProviderKind::Gemini {
+                    let path = if stream { ":streamGenerateContent?alt=sse " } else { ":generateContent " };
+                    assert!(first.lines().next().unwrap().contains(path));
+                } else {
+                    if stream {
+                        assert_eq!(body["stream"], true, "streaming request must opt in");
+                    } else {
+                        // The Responses API omits `stream` for its JSON route;
+                        // Chat/Anthropic may serialize `false`. Either is valid
+                        // as long as a non-streaming request does not opt in.
+                        assert_ne!(body["stream"], true, "non-streaming request opted in");
+                    }
+                }
+                if self.kind == ProviderKind::OpenAiResponses {
+                    assert_eq!(body["store"], false);
+                    assert!(body["include"].as_array().unwrap().iter().any(|item| item == "reasoning.encrypted_content"));
+                }
+            }
+            requests
+        }
+    }
+
+    impl Drop for CompatibilityJsonServer {
+        fn drop(&mut self) {
+            let _ = self.stop.send(());
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+        }
+    }
+
+    fn strict_native_tool_frames(index: usize, id: &str, raw: &str) -> Vec<Value> {
+        vec![
+            json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":id,"name":"Read","input":{}}}),
+            json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":raw}}),
+            json!({"type":"content_block_stop","index":index}),
+        ]
+    }
+
+    fn strict_sse(frames: impl IntoIterator<Item = Value>) -> String {
+        frames.into_iter().map(|frame| format!("data: {frame}\n\n")).collect()
+    }
+
+    #[test]
+    fn malformed_tool_arguments_typed_contract_survives_context_and_redaction() {
+        let make_error = || anyhow::Error::new(InvalidProviderToolArguments::expected_object())
+            .context("api_error rate_limit_error opaque-argument-canary");
+        let errors = [
+            make_error(),
+            anyhow::Error::new(StreamIterationFailure(make_error())).context("outer opaque-argument-canary"),
+            anyhow::Error::new(StreamIterationFailure(anyhow::Error::new(StreamIterationFailure(make_error())).context("nested"))),
+        ];
+        for error in errors {
+            assert!(InvalidProviderToolArguments::is(&error));
+            assert!(skip_stream_fallback(&error));
+            assert!(!is_retryable_stream_error(&error));
+            assert_eq!(stream_error_kind(&error), ProviderErrorKind::Protocol(ProtocolErrorKind::Other));
+            let safe = redact_responses_error(error);
+            assert!(InvalidProviderToolArguments::is(&safe));
+            assert!(skip_stream_fallback(&safe));
+            assert!(!is_retryable_stream_error(&safe));
+            assert!(!format!("{safe:#} {safe:?}").contains("opaque-argument-canary"));
+        }
+        let client = local_client(ApiFormat::OpenaiResponses, "http://127.0.0.1:9".into());
+        let overload = SseFrame::from(r#"{"error":{"type":"overloaded_error","message":"opaque-argument-canary"}}"#);
+        assert!(overload.is_overload());
+        let error = client.accept_stream_frame(overload, false, true, |_| Err(make_error())).unwrap_err();
+        assert!(InvalidProviderToolArguments::is(&error));
+        assert!(!is_retryable_stream_error(&error));
+    }
+
+    #[test]
+    fn malformed_tool_arguments_never_retry_or_fallback_on_rich_entry_points() {
+        let _guard = crate::env_guard::EnvGuard::set_multiple(&[("CLAUDE_CODE_EXTRA_BODY", "{}")]);
+        let mut cases = Vec::new();
+        for raw in ["{", "{}{}", "null", "[]", "{\"opaque-argument-canary\":]"] {
+            cases.push((ProviderKind::Anthropic, "text/event-stream", strict_sse(
+                strict_native_tool_frames(0, "bad", raw).into_iter().chain([
+                    json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}), json!({"type":"message_stop"}),
+                ])
+            )));
+            cases.push((ProviderKind::OpenAiChat, "application/json", json!({"choices":[{"message":{"tool_calls":[{"type":"function","id":"bad","function":{"name":"Read","arguments":raw}}]},"finish_reason":"tool_calls"}]}).to_string()));
+            cases.push((ProviderKind::OpenAiChat, "text/event-stream", format!("{}data: [DONE]\n\n", strict_sse([
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"bad","function":{"name":"Read","arguments":raw}}]}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+            ]))));
+            let response = json!({"status":"completed","output":[{"type":"function_call","call_id":"bad","name":"Read","arguments":raw}]});
+            cases.push((ProviderKind::OpenAiResponses, "application/json", response.to_string()));
+            cases.push((ProviderKind::OpenAiResponses, "text/event-stream", strict_sse([json!({"type":"response.completed","response":response})])));
+            if raw != "{" {
+                let cut = json!({"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"function_call","call_id":"bad","name":"Read","arguments":raw}]});
+                cases.push((ProviderKind::OpenAiResponses, "application/json", cut.to_string()));
+                cases.push((ProviderKind::OpenAiResponses, "text/event-stream", strict_sse([json!({"type":"response.incomplete","response":cut})])));
+            }
+        }
+        for invalid in [Value::Null, json!([]), json!("opaque-argument-canary")] {
+            cases.push((ProviderKind::Anthropic, "application/json", json!({"content":[{"type":"tool_use","id":"bad","name":"Read","input":invalid}],"stop_reason":"tool_use"}).to_string()));
+            let gemini = json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"Read","args":invalid}}]},"finishReason":"STOP"}]});
+            cases.push((ProviderKind::Gemini, "application/json", gemini.to_string()));
+            cases.push((ProviderKind::Gemini, "text/event-stream", strict_sse([gemini])));
+        }
+        for invalid in [Value::Null, json!(""), json!(" \t")] {
+            cases.push((ProviderKind::Anthropic, "application/json", json!({"content":[{"type":"tool_use","id":invalid,"name":"Read","input":{}}],"stop_reason":"tool_use"}).to_string()));
+            cases.push((ProviderKind::OpenAiChat, "application/json", json!({"choices":[{"message":{"tool_calls":[{"type":"function","id":invalid,"function":{"name":"Read","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}).to_string()));
+            cases.push((ProviderKind::OpenAiChat, "text/event-stream", format!("{}data: [DONE]\n\n", strict_sse([
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":invalid,"function":{"name":"Read","arguments":"{}"}}]}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+            ]))));
+            let response = json!({"status":"completed","output":[{"type":"function_call","call_id":invalid,"name":"Read","arguments":"{}"}]});
+            cases.push((ProviderKind::OpenAiResponses, "application/json", response.to_string()));
+            cases.push((ProviderKind::OpenAiResponses, "text/event-stream", strict_sse([json!({"type":"response.completed","response":response})])));
+            let gemini = json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":invalid,"args":{}}}]},"finishReason":"STOP"}]});
+            cases.push((ProviderKind::Gemini, "application/json", gemini.to_string()));
+            cases.push((ProviderKind::Gemini, "text/event-stream", strict_sse([gemini])));
+        }
+        // Decoder failure after a deferred partial block must not hide that
+        // invalid document behind a generic iteration error and replay it.
+        cases.push((ProviderKind::Anthropic, "text/event-stream", strict_sse(strict_native_tool_frames(0, "bad", "{"))));
+        cases.push((ProviderKind::Anthropic, "text/event-stream", format!("{}data: {{\"unfinished\":", strict_sse(strict_native_tool_frames(0, "bad", "{")))));
+        for (kind, content_type, payload) in cases {
+            for entry in ["stream", "buffered", "observed"] {
+                let server = CompatibilityJsonServer::start(kind, content_type, payload.clone());
+                let client = server.client(kind);
+                let mut events = Vec::new();
+                let result = match entry {
+                    "stream" => client.stream_rich(&[RichMessage::user("fixture")], &RichOptions::default(), &CancellationToken::new(), |event| events.push(event)),
+                    "buffered" => client.send_rich(&[RichMessage::user("fixture")], &RichOptions::default(), &CancellationToken::new()),
+                    _ => client.send_rich_observing(&[RichMessage::user("fixture")], &RichOptions::default(), &CancellationToken::new(), |event| events.push(event)),
+                };
+                let error = result.unwrap_err();
+                assert!(InvalidProviderToolArguments::is(&error), "{kind:?}/{content_type}/{entry}: {error:#}");
+                assert!(!events.iter().any(|event| matches!(event, RichEvent::ToolUse(_) | RichEvent::Complete(_) | RichEvent::StreamingFallback)));
+                assert!(!format!("{error:#} {error:?}").contains("opaque-argument-canary"));
+                assert!(!compatibility_public_events(&events).contains("opaque-argument-canary"));
+                assert_eq!(server.finish().len(), 1, "{kind:?}/{content_type}/{entry} reissued the request");
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_tool_arguments_nonstreaming_fallback_parser_is_also_terminal() {
+        let _guard = crate::env_guard::EnvGuard::set_multiple(&[("CLAUDE_CODE_EXTRA_BODY", "{}")]);
+        for (kind, body) in [
+            (ProviderKind::Anthropic, json!({"content":[{"type":"tool_use","id":"bad","name":"Read","input":"opaque-argument-canary"}],"stop_reason":"tool_use"})),
+            (ProviderKind::OpenAiChat, json!({"choices":[{"message":{"tool_calls":[{"type":"function","id":"bad","function":{"name":"Read","arguments":"{\"opaque-argument-canary\":]"}}]},"finish_reason":"tool_calls"}]})),
+            (ProviderKind::OpenAiResponses, json!({"status":"completed","output":[{"type":"function_call","call_id":"bad","name":"Read","arguments":"{\"opaque-argument-canary\":]"}]})),
+            (ProviderKind::Gemini, json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"Read","args":"opaque-argument-canary"}}]},"finishReason":"STOP"}]})),
+        ] {
+            let server = CompatibilityJsonServer::start(kind, "application/json", body.to_string());
+            let client = server.client(kind);
+            let error = client.send_rich_nonstreaming(&[RichMessage::user("fixture")], &RichOptions::default(), &CancellationToken::new()).unwrap_err();
+            assert!(InvalidProviderToolArguments::is(&error));
+            assert!(!format!("{error:#} {error:?}").contains("opaque-argument-canary"));
+            assert_eq!(server.finish_with_stream(false).len(), 1);
+        }
+    }
+
+    #[test]
+    fn malformed_tool_arguments_partial_input_does_not_mask_user_cancellation() {
+        let _guard = crate::env_guard::EnvGuard::set_multiple(&[("CLAUDE_CODE_EXTRA_BODY", "{}")]);
+        for entry in ["stream", "observed"] {
+            let frames = strict_native_tool_frames(0, "partial", "{").into_iter().chain([
+                json!({"type":"message_delta","usage":{"output_tokens":1}}),
+                json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}), json!({"type":"message_stop"}),
+            ]);
+            let server = CompatibilityJsonServer::start(ProviderKind::Anthropic, "text/event-stream", strict_sse(frames));
+            let client = server.client(ProviderKind::Anthropic);
+            let cancel = CancellationToken::new();
+            let mut events = Vec::new();
+            let mut observe = |event| {
+                if matches!(&event, RichEvent::Usage(_)) { cancel.cancel(); }
+                events.push(event);
+            };
+            let result = if entry == "stream" {
+                client.stream_rich(&[RichMessage::user("fixture")], &RichOptions::default(), &cancel, &mut observe)
+            } else {
+                client.send_rich_observing(&[RichMessage::user("fixture")], &RichOptions::default(), &cancel, &mut observe)
+            };
+            let error = result.unwrap_err();
+            assert!(find_typed::<ProviderCancelled>(&error).is_some(), "{entry}: {error:#}");
+            assert!(!InvalidProviderToolArguments::is(&error));
+            assert!(!events.iter().any(|event| matches!(event, RichEvent::ToolUse(_) | RichEvent::Complete(_) | RichEvent::StreamingFallback)));
+            assert_eq!(server.finish().len(), 1);
+        }
+    }
+
+    #[test]
+    fn malformed_tool_arguments_cut_recovers_only_without_early_tool_dispatch() {
+        let _guard = crate::env_guard::EnvGuard::set_multiple(&[("CLAUDE_CODE_EXTRA_BODY", "{}")]);
+        for first_valid in [false, true] {
+            for entry in ["stream", "buffered", "observed"] {
+                let mut frames = Vec::new();
+                if first_valid { frames.extend(strict_native_tool_frames(0, "valid", "{}")); }
+                frames.extend(strict_native_tool_frames(1, "cut", "{"));
+                frames.extend([
+                    json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"}}), json!({"type":"message_stop"}),
+                ]);
+                let server = CompatibilityJsonServer::start(ProviderKind::Anthropic, "text/event-stream", strict_sse(frames));
+                let client = server.client(ProviderKind::Anthropic);
+                let mut events = Vec::new();
+                let result = match entry {
+                    "stream" => client.stream_rich(&[RichMessage::user("fixture")], &RichOptions::default(), &CancellationToken::new(), |event| events.push(event)),
+                    "buffered" => client.send_rich(&[RichMessage::user("fixture")], &RichOptions::default(), &CancellationToken::new()),
+                    _ => client.send_rich_observing(&[RichMessage::user("fixture")], &RichOptions::default(), &CancellationToken::new(), |event| events.push(event)),
+                };
+                let dispatched: Vec<_> = events.iter().filter_map(|event| match event {RichEvent::ToolUse(call) => Some(call.id.as_str()), _ => None}).collect();
+                if first_valid && entry == "stream" {
+                    assert_eq!(dispatched, ["valid"]);
+                    assert!(InvalidProviderToolArguments::is(&result.unwrap_err()));
+                } else {
+                    assert!(dispatched.is_empty());
+                    let turn = result.unwrap();
+                    assert_eq!(turn.status, TurnStatus::TruncatedToolBatch);
+                    assert!(turn.tool_calls.is_empty());
+                    assert!(turn.status.output_limit_recovery().is_some());
+                }
+                assert!(!events.iter().any(|event| matches!(event, RichEvent::StreamingFallback)));
+                assert_eq!(server.finish().len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_tool_arguments_invalid_identity_keeps_early_evidence_without_replay() {
+        let _guard = crate::env_guard::EnvGuard::set_multiple(&[("CLAUDE_CODE_EXTRA_BODY", "{}")]);
+        for (first_name, index, id, name) in [
+            ("Read", 1, "valid", "Read"),
+            ("Read", 1, " \t", "Read"),
+            ("Read", 1, "other", " \t"),
+            ("Read", 0, "other", "Read"),
+            ("UnadvertisedTool", 1, "valid", "Read"),
+        ] {
+            let mut frames = strict_native_tool_frames(0, "valid", "{}");
+            frames[0]["content_block"]["name"] = json!(first_name);
+            frames.push(json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":id,"name":name,"input":{}}}));
+            frames.extend([
+                json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
+                json!({"type":"message_stop"}),
+            ]);
+            for entry in ["stream", "buffered", "observed"] {
+                let server = CompatibilityJsonServer::start(ProviderKind::Anthropic, "text/event-stream", strict_sse(frames.clone()));
+                let client = server.client(ProviderKind::Anthropic);
+                let mut events = Vec::new();
+                let result = match entry {
+                    "stream" => client.stream_rich(&[RichMessage::user("fixture")], &RichOptions::default(), &CancellationToken::new(), |event| events.push(event)),
+                    "buffered" => client.send_rich(&[RichMessage::user("fixture")], &RichOptions::default(), &CancellationToken::new()),
+                    _ => client.send_rich_observing(&[RichMessage::user("fixture")], &RichOptions::default(), &CancellationToken::new(), |event| events.push(event)),
+                };
+                assert!(InvalidProviderToolArguments::is(&result.unwrap_err()));
+                let calls: Vec<_> = events.iter().filter_map(|event| match event { RichEvent::ToolUse(call) => Some(call), _ => None }).collect();
+                if entry == "stream" {
+                    assert_eq!(calls.len(), 1);
+                    assert_eq!(calls[0].id, "valid");
+                    assert_eq!(calls[0].name, first_name);
+                    assert_eq!(calls[0].input, json!({}));
+                } else { assert!(calls.is_empty()); }
+                assert!(!events.iter().any(|event| matches!(event, RichEvent::Complete(_) | RichEvent::StreamingFallback)));
+                assert_eq!(server.finish().len(), 1, "identity failure must not replay {entry}");
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_tool_arguments_wrong_native_delta_keeps_early_call_without_replay() {
+        let _guard = crate::env_guard::EnvGuard::set_multiple(&[("CLAUDE_CODE_EXTRA_BODY", "{}")]);
+        for (delta_type, field) in [("text_delta", "text"), ("input_json_delta", "partial_json"), ("thinking_delta", "thinking"), ("signature_delta", "signature")] {
+            for target in [0, 1, 2] {
+                let mut frames = strict_native_tool_frames(0, "valid", "{}");
+                // index 0 is a closed tool, index 1 an open text block, and
+                // index 2 a closed thinking block. All four delta kinds must
+                // be classified before any content buffer can be changed.
+                frames.extend([
+                    json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}),
+                    json!({"type":"content_block_start","index":2,"content_block":{"type":"thinking","thinking":"","signature":""}}),
+                    json!({"type":"content_block_stop","index":2}),
+                ]);
+                let mut delta = json!({"type":delta_type});
+                delta[field] = if target == 1 && delta_type == "text_delta" { Value::Null } else { json!("opaque-delta-canary") };
+                frames.push(json!({"type":"content_block_delta","index":target,"delta":delta}));
+                let server = CompatibilityJsonServer::start(ProviderKind::Anthropic, "text/event-stream", strict_sse(frames));
+                let client = server.client(ProviderKind::Anthropic);
+                let mut events = Vec::new();
+                let error = client.stream_rich(&[RichMessage::user("fixture")], &RichOptions::default(), &CancellationToken::new(), |event| events.push(event)).unwrap_err();
+                assert!(InvalidProviderToolArguments::is(&error), "{delta_type}/{target}: {error:#}");
+                let calls: Vec<_> = events.iter().filter_map(|event| match event {RichEvent::ToolUse(call) => Some(call), _ => None}).collect();
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].id, "valid");
+                assert!(!events.iter().any(|event| matches!(event, RichEvent::Complete(_) | RichEvent::StreamingFallback)));
+                assert!(!compatibility_public_events(&events).contains("opaque-delta-canary"));
+                assert!(!format!("{error:#} {error:?}").contains("opaque-delta-canary"));
+                assert_eq!(server.finish().len(), 1);
+            }
+        }
+    }
+
+    fn compatibility_native_json(status: &str, cipher: Option<Value>, tools: bool) -> Value {
+        let mut native = json!({"type":"reasoning","id":"rs-json","summary":[{"type":"summary_text","text":"Public buffered summary"}]});
+        if let Some(cipher) = cipher {
+            native["encrypted_content"] = cipher;
+        }
+        let mut output = vec![native, json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"First JSON response"}]})];
+        if tools {
+            output.push(json!({"type":"function_call","id":"fc-first","call_id":"first","name":"Read","arguments":"{\"file_path\":\"first.txt\"}"}));
+            output.push(json!({"type":"function_call","id":"fc-second","call_id":"second","name":"Glob","arguments":"{\"pattern\":\"*.rs\"}"}));
+        }
+        json!({"id":"response-first-json","status":status,"output":output,"usage":{"input_tokens":7,"output_tokens":11},"incomplete_details":{"reason":"opaque-json-canary"},"error":{"message":"opaque-json-canary"}})
+    }
+
+    fn compatibility_public_events(events: &[RichEvent]) -> String {
+        events.iter().filter_map(|event| match event {
+            RichEvent::MessageId(text) | RichEvent::Text(text) | RichEvent::Reasoning(text)
+            | RichEvent::StopReason(text) | RichEvent::Error(text) => Some(text.clone()),
+            RichEvent::Complete(turn) => Some(turn.text()),
+            _ => None,
+        }).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn json_response_content_type_is_exact_and_accepts_structured_syntax_suffixes() {
+        for content_type in ["application/json", "APPLICATION/JSON; charset=utf-8", " application/problem+json ; charset=UTF-8", "application/vnd.fixture+json"] {
+            assert!(is_json_response_content_type(content_type), "{content_type}");
+        }
+        for content_type in ["", "text/json", "text/event-stream", "application/jsonp", "application/json-extra", "application/+json", "application/bad mime+json", "application/foo+json/extra", "application/octet-stream; type=application/json"] {
+            assert!(!is_json_response_content_type(content_type), "{content_type}");
+        }
+    }
+
+    #[test]
+    fn rich_stream_consumes_compatibility_json_once_on_every_wire_with_public_events_and_usage() {
+        let _guard = crate::env_guard::EnvGuard::set_multiple(&[("CLAUDE_CODE_EXTRA_BODY", "{}")]);
+        for (kind, payload) in [
+            (ProviderKind::Anthropic, json!({"id":"json-first","content":[{"type":"text","text":"First JSON response"}],"stop_reason":"end_turn","usage":{"input_tokens":7,"output_tokens":11}})),
+            (ProviderKind::OpenAiChat, json!({"id":"json-first","choices":[{"message":{"role":"assistant","content":"First JSON response"},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":11}})),
+            (ProviderKind::OpenAiResponses, json!({"id":"json-first","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"First JSON response"}]}],"usage":{"input_tokens":7,"output_tokens":11}})),
+            (ProviderKind::Gemini, json!({"responseId":"json-first","candidates":[{"content":{"parts":[{"text":"First JSON response"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":11}})),
+        ] {
+            for content_type in ["application/json", "Application/Vnd.Fixture+Json; charset=utf-8"] {
+                let server = CompatibilityJsonServer::start(kind, content_type, payload.to_string());
+                let client = server.client(kind);
+                let model = client.model_owned();
+                assert!(!ProviderAccounting::model_usage().contains_key(&model));
+                let mut events = Vec::new();
+                let turn = client.stream_rich(&[RichMessage::user("fixture")], &RichOptions::default(), &CancellationToken::new(), |event| events.push(event)).unwrap();
+                let requests = server.finish();
+                assert_eq!(requests.len(), 1, "{kind:?} {content_type}");
+                assert_eq!(turn.status, TurnStatus::Completed);
+                assert_eq!(turn.text(), "First JSON response");
+                assert_eq!(events.iter().filter(|event| matches!(event, RichEvent::Start)).count(), 1);
+                assert_eq!(events.iter().filter(|event| matches!(event, RichEvent::FirstToken)).count(), 1);
+                assert_eq!(events.iter().filter(|event| matches!(event, RichEvent::Text(text) if text == "First JSON response")).count(), 1);
+                assert_eq!(events.iter().filter(|event| matches!(event, RichEvent::Usage(usage) if Some(usage) == turn.usage.as_ref())).count(), 1);
+                assert_eq!(events.iter().filter(|event| matches!(event, RichEvent::StopReason(_))).count(), 1);
+                assert_eq!(events.iter().filter(|event| matches!(event, RichEvent::Complete(_))).count(), 1);
+                assert!(!events.iter().any(|event| matches!(event, RichEvent::StreamingFallback | RichEvent::ToolUse(_) | RichEvent::Error(_))));
+                let recorded = ProviderAccounting::model_usage();
+                let usage = recorded.get(&model).unwrap();
+                assert_eq!((usage.input_tokens, usage.output_tokens), (7, 11));
+            }
+        }
+    }
+
+    #[test]
+    fn rich_stream_json_native_state_is_bound_before_ordered_tool_events_and_can_replay_exactly() {
+        let _guard = crate::env_guard::EnvGuard::set_multiple(&[("CLAUDE_CODE_EXTRA_BODY", "{}")]);
+        let payload = compatibility_native_json("completed", Some(json!("opaque-json-canary")), true);
+        let server = CompatibilityJsonServer::start(ProviderKind::OpenAiResponses, "application/json", payload.to_string());
+        let client = server.client(ProviderKind::OpenAiResponses);
+        let mut events = Vec::new();
+        let turn = client.stream_rich(&[RichMessage::user("fixture")], &RichOptions::default(), &CancellationToken::new(), |event| events.push(event)).unwrap();
+        assert_eq!(server.accepted.load(Ordering::SeqCst), 1);
+        assert_eq!(turn.text(), "First JSON response");
+        let native = match &turn.content[0] { ContentBlock::ResponsesReasoning(item) => item, other => panic!("missing native reasoning: {other:?}") };
+        assert_eq!(native.replay_value().unwrap(), payload["output"][0]);
+        let source = ResponsesReasoningSource::new(&client.endpoint(true).unwrap(), &client.model_owned()).unwrap();
+        native.check_source(&source).unwrap();
+        let calls: Vec<_> = events.iter().filter_map(|event| match event { RichEvent::ToolUse(call) => Some(call.id.as_str()), _ => None }).collect();
+        assert_eq!(calls, ["first", "second"]);
+        assert_eq!(events.iter().filter(|event| matches!(event, RichEvent::Reasoning(text) if text == "Public buffered summary")).count(), 1);
+        assert!(!compatibility_public_events(&events).contains("opaque-json-canary"));
+        assert!(!events.iter().any(|event| matches!(event, RichEvent::StreamingFallback | RichEvent::ToolUseDelta { .. } | RichEvent::Error(_))));
+        let complete = events.iter().position(|event| matches!(event, RichEvent::Complete(_))).unwrap();
+        assert!(events.iter().enumerate().filter(|(_, event)| matches!(event, RichEvent::ToolUse(_))).all(|(position, _)| position < complete));
+        let history = [RichMessage::user("fixture"), turn.assistant_message()];
+        let body = client.rich_request_body(&history, &RichOptions::default(), true).unwrap();
+        let (request, _) = client.request_with_source(&body, true, true, Some(&RichOptions::default()), None).unwrap();
+        let wire = built_request_body(request);
+        assert!(wire["input"].as_array().unwrap().contains(&payload["output"][0]));
+        assert_eq!(server.finish().len(), 1);
+    }
+
+    #[test]
+    fn rich_stream_json_missing_native_cipher_fails_before_public_output_and_never_reposts() {
+        let _guard = crate::env_guard::EnvGuard::set_multiple(&[("CLAUDE_CODE_EXTRA_BODY", "{}")]);
+        for cipher in [None, Some(Value::Null), Some(json!(""))] {
+            for tools in [false, true] {
+                let payload = compatibility_native_json("completed", cipher.clone(), tools);
+                let server = CompatibilityJsonServer::start(ProviderKind::OpenAiResponses, "application/problem+json", payload.to_string());
+                let client = server.client(ProviderKind::OpenAiResponses);
+                let mut events = Vec::new();
+                let error = client.stream_rich(&[RichMessage::user("fixture")], &RichOptions::default(), &CancellationToken::new(), |event| events.push(event)).unwrap_err();
+                assert!(error.to_string().contains("no encrypted reasoning state"), "{error:#}");
+                assert_eq!(server.finish().len(), 1);
+                assert!(!events.iter().any(|event| matches!(event, RichEvent::Text(_) | RichEvent::Reasoning(_) | RichEvent::ToolUse(_) | RichEvent::Complete(_) | RichEvent::StreamingFallback)));
+                assert_eq!(events.iter().filter(|event| matches!(event, RichEvent::Error(_))).count(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn rich_stream_json_noncompleted_status_never_emits_executable_tools_or_opaque_diagnostics() {
+        let _guard = crate::env_guard::EnvGuard::set_multiple(&[("CLAUDE_CODE_EXTRA_BODY", "{}")]);
+        for status in ["failed", "incomplete"] {
+            let payload = compatibility_native_json(status, Some(json!("opaque-json-canary")), true);
+            let server = CompatibilityJsonServer::start(ProviderKind::OpenAiResponses, "application/json", payload.to_string());
+            let client = server.client(ProviderKind::OpenAiResponses);
+            let mut events = Vec::new();
+            let turn = client.stream_rich(&[RichMessage::user("fixture")], &RichOptions::default(), &CancellationToken::new(), |event| events.push(event)).unwrap();
+            assert_ne!(turn.status, TurnStatus::Completed);
+            assert!(!format!("{:?}", turn.status).contains("opaque-json-canary"));
+            assert!(!compatibility_public_events(&events).contains("opaque-json-canary"));
+            assert!(!events.iter().any(|event| matches!(event, RichEvent::ToolUse(_) | RichEvent::Complete(_) | RichEvent::StreamingFallback)));
+            assert_eq!(events.iter().filter(|event| matches!(event, RichEvent::Error(_))).count(), 1);
+            assert_eq!(server.finish().len(), 1);
+        }
+    }
+
+    #[test]
+    fn rich_stream_json_invalid_body_is_terminal_without_sse_retry_or_nonstream_fallback() {
+        let _guard = crate::env_guard::EnvGuard::set_multiple(&[("CLAUDE_CODE_EXTRA_BODY", "{}")]);
+        for payload in ["{", "[]", "null", r#"{"status":"completed"}"#] {
+            let server = CompatibilityJsonServer::start(ProviderKind::OpenAiResponses, "application/json; charset=utf-8", payload.into());
+            let client = server.client(ProviderKind::OpenAiResponses);
+            let mut events = Vec::new();
+            assert!(client.stream_rich(&[RichMessage::user("fixture")], &RichOptions::default(), &CancellationToken::new(), |event| events.push(event)).is_err());
+            assert_eq!(server.finish().len(), 1);
+            assert!(!events.iter().any(|event| matches!(event, RichEvent::ToolUse(_) | RichEvent::Complete(_) | RichEvent::StreamingFallback)));
+        }
+    }
+
+    #[test]
+    fn rich_stream_json_observer_cancellation_stops_later_tools_and_completion_without_reposting() {
+        let _guard = crate::env_guard::EnvGuard::set_multiple(&[("CLAUDE_CODE_EXTRA_BODY", "{}")]);
+        for trigger in ["start", "id", "first", "reasoning", "text", "usage", "stop", "tool"] {
+            let payload = compatibility_native_json("completed", Some(json!("opaque-json-canary")), true);
+            let server = CompatibilityJsonServer::start(ProviderKind::OpenAiResponses, "application/json", payload.to_string());
+            let client = server.client(ProviderKind::OpenAiResponses);
+            let cancel = CancellationToken::new();
+            let mut events = Vec::new();
+            let mut cancelled_at = None;
+            let outcome = client.stream_rich(&[RichMessage::user("fixture")], &RichOptions::default(), &cancel, |event| {
+                if matches!((trigger, &event), ("start", RichEvent::Start) | ("id", RichEvent::MessageId(_)) | ("first", RichEvent::FirstToken) | ("reasoning", RichEvent::Reasoning(_)) | ("text", RichEvent::Text(_)) | ("usage", RichEvent::Usage(_)) | ("stop", RichEvent::StopReason(_)) | ("tool", RichEvent::ToolUse(_))) {
+                    cancelled_at = Some(events.len());
+                    cancel.cancel();
+                }
+                events.push(event);
+            });
+            assert!(outcome.unwrap_err().is::<ProviderCancelled>(), "{trigger}");
+            let cancelled_at = cancelled_at.expect(trigger);
+            assert!(!events[cancelled_at + 1..].iter().any(|event| matches!(event, RichEvent::ToolUse(_) | RichEvent::Complete(_) | RichEvent::StreamingFallback)));
+            assert!(!events.iter().any(|event| matches!(event, RichEvent::Complete(_) | RichEvent::StreamingFallback)));
+            assert_eq!(events.iter().filter(|event| matches!(event, RichEvent::ToolUse(_))).count(), usize::from(trigger == "tool"));
+            assert_eq!(server.finish().len(), 1);
+        }
+    }
+
+    #[test]
     fn anthropic_numeric_effort_never_bails_the_request_path() {
         // The full `rich_request_body` path (not just the adapter) must
         // degrade a numeric effort to the top named level. It used to bail
@@ -16743,7 +17976,7 @@ mod tests {
         filetime::set_file_mtime(&deployment_cache, filetime::FileTime::from_unix_time(1, 0))
             .unwrap();
         filetime::set_file_mtime(&cache, filetime::FileTime::from_unix_time(1, 0)).unwrap();
-        assert_eq!(reopened.output_token_limit(&automatic), 8192);
+        assert_eq!(reopened.output_token_limit(&automatic), COMPAT_ADAPTIVE_HIGH_OUTPUT);
         for invalid in ["0", "invalid", "4294967296"] {
             std::fs::write(&cache, invalid).unwrap();
             assert_eq!(
@@ -16940,18 +18173,19 @@ mod tests {
             8_000
         );
 
-        // An id the published table does not know keeps the conservative compat
-        // default rather than the Anthropic catalogue's 32_000.
+        // An id the published table does not know gets the reasoning-capable
+        // compat allowance regardless of effort; a gateway that rejects it
+        // teaches the client a lower ceiling via too_large_output_limit.
         settings.model = "tenant/opaque-id".into();
         settings.max_tokens = None;
         let unknown = ApiClient::new(settings).unwrap();
         assert_eq!(
             unknown.output_token_limit(&RichOptions::default()),
-            COMPAT_OUTPUT_DEFAULT
+            COMPAT_ADAPTIVE_HIGH_OUTPUT
         );
         assert_eq!(
             unknown.body(&[Message::user("hi")], false).unwrap()["max_output_tokens"],
-            COMPAT_OUTPUT_DEFAULT
+            COMPAT_ADAPTIVE_HIGH_OUTPUT
         );
     }
 

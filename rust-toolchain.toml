@@ -1,0 +1,8 @@
+# Pinned toolchain: the exact compiler the release builds are verified with.
+# `rust-version = "1.98"` in Cargo.toml remains the supported MSRV floor for
+# downstream builders; this pin is what CI and this checkout reproduce with.
+# Bump deliberately, with a full build+test in the same change.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

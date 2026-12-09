@@ -17,13 +17,13 @@ if "%RC%"=="2" goto cancelled
 if not "%RC%"=="1" goto finish
 
 :release
-powershell.exe -NoLogo -NoProfile -NonInteractive -Command ^
+set "CODENESS_WORKSPACE_WRAPPER=%~dp0workspace.ps1"
+powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ^
   "$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false);" ^
-  "$json = (& cargo metadata --format-version 1 --no-deps --locked) -join [Environment]::NewLine; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE };" ^
-  "$targetDir = ($json | ConvertFrom-Json).target_directory; if ([string]::IsNullOrWhiteSpace($targetDir)) { throw 'Missing target_directory in Cargo metadata.' };" ^
+  "$targetDir = (& $env:CODENESS_WORKSPACE_WRAPPER status).Target; if ([string]::IsNullOrWhiteSpace($targetDir)) { throw 'Missing pinned Cargo target directory.' };" ^
   "if ($env:PRINT_TARGET_DIR) { [Console]::WriteLine($targetDir); exit 0 };" ^
   "Write-Host ('Cargo target directory: ' + $targetDir); $artifact = $null;" ^
-  "& cargo build --locked --release --bin codeness --target-dir $targetDir --message-format=json-render-diagnostics | ForEach-Object {" ^
+  "& $env:CODENESS_WORKSPACE_WRAPPER run build --locked --release --bin codeness --message-format=json-render-diagnostics | ForEach-Object {" ^
   "    $message = $_ | ConvertFrom-Json;" ^
   "    if ($message.reason -eq 'compiler-artifact' -and $message.target.name -eq 'codeness' -and $message.target.kind -contains 'bin' -and $message.executable) {" ^
   "        $artifact = $message.executable" ^

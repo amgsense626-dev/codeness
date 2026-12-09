@@ -72,9 +72,10 @@
 //! # Row accounting
 //!
 //! Same rule as [`super::approval_dialog`]: [`QuestionDialog::render`] builds one
-//! buffer and its height is both what is printed and what is erased. The live
-//! band may already hold rows above the prompt, so the dialog paints below the
-//! cursor and walks back over exactly its own rows.
+//! buffer. In an owned session the dialog replaces the transient overlay through
+//! the absolute session painter, so resize never relies on the old cursor or row
+//! count. The line-oriented fallback paints below the live band and walks back
+//! over exactly its own rows.
 //!
 //! # Keys a test cannot prove
 //!
@@ -93,7 +94,7 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 use crossterm::{
     cursor::{MoveTo, MoveToColumn, MoveUp},
-    event::{Event, KeyCode, KeyEvent, KeyEventKind, poll, read},
+    event::{Event, KeyCode, KeyEvent, KeyEventKind},
     queue,
     terminal::{Clear, ClearType, disable_raw_mode, enable_raw_mode, size as terminal_size},
 };
@@ -1155,14 +1156,63 @@ pub(super) enum ModalEvent {
 pub(super) fn drive_modal<W: Write, Dialog, Outcome>(
     out: &mut W,
     dialog: &mut Dialog,
+    size: (u16, u16),
+    render: impl Fn(&Dialog, u16, u16) -> ui::Rendered,
+    handle_event: impl Fn(&mut Dialog, Event) -> Option<Outcome>,
+    next_event: impl FnMut() -> io::Result<ModalEvent>,
+    cancelled: Outcome,
+) -> io::Result<Outcome> {
+    let session_owned = super::session_viewport::diagnostics().owned;
+    drive_modal_with_session_output(
+        out,
+        dialog,
+        size,
+        render,
+        handle_event,
+        next_event,
+        cancelled,
+        session_owned,
+        |operation| match operation {
+            ModalSessionOutput::Frame(rendered, (width, height)) => {
+                let rows = super::session_buffer_rows(&rendered.buffer);
+                let caret = rendered
+                    .caret
+                    .map(|(column, row)| (column, usize::from(row)));
+                // Acquire the private writer only for this frame. The modal's
+                // event wait must never hold CONOUT or the session mutex.
+                super::with_band_output(|out| {
+                    super::session_viewport::paint(out, rows, caret, width, height, colour::level())
+                        .map(|_| ())
+                })
+            }
+            ModalSessionOutput::Clear => super::with_band_output(|out| {
+                super::session_viewport::clear_overlay(out).map(|_| ())
+            }),
+        },
+    )
+}
+
+enum ModalSessionOutput<'a> {
+    Frame(&'a ui::Rendered, (u16, u16)),
+    Clear,
+}
+
+/// The event/resize loop with the session sink injected. Tests can reject every
+/// ordinary-writer access while exercising real modal navigation and cleanup.
+fn drive_modal_with_session_output<W: Write, Dialog, Outcome>(
+    out: &mut W,
+    dialog: &mut Dialog,
     mut size: (u16, u16),
     render: impl Fn(&Dialog, u16, u16) -> ui::Rendered,
     handle_event: impl Fn(&mut Dialog, Event) -> Option<Outcome>,
     mut next_event: impl FnMut() -> io::Result<ModalEvent>,
     cancelled: Outcome,
+    session_owned: bool,
+    mut session_output: impl FnMut(ModalSessionOutput<'_>) -> io::Result<()>,
 ) -> io::Result<Outcome> {
     size = (size.0.max(1), size.1.max(1));
     let mut previous: Vec<String> = Vec::new();
+    let mut previous_caret = None;
     let mut manual_start = None;
     let result: io::Result<Outcome> = (|| {
         loop {
@@ -1177,23 +1227,38 @@ pub(super) fn drive_modal<W: Write, Dialog, Outcome>(
                 render(dialog, size.0, size.1)
             };
             let lines = ui::lines_at(&rendered.buffer, colour::level());
-            if previous != lines {
-                erase(out, previous.len(), size.1)?;
-                previous.clear();
-                queue!(out, MoveToColumn(0))?;
-                for line in lines {
-                    out.write_all(line.as_bytes())?;
-                    if size.1 > 1 {
-                        out.write_all(b"\r\n")?;
+            if previous != lines || (session_owned && previous_caret != Some(rendered.caret)) {
+                if session_owned {
+                    session_output(ModalSessionOutput::Frame(&rendered, size))?;
+                    previous = lines;
+                    previous_caret = Some(rendered.caret);
+                } else {
+                    erase(out, previous.len(), size.1)?;
+                    previous.clear();
+                    queue!(out, MoveToColumn(0))?;
+                    for line in lines {
+                        out.write_all(line.as_bytes())?;
+                        if size.1 > 1 {
+                            out.write_all(b"\r\n")?;
+                        }
+                        previous.push(line);
                     }
-                    previous.push(line);
+                    out.flush()?;
                 }
-                out.flush()?;
             }
             let (width, height) = match next_event()? {
                 ModalEvent::Closed => return Ok(cancelled),
-                ModalEvent::Input(Event::Resize(width, height))
-                | ModalEvent::Size((width, height)) => (width, height),
+                ModalEvent::Input(Event::Resize(width, height)) => {
+                    if session_owned {
+                        // The host may have reflowed through another size even
+                        // when this event returns to the previous dimensions.
+                        super::session_viewport::invalidate();
+                        previous.clear();
+                        previous_caret = None;
+                    }
+                    (width, height)
+                }
+                ModalEvent::Size(size) => size,
                 ModalEvent::Input(event) => {
                     if let Event::Key(key) = &event {
                         if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
@@ -1232,16 +1297,26 @@ pub(super) fn drive_modal<W: Write, Dialog, Outcome>(
                 }
             };
             if width > 0 && height > 0 && size != (width, height) {
+                if session_owned {
+                    super::session_viewport::invalidate();
+                }
                 if !previous.is_empty() {
-                    queue!(out, MoveTo(0, 0), Clear(ClearType::All))?;
+                    if !session_owned {
+                        queue!(out, MoveTo(0, 0), Clear(ClearType::All))?;
+                    }
                     previous.clear();
+                    previous_caret = None;
                 }
                 size = (width, height);
                 manual_start = None;
             }
         }
     })();
-    let erased = erase(out, previous.len(), size.1);
+    let erased = if session_owned {
+        session_output(ModalSessionOutput::Clear)
+    } else {
+        erase(out, previous.len(), size.1)
+    };
     let outcome = result?;
     erased?;
     Ok(outcome)
@@ -1253,6 +1328,30 @@ pub(super) fn run_modal<W: Write, Dialog, Outcome>(
     render: impl Fn(&Dialog, u16, u16) -> ui::Rendered,
     handle_event: impl Fn(&mut Dialog, Event) -> Option<Outcome>,
     cancelled: Outcome,
+) -> io::Result<Outcome> {
+    run_modal_with_reader(out, dialog, render, handle_event, cancelled, || {
+        super::read_composer_event().map(Some)
+    })
+}
+
+pub(super) fn run_nontext_modal<W: Write, Dialog, Outcome>(
+    out: &mut W,
+    dialog: &mut Dialog,
+    render: impl Fn(&Dialog, u16, u16) -> ui::Rendered,
+    handle_event: impl Fn(&mut Dialog, Event) -> Option<Outcome>,
+    cancelled: Outcome,
+) -> io::Result<Outcome> {
+    let _input = super::NontextComposerGuard::new()?;
+    run_modal_with_reader(out, dialog, render, handle_event, cancelled, super::read_nontext_composer_event)
+}
+
+fn run_modal_with_reader<W: Write, Dialog, Outcome>(
+    out: &mut W,
+    dialog: &mut Dialog,
+    render: impl Fn(&Dialog, u16, u16) -> ui::Rendered,
+    handle_event: impl Fn(&mut Dialog, Event) -> Option<Outcome>,
+    cancelled: Outcome,
+    mut read: impl FnMut() -> io::Result<Option<Event>>,
 ) -> io::Result<Outcome> {
     enable_raw_mode()?;
     let _raw = RawRestore;
@@ -1267,14 +1366,20 @@ pub(super) fn run_modal<W: Write, Dialog, Outcome>(
             if let Some(event) = pending_input.take() {
                 return Ok(ModalEvent::Input(event));
             }
-            let event = if poll(Duration::from_millis(200))? {
-                Some(read()?)
+            let event = if super::poll_composer_event(Duration::from_millis(200))? {
+                read()?
             } else {
                 None
             };
+            let event = match event {
+                Some(Event::Resize(width, height)) => {
+                    return Ok(ModalEvent::Input(Event::Resize(width, height)));
+                }
+                event => event,
+            };
             match terminal_size() {
                 Ok(size) if size.0 > 0 && size.1 > 0 => {
-                    pending_input = event.filter(|event| !matches!(event, Event::Resize(..)));
+                    pending_input = event;
                     Ok(ModalEvent::Size(size))
                 }
                 _ => Ok(event.map_or(ModalEvent::Size((0, 0)), ModalEvent::Input)),
@@ -1349,6 +1454,216 @@ mod tests {
 
     use super::*;
     use crate::tools::{format_answers, outcome_json};
+
+    struct RejectLegacyWriter;
+
+    impl Write for RejectLegacyWriter {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other(
+                "an owned modal accessed the ordinary writer",
+            ))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::other(
+                "an owned modal flushed the ordinary writer",
+            ))
+        }
+    }
+
+    #[test]
+    fn owned_modal_preserves_other_answer_across_resize_without_accessing_stdout() {
+        let questions = [question(
+            "Which option?",
+            false,
+            vec![option("preset", None)],
+        )];
+        let mut dialog = QuestionDialog::new(&questions);
+        let answer = "中文 e\u{301} 👩🏽‍💻 custom";
+        let mut events = [
+            ModalEvent::Input(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE))),
+            ModalEvent::Input(Event::Paste(answer.to_owned())),
+            ModalEvent::Size((16, 3)),
+            ModalEvent::Input(Event::Resize(28, 7)),
+            ModalEvent::Input(Event::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+            ))),
+        ]
+        .into_iter();
+        let mut frames = Vec::new();
+        let mut cleared = 0;
+        let outcome = drive_modal_with_session_output(
+            &mut RejectLegacyWriter,
+            &mut dialog,
+            (40, 8),
+            QuestionDialog::render_in,
+            handle_event,
+            || Ok(events.next().unwrap_or(ModalEvent::Closed)),
+            DialogOutcome::Cancelled,
+            true,
+            |operation| {
+                match operation {
+                    ModalSessionOutput::Frame(rendered, size) => {
+                        let text = super::super::session_buffer_rows(&rendered.buffer)
+                            .iter()
+                            .map(Line::to_string)
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        frames.push((size, text));
+                    }
+                    ModalSessionOutput::Clear => cleared += 1,
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        let DialogOutcome::Answered(answers) = outcome else {
+            panic!("the resized Other input did not submit its answer");
+        };
+        assert_eq!(answers.answers[0].1, answer);
+        assert!(frames.iter().any(|(size, _)| *size == (16, 3)));
+        assert!(frames.iter().any(|(size, _)| *size == (28, 7)));
+        assert!(
+            frames
+                .iter()
+                .any(|(_, text)| text.contains("中文") && text.contains("👩🏽‍💻"))
+        );
+        assert_eq!(cleared, 1);
+    }
+
+    #[test]
+    fn owned_modal_repaints_caret_motion_even_when_text_cells_do_not_change() {
+        let mut column = 2u16;
+        let mut events = [KeyCode::Left, KeyCode::Enter].into_iter();
+        let mut carets = Vec::new();
+        drive_modal_with_session_output(
+            &mut RejectLegacyWriter,
+            &mut column,
+            (20, 3),
+            |column, _, _| ui::Rendered::new(Buffer::with_lines(["unchanged"]), Some((*column, 0))),
+            |column, event| match event {
+                Event::Key(key) if key.code == KeyCode::Left => {
+                    *column = 0;
+                    None
+                }
+                Event::Key(key) if key.code == KeyCode::Enter => Some(()),
+                _ => None,
+            },
+            || {
+                Ok(events.next().map_or(ModalEvent::Closed, |code| {
+                    ModalEvent::Input(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))
+                }))
+            },
+            (),
+            true,
+            |operation| {
+                if let ModalSessionOutput::Frame(rendered, _) = operation {
+                    carets.push(rendered.caret);
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(carets, [Some((2, 0)), Some((0, 0))]);
+    }
+
+    #[test]
+    fn owned_modal_repaints_a_native_resize_that_returns_to_the_same_size() {
+        let mut events = [ModalEvent::Input(Event::Resize(20, 3)), ModalEvent::Closed].into_iter();
+        let mut frames = Vec::new();
+        let mut clears = 0;
+        drive_modal_with_session_output(
+            &mut RejectLegacyWriter,
+            &mut (),
+            (20, 3),
+            |_, _, _| ui::Rendered::new(Buffer::with_lines(["unchanged"]), Some((2, 0))),
+            |_, _| None::<()>,
+            || Ok(events.next().unwrap_or(ModalEvent::Closed)),
+            (),
+            true,
+            |operation| {
+                match operation {
+                    ModalSessionOutput::Frame(rendered, size) => {
+                        frames.push((
+                            ui::lines_at(&rendered.buffer, colour::level()),
+                            rendered.caret,
+                            size,
+                        ));
+                    }
+                    ModalSessionOutput::Clear => clears += 1,
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0], frames[1]);
+        assert_eq!(clears, 1);
+    }
+
+    #[test]
+    fn owned_modal_unchanged_size_polls_do_not_emit_extra_frames() {
+        let mut events = [
+            ModalEvent::Size((20, 3)),
+            ModalEvent::Size((20, 3)),
+            ModalEvent::Size((20, 3)),
+            ModalEvent::Closed,
+        ]
+        .into_iter();
+        let mut frames = 0;
+        let mut clears = 0;
+        drive_modal_with_session_output(
+            &mut RejectLegacyWriter,
+            &mut (),
+            (20, 3),
+            |_, _, _| ui::Rendered::new(Buffer::with_lines(["unchanged"]), Some((2, 0))),
+            |_, _| None::<()>,
+            || Ok(events.next().unwrap_or(ModalEvent::Closed)),
+            (),
+            true,
+            |operation| {
+                match operation {
+                    ModalSessionOutput::Frame(_, _) => frames += 1,
+                    ModalSessionOutput::Clear => clears += 1,
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(frames, 1);
+        assert_eq!(clears, 1);
+    }
+
+    #[test]
+    fn owned_modal_clears_its_overlay_when_the_event_source_fails() {
+        let mut operations = Vec::new();
+        let error = drive_modal_with_session_output(
+            &mut RejectLegacyWriter,
+            &mut (),
+            (0, 0),
+            |_, width, height| {
+                ui::Rendered::new(Buffer::empty(Rect::new(0, 0, width, height)), None)
+            },
+            |_, _| None::<()>,
+            || Err(io::Error::other("event source disappeared")),
+            (),
+            true,
+            |operation| {
+                operations.push(match operation {
+                    ModalSessionOutput::Frame(_, size) => {
+                        assert_eq!(size, (1, 1));
+                        "frame"
+                    }
+                    ModalSessionOutput::Clear => "clear",
+                });
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "event source disappeared");
+        assert_eq!(operations, ["frame", "clear"]);
+    }
 
     fn option(label: &str, preview: Option<&str>) -> crate::tools::QuestionOption {
         crate::tools::QuestionOption {

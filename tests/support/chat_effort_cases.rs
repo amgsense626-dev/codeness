@@ -58,13 +58,64 @@ fn reply(text: &str) -> ScriptedReply {
 }
 
 fn effort_in_footer(view: &str, label: &str) -> bool {
+    // The right-hand group names the effective level beside the model; a
+    // permission/status label may share its row. Detailed requested/budget
+    // wording belongs to /effort status and is checked there.
+    let compact = match label {
+        "on (provider-set effort)" => "on",
+        "custom request" => "custom",
+        other => other
+            .split_once(" requested")
+            .map_or(other, |(level, _)| level),
+    };
     view.lines()
         .rev()
         .take_while(|row| !row.trim_start().starts_with('❯'))
         .any(|row| {
-            row.rsplit_once("Effort ")
-                .is_some_and(|(_, value)| value.trim() == label)
+            let Some(identity) = row.trim_end().strip_suffix(&format!(" {compact}")) else {
+                return false;
+            };
+            let model = identity.rsplit(' ').next().unwrap_or_default();
+            !model.is_empty()
+                && compact_footer_context(row, &format!("{model} {compact}")).is_some()
         })
+}
+
+#[test]
+fn compact_footer_effort_matching_keeps_the_exact_effective_level() {
+    for (label, compact) in [
+        ("high requested", "high"),
+        ("xhigh requested", "xhigh"),
+        ("low requested · 2048 token budget", "low"),
+        ("on (provider-set effort)", "on"),
+        ("custom request", "custom"),
+        ("auto", "auto"),
+        ("off", "off"),
+    ] {
+        for left in [
+            "               ",
+            "  Ready · ? for shortcuts          ",
+            "  ⏵⏵ bypass permissions on (shift+tab to cycle)  ",
+        ] {
+            let view = format!("❯\n{left}—% ~200k  {MODEL} {compact}");
+            assert!(effort_in_footer(&view, label), "{label}: {view}");
+            let different = if compact == "high" { "xhigh" } else { "high" };
+            assert!(
+                !effort_in_footer(&view, &format!("{different} requested")),
+                "{view}"
+            );
+        }
+    }
+    for obsolete in [
+        "—% 200k  model high\n❯\nReady · ? for shortcuts",
+        "❯\nReady · ? for shortcuts\n—% ~200k              model high",
+        "❯\nReady · ? for shortcuts\n—% ~200k model high",
+        "❯\nReady · ? for shortcuts\nmodel high",
+        "❯\nReady · ? for shortcuts\nnot-a-percent% ~200k  model high",
+        "❯\nReady · ? for shortcuts\n上下文 —% ~200k  model high",
+    ] {
+        assert!(!effort_in_footer(obsolete, "high requested"), "{obsolete}");
+    }
 }
 
 fn footer(session: &mut PtySession, cap: &mut ResizeCapture, label: &str) {
@@ -164,7 +215,16 @@ fn repeated_hi_renders_one_question_and_one_answer_per_chat_request() {
 #[test]
 fn chat_effort_tracks_real_requests_restarts_and_disabled_mode() {
     let tags = [
-        "low", "medium", "high", "restart", "max", "none", "auto", "disabled",
+        "low",
+        "medium",
+        "high",
+        "restart",
+        "max",
+        "xhigh",
+        "restart-xhigh",
+        "none",
+        "auto",
+        "disabled",
     ];
     let server = ScriptedProvider::with_responses(
         TcpListener::bind("127.0.0.1:0").unwrap(),
@@ -181,6 +241,8 @@ fn chat_effort_tracks_real_requests_restarts_and_disabled_mode() {
         ("high", Some("high"), true),
         ("restart", Some("high"), true),
         ("max", Some("max"), true),
+        ("xhigh", Some("xhigh"), true),
+        ("restart-xhigh", Some("xhigh"), true),
         ("none", None, false),
         ("auto", None, true),
         ("disabled", None, false),
@@ -188,9 +250,9 @@ fn chat_effort_tracks_real_requests_restarts_and_disabled_mode() {
         let label = level
             .map(|s| format!("{s} requested"))
             .unwrap_or_else(|| if enabled { "auto".into() } else { "off".into() });
-        if matches!(tag, "restart" | "disabled") {
+        if matches!(tag, "restart" | "restart-xhigh" | "disabled") {
             exit(&mut session, cap);
-            let args: &[&str] = if tag == "restart" {
+            let args: &[&str] = if matches!(tag, "restart" | "restart-xhigh") {
                 &[]
             } else {
                 &["--effort", "high", "--thinking", "disabled"]
@@ -423,7 +485,7 @@ fn gated_chat_request(
 }
 
 #[test]
-fn bypass_footer_shows_model_context_input_rate_and_effort_across_a_turn() {
+fn bypass_footer_shows_model_effort_and_percent_context_across_a_turn() {
     use serde_json::json;
 
     const MODEL_WITH_WINDOW: &str = "compat/flash-effort-fixture[128k]";
@@ -463,46 +525,59 @@ fn bypass_footer_shows_model_context_input_rate_and_effort_across_a_turn() {
             !view.contains("esc to interrupt"),
             "old cancel hint in {view}"
         );
-        rows[editor + mode + 2..].join(" ")
+        let mode_row = rows[editor + mode + 1];
+        assert!(
+            mode_row.ends_with(&format!("  {MODEL_WITH_WINDOW} high")),
+            "the complete request group must share the wide permission row:\n{view}"
+        );
+        assert_eq!(ratatui::text::Span::raw(mode_row).width(), 110, "{view}");
+        rows[editor + mode + 1..].join(" ")
     };
     let ready_footer = footer_content(&ready);
-    for field in [
-        MODEL_WITH_WINDOW,
-        "Context",
-        "Output avg",
-        "Effort high requested",
-    ] {
+    for field in [MODEL_WITH_WINDOW, "—% 128k"] {
         assert!(
             ready_footer.contains(field),
-            "missing {field} below bypass:\n{ready}"
+            "missing {field} in the permission footer:\n{ready}"
         );
     }
+    assert!(effort_in_footer(&ready, "high requested"), "{ready}");
+    let ready_identity = ready.lines().find(|row| row.ends_with(" high")).unwrap();
+    assert!(
+        ready_identity.ends_with(&format!("{MODEL_WITH_WINDOW} high")),
+        "{ready}"
+    );
+    assert_eq!(
+        ratatui::text::Span::raw(ready_identity).width(),
+        110,
+        "{ready}"
+    );
+    assert!(!ready_footer.contains("上下文"), "{ready}");
     session.write_input(b"\r").unwrap();
     let (mut socket, body) = gated_chat_request(&listener, &mut session, &mut cap);
     assert_eq!(body["stream"], true);
     assert_eq!(body["reasoning_effort"], "high");
-    let delta = json!({"choices":[{"index":0,"delta":{"content":PARTIAL}}], "usage":{"prompt_tokens":7,"completion_tokens":0}});
-    let repeated = json!({"choices":[], "usage":{"prompt_tokens":7,"completion_tokens":0}});
+    let delta = json!({"choices":[{"index":0,"delta":{"content":PARTIAL}}], "usage":{"prompt_tokens":64000,"completion_tokens":0}});
+    let repeated = json!({"choices":[], "usage":{"prompt_tokens":64000,"completion_tokens":0}});
     write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {delta}\n\ndata: {repeated}\n\n").unwrap();
     socket.flush().unwrap();
     let live = cap.wait(&mut session, "live usage", |view| {
-        view.contains(PARTIAL) && view.contains("Output avg") && view.contains("tok/s")
+        view.contains(PARTIAL)
+            && view.contains("50% 128k")
+            && effort_in_footer(view, "high requested")
     });
-    let matching_context = |text: &str, used: u32| {
-        let compact = text.to_ascii_lowercase().replace([' ', ','], "");
-        compact.contains(&format!("context{used}/128k"))
-            || compact.contains(&format!("context{used}/128000"))
+    let matching_context = |text: &str, percent: u32| {
+        text.split_whitespace()
+            .collect::<Vec<_>>()
+            .windows(2)
+            .any(|pair| pair == [format!("{percent}%").as_str(), "128k"])
     };
     let busy_footer = footer_content(&live);
-    assert!(matching_context(&busy_footer, 7), "{live}");
+    assert!(matching_context(&busy_footer, 50), "{live}");
     assert!(
-        busy_footer.contains("Output avg")
-            && busy_footer.contains("tok/s")
-            && busy_footer.contains(MODEL_WITH_WINDOW)
-            && busy_footer.contains("high requested"),
+        busy_footer.contains(MODEL_WITH_WINDOW) && effort_in_footer(&live, "high requested"),
         "{live}"
     );
-    let finish = json!({"choices":[{"index":0,"delta":{"content":" done."},"finish_reason":"stop"}], "usage":{"prompt_tokens":7,"completion_tokens":6}});
+    let finish = json!({"choices":[{"index":0,"delta":{"content":" done."},"finish_reason":"stop"}], "usage":{"prompt_tokens":64000,"completion_tokens":12800}});
     write!(socket, "data: {finish}\n\ndata: [DONE]\n\n").unwrap();
     socket.flush().unwrap();
     drop(socket);
@@ -511,16 +586,15 @@ fn bypass_footer_shows_model_context_input_rate_and_effort_across_a_turn() {
         "completed answer and updated footer",
         |view| {
             view.contains("Live reply done.")
-                && matching_context(view, 13)
+                && matching_context(view, 60)
                 && composer_row(view, '❯', "")
-                && !view.contains("↓ 6 tokens")
+                && effort_in_footer(view, "high requested")
+                && !view.contains('▌')
         },
     );
     let idle_footer = footer_content(&idle);
     assert!(
-        matching_context(&idle_footer, 13)
-            && idle_footer.contains("Output avg")
-            && idle_footer.contains("tok/s"),
+        matching_context(&idle_footer, 60) && idle_footer.contains(MODEL_WITH_WINDOW),
         "{idle}"
     );
     assert_eq!(idle.matches("Live reply done.").count(), 1, "{idle}");
@@ -568,6 +642,10 @@ fn wait_for_chat_reply(
 }
 
 fn assert_no_high_request_claim(view: &str) {
+    assert!(
+        !effort_in_footer(view, "high requested"),
+        "false effective-effort claim in compact footer: {view}"
+    );
     let text = view.to_ascii_lowercase();
     for claim in [
         "high requested",
@@ -804,10 +882,11 @@ fn effort_env_status_edits_and_headless_requests_agree_on_the_wire() {
     for (tag, raw, env, level, enabled) in [
         ("named", " mEDiuM ", Some("medium"), Some("medium"), true),
         ("integer", " +00042 ", Some("42"), Some("high"), true),
+        ("integer-prefix", "42tail", Some("42"), Some("high"), true),
         ("auto", " AuTo ", Some("auto"), None, true),
         ("unset", " uNSet ", Some("auto"), None, true),
         ("off", " NoNe ", Some("none"), None, false),
-        ("invalid", "42tail", None, Some("low"), true),
+        ("invalid", "bogus", None, Some("low"), true),
     ] {
         let server = ScriptedProvider::with_responses(
             TcpListener::bind("127.0.0.1:0").unwrap(),

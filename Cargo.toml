@@ -54,6 +54,15 @@ debug = 1
 [profile.test.package."*"]
 debug = false
 
+[profile.release]
+# Local iteration on this monolith bin is compile-dominated; incremental
+# artifacts in the shared target cache (see .cargo/config.toml) make
+# edit-build cycles minutes cheaper. Thin LTO was deliberately not enabled:
+# on a ~900k-line single crate its link cost in CI-sized runners outweighs
+# the runtime gain — revisit only with `cargo build --timings` data.
+incremental = true
+strip = "debuginfo"
+
 [features]
 # Enables the synthetic hot-path probes in `rust/perf/hot_paths.rs`.
 #

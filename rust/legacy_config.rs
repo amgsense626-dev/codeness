@@ -1347,6 +1347,14 @@ mod tests {
             .lines()
             .filter_map(|line| {
                 let (principal, permissions) = line.trim().split_once(":(")?;
+                // Mandatory-integrity SACL policy is separate from the DACL
+                // whose inherited and broad grants this fixture checks.
+                if permissions
+                    .split(['(', ')'])
+                    .any(|flag| matches!(flag, "NW" | "NR" | "NX"))
+                {
+                    return None;
+                }
                 Some((principal.to_owned(), permissions.to_owned()))
             })
             .collect();

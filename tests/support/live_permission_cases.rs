@@ -151,15 +151,17 @@ fn mode_frame(view: &str, marker: char, draft: &str, mode: &str, busy: bool) -> 
     }
     let footer = &rows[at + 1..];
     if mode == DEFAULT {
-        let hint = if busy {
-            "Output avg"
-        } else if draft.is_empty() {
-            PROMPT_FOOTER
+        let ready = if busy {
+            footer.iter().any(|row| compact_fixture_usage_footer(row))
         } else {
-            "F1 for shortcuts"
+            let hint = if draft.is_empty() {
+                PROMPT_FOOTER
+            } else {
+                "F1 for shortcuts"
+            };
+            footer.iter().any(|row| row.contains(hint))
         };
-        footer.iter().any(|row| row.contains(hint))
-            && !footer.iter().any(|row| row.contains("to cycle"))
+        ready && !footer.iter().any(|row| row.contains("to cycle"))
     } else {
         footer
             .iter()
@@ -557,7 +559,9 @@ fn bare_bypass_on_authorizes_one_session_and_off_restores_approval() {
     ui.bypass(true);
     ui.exit();
     let mut ui = fixture.start(&[]);
-    for mode in [ACCEPT, PLAN, DEFAULT] {
+    // A new process starts in default. Cycling is a fresh explicit keyboard
+    // choice and may enter bypass locally without the startup-only flag.
+    for mode in [ACCEPT, PLAN, BYPASS, DEFAULT] {
         ui.cycle('❯', "", mode);
     }
     ui.exit();

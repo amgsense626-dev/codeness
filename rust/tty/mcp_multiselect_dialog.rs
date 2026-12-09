@@ -53,7 +53,7 @@
 
 use std::io::{self, IsTerminal, Write};
 
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, poll, read};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::queue;
 use crossterm::style::Print;
 use crossterm::terminal::{
@@ -559,18 +559,36 @@ fn run_with_terminal<W: Write>(
     if let Some(refusal) = refusal_for(stdin_is_terminal) {
         return Err(refusal);
     }
+    let _input = super::NontextComposerGuard::new()?;
+    enable_raw_mode()?;
+    let _raw = RawRestore;
+    run_with_events(
+        out,
+        dialog,
+        super::poll_composer_event,
+        super::read_nontext_composer_event,
+    )
+}
+
+/// Keep terminal ownership outside the production loop so tests can supply
+/// broker deferrals and real keys without opening the process console.
+fn run_with_events<W: Write>(
+    out: &mut W,
+    dialog: &mut McpMultiselectDialog,
+    mut poll: impl FnMut(std::time::Duration) -> io::Result<bool>,
+    mut read: impl FnMut() -> io::Result<Option<Event>>,
+) -> io::Result<McpChoice> {
     let mut width = terminal_size()
         .map(|(width, _)| width as usize)
         .unwrap_or(80);
-    enable_raw_mode()?;
-    let _raw = RawRestore;
     let mut painted = 0usize;
     let choice = loop {
         repaint(out, dialog, width, &mut painted)?;
         if !poll(std::time::Duration::from_millis(200))? {
             continue;
         }
-        match read()? {
+        let Some(event) = read()? else { continue };
+        match event {
             Event::Key(key) => {
                 if let Some(choice) = dialog.handle_key_event(&key) {
                     break choice;
@@ -657,10 +675,25 @@ fn run_single_with_terminal<W: Write>(
     if let Some(refusal) = refusal_for(stdin_is_terminal) {
         return Err(refusal);
     }
-    let mut focused = 0usize;
-    let mut interrupt_pending = false;
+    let _input = super::NontextComposerGuard::new()?;
     enable_raw_mode()?;
     let _raw = RawRestore;
+    run_single_with_events(
+        out,
+        server_name,
+        super::poll_composer_event,
+        super::read_nontext_composer_event,
+    )
+}
+
+fn run_single_with_events<W: Write>(
+    out: &mut W,
+    server_name: &str,
+    mut poll: impl FnMut(std::time::Duration) -> io::Result<bool>,
+    mut read: impl FnMut() -> io::Result<Option<Event>>,
+) -> io::Result<usize> {
+    let mut focused = 0usize;
+    let mut interrupt_pending = false;
     loop {
         let mut frame = String::new();
         frame.push_str(&single_approval_title(server_name));
@@ -678,7 +711,7 @@ fn run_single_with_terminal<W: Write>(
         if !poll(std::time::Duration::from_millis(200))? {
             continue;
         }
-        let Event::Key(key) = read()? else {
+        let Some(Event::Key(key)) = read()? else {
             continue;
         };
         if key.kind == KeyEventKind::Release {
@@ -805,6 +838,95 @@ mod tests {
 
     fn ctrl_key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::CONTROL)
+    }
+
+    #[test]
+    fn multi_modal_event_loop_ignores_paste_and_deferrals_before_escape() {
+        let pasted = Event::Paste(" j1\r\napprove?".to_owned());
+        super::super::with_composer_test_events(
+            [
+                pasted.clone(),
+                Event::Key(key(KeyCode::Esc)),
+                Event::Key(key(KeyCode::Enter)),
+            ],
+            || {
+                let input = super::super::NontextComposerGuard::new().unwrap();
+                let servers = names(&["alpha", "beta"]);
+                let mut dialog = McpMultiselectDialog::new(servers.clone());
+                let mut out = Vec::new();
+                let choice = run_with_events(
+                    &mut out,
+                    &mut dialog,
+                    super::super::poll_composer_event,
+                    super::super::read_nontext_composer_event,
+                )
+                .unwrap();
+                assert_eq!(choice, McpChoice::reject_all(&servers));
+                assert_eq!(dialog.selected(), servers);
+                assert_eq!(dialog.focused(), 0);
+                assert!(!out.is_empty(), "the real paint/input loop must run");
+                drop(input);
+                assert!(super::super::poll_composer_event(std::time::Duration::ZERO).unwrap());
+                assert_eq!(super::super::read_composer_event().unwrap(), pasted);
+                assert_eq!(super::super::take_composer_notice(), None);
+                let _input = super::super::NontextComposerGuard::new().unwrap();
+                assert_eq!(
+                    run_with_events(
+                        &mut out,
+                        &mut dialog,
+                        super::super::poll_composer_event,
+                        super::super::read_nontext_composer_event,
+                    )
+                    .unwrap(),
+                    McpChoice::Submitted(servers),
+                    "Escape must leave the later physical Enter for its next owner"
+                );
+            },
+        );
+    }
+
+    #[test]
+    fn single_modal_event_loop_ignores_paste_and_deferrals_before_escape() {
+        let pasted = Event::Paste("j1\r\napprove?".to_owned());
+        super::super::with_composer_test_events(
+            [
+                pasted.clone(),
+                Event::Key(key(KeyCode::Esc)),
+                Event::Key(key(KeyCode::Enter)),
+            ],
+            || {
+                let input = super::super::NontextComposerGuard::new().unwrap();
+                let mut out = Vec::new();
+                assert_eq!(
+                    run_single_with_events(
+                        &mut out,
+                        "solo",
+                        super::super::poll_composer_event,
+                        super::super::read_nontext_composer_event,
+                    )
+                    .unwrap(),
+                    SINGLE_APPROVAL_OPTIONS.len(),
+                    "pasted shortcuts must not approve a server before Escape"
+                );
+                assert!(!out.is_empty(), "the real paint/input loop must run");
+                drop(input);
+                assert!(super::super::poll_composer_event(std::time::Duration::ZERO).unwrap());
+                assert_eq!(super::super::read_composer_event().unwrap(), pasted);
+                assert_eq!(super::super::take_composer_notice(), None);
+                let _input = super::super::NontextComposerGuard::new().unwrap();
+                assert_eq!(
+                    run_single_with_events(
+                        &mut out,
+                        "solo",
+                        super::super::poll_composer_event,
+                        super::super::read_nontext_composer_event,
+                    )
+                    .unwrap(),
+                    0,
+                    "Escape must leave the later physical Enter for its next owner"
+                );
+            },
+        );
     }
 
     // -- The show gate -------------------------------------------------------

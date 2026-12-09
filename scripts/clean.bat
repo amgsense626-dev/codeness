@@ -1,43 +1,20 @@
 @echo off
-REM Clean build artifacts and caches
+setlocal EnableExtensions DisableDelayedExpansion
+pushd "%~dp0.." || exit /b 1
 
-setlocal
-
-echo ========================================
-echo Cleaning CodeNess Build
-echo ========================================
+echo CodeNess storage cleanup
+echo.
+echo   Y - Remove expired workspace scratch and Cargo target build artifacts
+echo   N - Remove expired workspace scratch only (Cargo registry cache is kept)
+echo.
+set /p CLEAN_TARGET="Clean Cargo target artifacts? (y/n): "
 echo.
 
-set /p CLEAN_ALL="Clean everything including cargo cache? (y/n): "
-echo.
-
-if /i "%CLEAN_ALL%"=="y" (
-    echo Cleaning build artifacts...
-    cargo clean
-
-    echo Removing cargo cache...
-    if exist ".cargo-cache" (
-        rmdir /s /q ".cargo-cache"
-        echo Removed .cargo-cache
-    )
-
-    echo Removing target directory...
-    if exist "target" (
-        rmdir /s /q "target"
-        echo Removed target
-    )
-
-    echo.
-    echo Full clean complete.
+if /i "%CLEAN_TARGET%"=="y" (
+    powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0workspace.ps1" clean -CargoTarget
 ) else (
-    echo Cleaning build artifacts only...
-    cargo clean
-    echo.
-    echo Clean complete. Cargo cache preserved.
+    powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0workspace.ps1" clean
 )
-
-echo.
-echo Next build will be from scratch.
-echo Run: scripts\dev.bat build
-
-endlocal
+set "rc=%errorlevel%"
+popd
+exit /b %rc%

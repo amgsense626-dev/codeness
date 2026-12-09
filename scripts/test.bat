@@ -44,13 +44,12 @@ goto named
 :serial_groups
 if not "%~2"=="" goto invalid
 call :clear_host_env
-call :clean_scratch
 set "rc=0"
 for /f "usebackq eol=# tokens=* delims=" %%G in ("scripts\serial-groups.txt") do (
     if not "%%G"=="" (
         echo.
         echo [serial] %%G
-        cargo test --locked --all-features --bin codeness "%%G" -- --test-threads=1
+        powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0workspace.ps1" run test --locked --all-features --bin codeness "%%G" -- --test-threads=1
         if errorlevel 1 (
             set "rc=1"
             goto finish
@@ -88,15 +87,13 @@ goto finish
 
 :named
 call :clear_host_env
-call :clean_scratch
-cargo test --locked %targets% "%~2" %harness%
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0workspace.ps1" run test --locked %targets% "%~2" %harness%
 set "rc=%errorlevel%"
 goto finish
 
 :run
 call :clear_host_env
-call :clean_scratch
-cargo test --locked %targets% %harness%
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0workspace.ps1" run test --locked %targets% %harness%
 set "rc=%errorlevel%"
 goto finish
 
@@ -134,14 +131,6 @@ for %%V in (
     DOGE_BASE_URL
     MAX_THINKING_TOKENS
 ) do set "%%V="
-exit /b 0
-
-:clean_scratch
-if exist "target\fast100-tui" rd /s /q "target\fast100-tui" 2>nul
-if defined CARGO_TARGET_DIR if exist "%CARGO_TARGET_DIR%\fast100-tui" rd /s /q "%CARGO_TARGET_DIR%\fast100-tui" 2>nul
-if defined TEMP (
-    for /d %%D in ("%TEMP%\fast100-tui-*") do rd /s /q "%%D" 2>nul
-)
 exit /b 0
 
 :finish

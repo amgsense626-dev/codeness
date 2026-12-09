@@ -12,7 +12,8 @@ use anyhow::{Context, Result, bail};
 /// Resource usage limits for an agent
 #[derive(Clone, Debug)]
 pub struct ResourceLimits {
-    /// Maximum number of turns (model calls)
+    /// Maximum number of logical turns. Bounded output/final-answer recovery
+    /// requests continue the current turn and do not consume another one.
     pub max_turns: Option<u32>,
     /// Maximum number of tool calls
     pub max_tool_calls: Option<u32>,
@@ -115,7 +116,10 @@ impl ResourceLimits {
 /// `turns`, `tool_calls` and `elapsed`, which are cumulative by definition.
 #[derive(Clone, Debug, Default)]
 pub struct ResourceUsage {
+    /// Completed logical turns, including terminal failures.
     pub turns: u32,
+    /// Provider responses accounted for, including continuation requests.
+    pub requests: u32,
     pub tool_calls: u32,
     /// Cumulative input tokens billed by this run (reporting only).
     pub input_tokens: u64,
@@ -418,6 +422,9 @@ pub struct AgentExecutionContext {
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ExecutionMetrics {
     pub turns_completed: u32,
+    pub requests_completed: u32,
+    // Latency includes every response-bearing request, including continuations.
+    // Keep these existing field names for health-check compatibility.
     pub total_turn_duration: Duration,
     pub last_turn_duration: Option<Duration>,
     pub tool_calls_attempted: u32,
@@ -668,24 +675,50 @@ impl AgentExecutionContext {
         self.record_turn_with_duration(tokens_in, tokens_out, Duration::ZERO);
     }
 
-    /// Record a completed turn together with its observed latency.
+    /// Record a completed logical turn and its final response's cost.
     pub fn record_turn_with_duration(
         &mut self,
         tokens_in: u64,
         tokens_out: u64,
         duration: Duration,
     ) {
-        self.usage.turns += 1;
-        self.usage.input_tokens += tokens_in;
-        self.usage.output_tokens += tokens_out;
-        // The per-request view the token limits are evaluated against; the
-        // cumulative totals above stay reporting-only (see [`ResourceUsage`]).
+        self.record_request_with_duration(tokens_in, tokens_out, duration, true);
+    }
+
+    /// Account for a bounded continuation without completing its logical turn.
+    pub fn record_continuation_request_with_duration(
+        &mut self,
+        tokens_in: u64,
+        tokens_out: u64,
+        duration: Duration,
+    ) {
+        self.record_request_with_duration(tokens_in, tokens_out, duration, false);
+    }
+
+    fn record_request_with_duration(
+        &mut self,
+        tokens_in: u64,
+        tokens_out: u64,
+        duration: Duration,
+        completes_turn: bool,
+    ) {
+        if completes_turn {
+            self.usage.turns = self.usage.turns.saturating_add(1);
+        }
+        self.usage.requests = self.usage.requests.saturating_add(1);
+        self.usage.input_tokens = self.usage.input_tokens.saturating_add(tokens_in);
+        self.usage.output_tokens = self.usage.output_tokens.saturating_add(tokens_out);
+        // Every request updates the per-request token-limit view, even when it
+        // only continues the current turn. Cumulative totals are reporting-only.
         self.usage.last_turn_input_tokens = tokens_in;
         self.usage.last_turn_output_tokens = tokens_out;
 
         if let Ok(mut metrics) = self.metrics.lock() {
-            metrics.turns_completed += 1;
-            metrics.total_turn_duration += duration;
+            if completes_turn {
+                metrics.turns_completed = metrics.turns_completed.saturating_add(1);
+            }
+            metrics.requests_completed = metrics.requests_completed.saturating_add(1);
+            metrics.total_turn_duration = metrics.total_turn_duration.saturating_add(duration);
             metrics.last_turn_duration = Some(duration);
         }
     }

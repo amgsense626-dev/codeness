@@ -569,6 +569,82 @@ fn tool_definitions_are_encoded_as_name_description_input_schema() {
 }
 
 #[test]
+fn default_prompt_guidance_matches_the_permission_filtered_tool_list() {
+    let work = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let (url, rx, handle) = mock(vec![
+        Reply::json(ok_message("pong").to_string()),
+        Reply::json(ok_message("pong").to_string()),
+        Reply::json(ok_message("pong").to_string()),
+    ]);
+
+    let available = cli(work.path(), config.path(), &url, &["-p", "ping"]);
+    assert!(
+        available.status.success(),
+        "{}",
+        String::from_utf8_lossy(&available.stderr)
+    );
+    let cli_denied = cli(
+        work.path(),
+        config.path(),
+        &url,
+        &["-p", "ping", "--disallowed-tools", "Agent"],
+    );
+    assert!(
+        cli_denied.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli_denied.stderr)
+    );
+
+    std::fs::write(
+        config.path().join("settings.json"),
+        json!({"permissions": {"deny": ["Agent"]}}).to_string(),
+    )
+    .unwrap();
+    let settings_denied = cli(work.path(), config.path(), &url, &["-p", "ping"]);
+    assert!(
+        settings_denied.status.success(),
+        "{}",
+        String::from_utf8_lossy(&settings_denied.stderr)
+    );
+
+    let requests = take(rx);
+    handle.join().unwrap();
+    assert_eq!(requests.len(), 3);
+    for (index, request) in requests.iter().enumerate() {
+        let tools = request.body["tools"].as_array().unwrap();
+        let has_agent = tools.iter().any(|tool| tool["name"] == "Agent");
+        let system_text = match &request.body["system"] {
+            Value::String(text) => text.clone(),
+            Value::Array(blocks) => blocks
+                .iter()
+                .filter_map(|block| block["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            other => panic!("unexpected system prompt shape: {other}"),
+        };
+        let has_agent_guidance = system_text.contains("Use the Agent tool with specialized agents");
+
+        match index {
+            0 => {
+                assert!(has_agent, "baseline request should advertise Agent");
+                assert!(has_agent_guidance, "baseline prompt should describe Agent");
+            }
+            1 | 2 => {
+                assert!(!has_agent, "denied Agent must be absent from tools");
+                assert!(
+                    !has_agent_guidance,
+                    "prompt must not recommend a denied tool: {}",
+                    brief(&request.body)
+                );
+                assert!(!system_text.contains("subagent_type=Explore"));
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
 fn system_param_shape_follows_the_prompt_cache_gate() {
     // Caching on: a block array carrying the first cache breakpoint
     // (`src/services/api/claude.ts:609` — the system prompt is a cached prefix).
@@ -767,6 +843,133 @@ fn primary_requests_stream_for_every_output_format() {
 // ---------------------------------------------------------------------------------------
 // Tool round trip
 // ---------------------------------------------------------------------------------------
+
+fn compact_read_turn() -> Value {
+    json!({
+        "id":"compact_round", "type":"message", "role":"assistant", "model":"lane3",
+        "content":[{"type":"tool_use","id":"compact_read","name":"Read","input":{"file_path":"note.txt"}}],
+        "stop_reason":"tool_use", "usage":{"input_tokens":5,"output_tokens":2}
+    })
+}
+
+#[test]
+fn in_memory_prompt_too_long_recovery_preserves_the_newest_tool_round() {
+    let work = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    std::fs::write(work.path().join("note.txt"), "file constraint sentinel").unwrap();
+    let (url, rx, handle) = mock(vec![
+        Reply::json(compact_read_turn().to_string()),
+        Reply::error(
+            400,
+            "invalid_request_error",
+            "prompt is too long: 210000 tokens > 200000 maximum",
+        ),
+        Reply::json(ok_message("task constraint handoff sentinel").to_string()),
+        Reply::json(ok_message("recovered").to_string()),
+    ]);
+    let output = cli_with(
+        work.path(),
+        config.path(),
+        &url,
+        &[("DISABLE_AUTO_COMPACT", "0")],
+        &[
+            "-p",
+            "task constraint sentinel: read note.txt",
+            "--tools",
+            "Read",
+            "--allowed-tools",
+            "Read",
+        ],
+    );
+    let requests = take(rx);
+    handle.join().unwrap();
+    assert!(
+        output.status.success(),
+        "stdout={} stderr={}",
+        stdout_or_empty(&output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(requests.len(), 4);
+    assert!(
+        requests[2]
+            .body
+            .to_string()
+            .contains("task constraint sentinel")
+    );
+    let recovered = requests[3].body["messages"].as_array().unwrap();
+    assert!(recovered.iter().any(|message| {
+        message
+            .to_string()
+            .contains("task constraint handoff sentinel")
+    }));
+    let blocks: Vec<&Value> = recovered
+        .iter()
+        .flat_map(|message| message["content"].as_array().unwrap())
+        .collect();
+    assert!(
+        blocks
+            .iter()
+            .any(|block| block["type"] == "tool_use" && block["id"] == "compact_read")
+    );
+    assert!(blocks.iter().any(|block| {
+        block["type"] == "tool_result"
+            && block["tool_use_id"] == "compact_read"
+            && block["content"]
+                .as_str()
+                .unwrap()
+                .contains("file constraint sentinel")
+    }));
+}
+
+#[test]
+fn a_truncated_compaction_summary_never_becomes_a_continuation_request() {
+    let work = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    std::fs::write(work.path().join("note.txt"), "file constraint sentinel").unwrap();
+    let mut truncated = ok_message("partial handoff must not replace history");
+    truncated["stop_reason"] = json!("max_tokens");
+    let (url, stop, rx, handle) = forever_mock(vec![
+        Reply::json(compact_read_turn().to_string()),
+        Reply::error(
+            400,
+            "invalid_request_error",
+            "prompt is too long: 210000 tokens > 200000 maximum",
+        ),
+        Reply::json(truncated.to_string()),
+    ]);
+    let output = cli_with(
+        work.path(),
+        config.path(),
+        &url,
+        &[("DISABLE_AUTO_COMPACT", "0")],
+        &[
+            "-p",
+            "task constraint sentinel: read note.txt",
+            "--tools",
+            "Read",
+            "--allowed-tools",
+            "Read",
+        ],
+    );
+    let _ = stop.send(());
+    let requests = take(rx);
+    handle.join().unwrap();
+    assert!(
+        !output.status.success(),
+        "an incomplete summary must not make the run succeed"
+    );
+    assert_eq!(
+        requests.len(),
+        3,
+        "a truncated handoff must not be replayed: {requests:?}"
+    );
+    assert!(
+        requests[2]
+            .body
+            .to_string()
+            .contains("task constraint sentinel")
+    );
+}
 
 #[test]
 fn a_tool_result_is_paired_to_its_tool_use_by_id_and_sent_as_a_user_message() {

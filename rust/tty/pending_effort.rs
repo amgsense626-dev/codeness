@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use crate::api::{EffortReport, RichOptions};
 use crate::model_runtime::EffortEnv;
 
-const LEVELS: [&str; 6] = ["none", "low", "medium", "high", "max", "auto"];
-const USAGE: &str = "Usage: /effort none|low|medium|high|max|auto|status (next request)";
+const LEVELS: [&str; 7] = ["none", "low", "medium", "high", "xhigh", "max", "auto"];
+const USAGE: &str = "Usage: /effort none|low|medium|high|xhigh|max|auto|status (next request)";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct RequestEffort {
@@ -81,7 +81,7 @@ impl EffortMirror {
         //
         // The session's own level is part of that set. A numeric
         // `CLAUDE_CODE_EFFORT_LEVEL` (or an ant session value) is not one of the
-        // six names below, and without an entry `feedback`/`next_change` would
+        // named choices below, and without an entry `feedback`/`next_change` would
         // fall back to `Unavailable` for a level that is on the wire.
         let extra = mirror
             .session
@@ -342,9 +342,26 @@ mod tests {
     }
 
     #[test]
+    fn busy_effort_accepts_xhigh_and_preserves_it_for_the_next_request_and_child() {
+        let host = PendingEffort::default();
+        host.refresh(mirror("adaptive", None, false));
+        assert!(
+            host.command(" XHIGH ")
+                .contains("next request: xhigh requested")
+        );
+        let mut next = RichOptions::default();
+        host.snapshot(mirror("adaptive", None, false), &mut next);
+        assert_eq!(next.reasoning_effort.as_deref(), Some("xhigh"));
+        let mut child = RichOptions::default();
+        host.apply_to_new_child(&mut child);
+        assert_eq!(child.reasoning_effort.as_deref(), Some("xhigh"));
+    }
+
+    #[test]
     fn busy_effort_honors_env_overrides_and_independent_disable() {
         for (raw, expected) in [
             (" LOW ", Some("low")),
+            (" XHIGH ", Some("xhigh")),
             (" +00120 ", Some("120")),
             (" AuTo ", None),
             (" UnSeT ", None),

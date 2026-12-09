@@ -41,12 +41,36 @@ const MAX_ERROR_STACK_CHARS: usize = 4000;
 /// clicks. `gracefulShutdown.ts:59-140`.
 static TERMINAL_ARMED: AtomicBool = AtomicBool::new(false);
 
+/// The thread that armed the restore (the TUI owner). A panic hook fires
+/// before `catch_unwind` can intercept anything, so a *caught* worker panic
+/// (tool workers, subagents — deliberately non-fatal) would otherwise run
+/// the full terminal restore mid-session: raw mode off, mouse/paste modes
+/// disabled, and a "restart codeness" line on stderr, while the TUI keeps
+/// running on a now-broken terminal. Restoring only on the owner thread
+/// keeps worker panics to their own unwind/guard cleanup. Set and cleared
+/// only by arm/disarm under this mutex; the lock is held for one store and
+/// never across user code, and poison is recovered like the other process
+/// statics in this module.
+static TERMINAL_OWNER: std::sync::Mutex<Option<std::thread::ThreadId>> =
+    std::sync::Mutex::new(None);
+
+fn terminal_owner_is_current() -> bool {
+    let current = std::thread::current().id();
+    TERMINAL_OWNER
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .map_or(false, |owner| owner == current)
+}
+
 /// Arm the panic-hook terminal restore. Called by the TUI after it enables
 /// bracketed paste and (optionally) mouse capture, in the same position where
 /// `MouseCaptureGuard` is armed — so a panic anywhere in the loop unwinds with
 /// the flag set and the hook can still restore. Idempotent; the loop disarms
 /// on orderly exit (see [`disarm_terminal_restore`]).
 pub fn arm_terminal_restore() {
+    *TERMINAL_OWNER
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(std::thread::current().id());
     TERMINAL_ARMED.store(true, Ordering::SeqCst);
 }
 
@@ -56,6 +80,9 @@ pub fn arm_terminal_restore() {
 /// sequence to a terminal the process no longer owns.
 pub fn disarm_terminal_restore() {
     TERMINAL_ARMED.store(false, Ordering::SeqCst);
+    *TERMINAL_OWNER
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = None;
 }
 
 /// Whether the panic hook would emit a restore sequence right now. Read by
@@ -80,7 +107,12 @@ pub(crate) fn terminal_restore_armed() -> bool {
 ///   `src/ink/termio/dec.ts:56` is the same four modes)
 /// - bracketed paste: `ESC[?2004l` (crossterm `DisableBracketedPaste`; legacy
 ///   DBP, `dec.ts:40`)
-/// - cursor: `ESC[?25h` (legacy SHOW_CURSOR, `dec.ts:43`)
+/// - SGR reset, autowrap restore, cursor, alt-screen exit: `ESC[0m ESC[?7h
+///   ESC[?25h ESC[?1049l` — the suffix is exactly the session viewport's
+///   LEAVE leg (`tty/session_viewport.rs`), so an owner-thread panic whose
+///   guards never got to Drop (double panic, abort) still leaves the
+///   alternate screen instead of stranding the user's shell inside it.
+///   Emitting exits for modes never entered is a no-op on real terminals.
 ///
 /// The extended-key/focus sequences legacy also sends (`DISABLE_MODIFY_OTHER_KEYS`
 /// `ESC[>4m`, `DISABLE_KITTY_KEYBOARD` `ESC[<u`, `DFE` `ESC[?1004l`) are
@@ -88,7 +120,7 @@ pub(crate) fn terminal_restore_armed() -> bool {
 /// or kitty-keyboard enable exists anywhere in `rust/`), so emitting their
 /// disables would be dead resets with no mode to release.
 pub fn terminal_restore_sequence() -> &'static [u8] {
-    b"\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?2004l\x1b[?25h"
+    b"\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?2004l\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l"
 }
 
 /// Write the restore sequence to stdout if — and only if — the TUI armed it
@@ -97,7 +129,13 @@ pub fn terminal_restore_sequence() -> &'static [u8] {
 /// the way out and a dead terminal (SIGHUP after close) must not panic inside
 /// the panic hook.
 fn restore_terminal_on_panic() {
-    if !TERMINAL_ARMED.load(Ordering::SeqCst) || !std::io::stdout().is_terminal() {
+    // Owner-thread only: caught worker/subagent panics must not tear down
+    // the live TUI's terminal modes (see TERMINAL_OWNER). The diagnostics
+    // log in the hook still records those panics.
+    if !TERMINAL_ARMED.load(Ordering::SeqCst)
+        || !terminal_owner_is_current()
+        || !std::io::stdout().is_terminal()
+    {
         return;
     }
     let _ = crossterm::terminal::disable_raw_mode();
@@ -1057,6 +1095,10 @@ mod tests {
         assert!(!terminal_restore_armed(), "the default is unarmed");
         arm_terminal_restore();
         assert!(terminal_restore_armed(), "the TUI's arm must stick");
+        assert!(
+            terminal_owner_is_current(),
+            "the arming thread must own the restore"
+        );
         // Idempotent: a second arm is not a toggle.
         arm_terminal_restore();
         assert!(terminal_restore_armed());
@@ -1065,6 +1107,15 @@ mod tests {
             !terminal_restore_armed(),
             "an orderly exit must stop a later panic from writing a stale restore"
         );
+        // Only the arming thread may trigger the restore: a caught worker
+        // panic on another thread must leave the live TUI's modes alone.
+        std::thread::spawn(arm_terminal_restore).join().unwrap();
+        assert!(
+            !terminal_owner_is_current(),
+            "an arm from another thread must not make this thread the owner"
+        );
+        arm_terminal_restore();
+        assert!(terminal_owner_is_current());
         // Idempotent in the other direction too.
         disarm_terminal_restore();
         assert!(!terminal_restore_armed());

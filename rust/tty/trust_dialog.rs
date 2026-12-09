@@ -343,7 +343,7 @@ fn run_with_terminal<W: Write>(
     if let Some(refusal) = refusal_for(stdin_is_terminal) {
         return Err(refusal);
     }
-    super::question_dialog::run_modal(
+    super::question_dialog::run_nontext_modal(
         out,
         dialog,
         TrustDialog::render_in,

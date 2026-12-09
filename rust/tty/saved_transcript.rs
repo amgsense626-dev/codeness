@@ -149,6 +149,9 @@ pub(super) fn visit(
                     for block in &message.content {
                         match block {
                             ContentBlock::Text(part) => text.push_str(part),
+                            ContentBlock::ResponsesReasoning(item) if show_tool_activity => {
+                                append(TranscriptEntry::thinking(item.summary_text()));
+                            }
                             ContentBlock::Reasoning(body)
                             | ContentBlock::Thinking { thinking: body, .. }
                                 if show_tool_activity =>

@@ -94,7 +94,7 @@ use std::sync::{Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crossterm::event::{self, Event, KeyEvent, KeyEventKind, MouseEvent};
+use crossterm::event::{Event, KeyEvent, KeyEventKind, MouseEvent};
 #[cfg(windows)]
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 
@@ -191,6 +191,7 @@ pub(crate) struct BusyKeyboard {
     // Keep an explicitly edited draft literal at handoff, even after Esc.
     literal_draft: bool,
     pasted_draft: bool,
+    pasted_contents: prompt_editor::PastedContents,
     user_bindings: Vec<keybindings::Binding>,
     status: Option<String>,
     live: Option<super::LiveControls>,
@@ -198,6 +199,7 @@ pub(crate) struct BusyKeyboard {
     /// store at the fold (the pump's in-memory pushes would race the main
     /// loop's writer for `history.jsonl`).
     commits: Vec<String>,
+    committed_pastes: Vec<prompt_editor::PastedContents>,
     queue: TurnQueue,
     /// Bumped by every visible change; the pump repaints the draft when it
     /// moves and parks the counter when the rows land on screen.
@@ -205,6 +207,8 @@ pub(crate) struct BusyKeyboard {
     painted_version: u64,
     /// Esc/Ctrl+C fired at least once this turn.
     interrupted: bool,
+    mouse_capture_active: bool,
+    right_click_selection_cleanup: bool,
 }
 
 impl BusyKeyboard {
@@ -214,14 +218,18 @@ impl BusyKeyboard {
             multiline: multiline::DraftMode::default(),
             literal_draft: false,
             pasted_draft: false,
+            pasted_contents: prompt_editor::PastedContents::new(),
             user_bindings: Vec::new(),
             status: None,
             live: None,
             commits: Vec::new(),
+            committed_pastes: Vec::new(),
             queue,
             version: 0,
             painted_version: 0,
             interrupted: false,
+            mouse_capture_active: false,
+            right_click_selection_cleanup: false,
         }
     }
 
@@ -256,6 +264,22 @@ impl BusyKeyboard {
             status: self.status.clone(),
             multiline: self.multiline.active(),
         }
+    }
+
+    fn seed_draft(
+        &mut self,
+        input: MultiLineInput,
+        multiline: multiline::DraftMode,
+        status: Option<String>,
+        pasted_contents: prompt_editor::PastedContents,
+    ) {
+        self.literal_draft = multiline.active() || !input.is_empty();
+        self.pasted_draft = !input.is_empty();
+        self.input = input;
+        self.multiline = multiline;
+        self.status = status;
+        self.pasted_contents = pasted_contents;
+        self.bump();
     }
 
     fn map_key(&self, key: &KeyEvent) -> InputEvent {
@@ -333,13 +357,54 @@ impl BusyKeyboard {
         }
     }
 
+    fn owned_mouse_event_with(
+        &mut self,
+        event: Event,
+        mut policy: super::right_click::RightClickPolicy,
+        read_text_once: impl FnOnce() -> Option<String>,
+    ) -> Option<Event> {
+        use super::right_click::{OwnedMousePaste, owned_right_click_paste};
+        policy.capture_active &= self.mouse_capture_active;
+        match owned_right_click_paste(&event, policy, read_text_once) {
+            OwnedMousePaste::NotClaimed => Some(event),
+            OwnedMousePaste::NoText => {
+                self.right_click_selection_cleanup = true;
+                None
+            }
+            OwnedMousePaste::Paste(paste) => {
+                self.right_click_selection_cleanup = true;
+                Some(paste)
+            }
+        }
+    }
+
+    fn pump_event_with_notice(
+        &mut self,
+        event: Event,
+        task_live: bool,
+        notice: Option<&str>,
+    ) -> Option<BusyKeyAction> {
+        let action = self.pump_event(event, task_live);
+        if notice.is_some() {
+            // Paste insertion clears status. Apply the broker's failed-read
+            // notice afterwards so the draft paint and busy-to-idle fold keep it.
+            super::apply_composer_notice(&mut self.status, notice);
+            Some(self.bump())
+        } else {
+            action
+        }
+    }
+
     fn pump_event(&mut self, event: Event, task_live: bool) -> Option<BusyKeyAction> {
         let input = match event {
             Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
                 self.map_key(&key)
             }
             Event::Paste(text) => InputEvent::Paste(text),
-            Event::Resize(width, height) => InputEvent::Resize(width, height),
+            Event::Resize(width, height) => {
+                super::session_viewport::invalidate();
+                InputEvent::Resize(width, height)
+            }
             // Only wheel ticks carry an intent the band can serve. Motion,
             // presses and drags are the selection path's business, and the
             // pump has no viewport to hand them to, so they stay unread here
@@ -360,6 +425,9 @@ impl BusyKeyboard {
     /// `useCancelRequest.ts:129-153`: Ctrl+C and ordinary-mode Esc abort a live
     /// task without touching the queue. In multiline mode Esc finishes editing.
     pub fn handle(&mut self, event: InputEvent, task_live: bool) -> BusyKeyAction {
+        if super::composer_edits_draft(&event) {
+            self.status = None;
+        }
         if self.input.is_empty() {
             self.pasted_draft = false;
         }
@@ -387,7 +455,9 @@ impl BusyKeyboard {
             }
             self.literal_draft =
                 self.multiline.active() || self.input.row_count() != 1 || !self.input.is_empty();
-            self.status = None;
+            if matches!(event, InputEvent::ToggleMultiline | InputEvent::Cancel) {
+                self.status = None;
+            }
             return self.bump();
         }
         if self.literal_draft
@@ -582,21 +652,27 @@ impl BusyKeyboard {
                         self.input.clear();
                         return self.bump();
                     }
-                    let submitted = prompt_editor::expand_pasted_text(trimmed, &Default::default());
+                    let submitted =
+                        prompt_editor::expand_pasted_text(trimmed, &self.pasted_contents);
+                    let images =
+                        prompt_editor::retained_image_pastes(trimmed, &self.pasted_contents);
                     // Bounded admission: the pump is the live producer while a
                     // turn runs, so it must not grow the shared queue without
                     // limit. On a rejection the draft stays in the editor (the
                     // pump does not clear it) and the footer says why.
-                    match self.queue.try_enqueue_user_prompt_with_limit(
+                    match self.queue.try_enqueue_user_prompt_with_routing(
                         &submitted,
-                        Vec::new(),
+                        images,
                         crate::command_queue::MAX_PENDING_TURN_COMMANDS,
+                        self.literal_draft,
                     ) {
                         crate::command_queue::PromptEnqueueOutcome::Enqueued(_) => {
                             self.input.clear();
                             self.literal_draft = false;
                             self.status = Some("queued for next turn".into());
-                            self.commits.push(submitted.clone());
+                            self.commits.push(trimmed.to_owned());
+                            self.committed_pastes
+                                .push(std::mem::take(&mut self.pasted_contents));
                             self.bump();
                             BusyKeyAction::Queued(submitted)
                         }
@@ -639,9 +715,12 @@ impl BusyKeyboard {
             caret: self.input.offset(),
             multiline: self.multiline,
             literal_draft: self.literal_draft,
+            pasted_contents: self.pasted_contents,
             commits: self.commits,
+            committed_pastes: self.committed_pastes,
             status: self.status,
             interrupted: self.interrupted,
+            right_click_selection_cleanup: self.right_click_selection_cleanup,
         }
     }
 
@@ -658,12 +737,15 @@ struct DraftSnapshot {
     multiline: bool,
 }
 
-pub(super) fn next_turn_draft(width: u16) -> (Vec<String>, bool, Option<(u16, usize)>) {
+pub(super) fn next_turn_draft(
+    width: u16,
+    budget: usize,
+) -> (Vec<String>, bool, Option<(u16, usize)>) {
     with_keyboard(|kb| {
         kb.status = None;
         let snapshot = kb.draft_snapshot();
         kb.painted_version = kb.version;
-        let (rows, caret) = snapshot.layout(width);
+        let (rows, caret) = snapshot.layout_with_budget(width, budget);
         (rows, snapshot.multiline, caret)
     })
     .unwrap_or_default()
@@ -676,9 +758,12 @@ pub(crate) struct BusyFold {
     caret: usize,
     multiline: multiline::DraftMode,
     literal_draft: bool,
+    pasted_contents: prompt_editor::PastedContents,
     pub commits: Vec<String>,
+    committed_pastes: Vec<prompt_editor::PastedContents>,
     pub status: Option<String>,
     pub interrupted: bool,
+    right_click_selection_cleanup: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -840,8 +925,19 @@ pub(crate) fn start(
     queue: TurnQueue,
     user_bindings: &[keybindings::Binding],
     live: Option<super::LiveControls>,
+    seed: Option<(
+        MultiLineInput,
+        multiline::DraftMode,
+        Option<String>,
+        prompt_editor::PastedContents,
+    )>,
+    mouse_capture_active: bool,
 ) -> Result<(), HandoffError> {
     install_with_bindings(queue, user_bindings, live)?;
+    with_keyboard(|keyboard| keyboard.mouse_capture_active = mouse_capture_active);
+    if let Some((input, multiline, status, pasted_contents)) = seed {
+        with_keyboard(|keyboard| keyboard.seed_draft(input, multiline, status, pasted_contents));
+    }
     spawn_reader();
     check_handoff()
 }
@@ -979,24 +1075,50 @@ fn resume_reader() {
 /// the guard is alive the busy keyboard is frozen - the dialog owns the
 /// terminal, and its own Esc/`n` is the abort path for the tool it guards.
 pub(crate) struct DialogPause {
-    was_running: bool,
+    _session_paint: super::SessionModalPaintGuard,
+    resume_pending: &'static Mutex<bool>,
 }
 
 impl DialogPause {
     pub(crate) fn new() -> Result<Self, HandoffError> {
+        static RESUME_PENDING: Mutex<bool> = Mutex::new(false);
+        // Serialize acquisition with the final release/resume, so a new
+        // dialog cannot acquire a lease between that release and pump start.
+        let mut resume_pending = RESUME_PENDING
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Take the paint lease first: a final pump tick racing the join must
+        // not replace the modal's frame. A failed handoff releases this local
+        // lease without allowing the dialog to take the keyboard.
+        let session_paint = super::SessionModalPaintGuard::new();
         if HANDOFF_FAILED.load(Ordering::SeqCst) {
             return Err(HandoffError::TimedOut);
         }
         let was_running = pump_is_running();
-        if was_running {
-            stop_and_join()?;
-        }
-        Ok(Self { was_running })
+        join_before_modal_with(was_running, &mut resume_pending, stop_and_join)?;
+        // The next owner may read crossterm directly. Preserve any unresolved
+        // synthetic run before that owner can consume its prefix; a later tail
+        // must return to the composer as editable text, never an Enter submit.
+        super::prepare_composer_handoff();
+        Ok(Self {
+            _session_paint: session_paint,
+            resume_pending: &RESUME_PENDING,
+        })
     }
 }
 
 impl Drop for DialogPause {
     fn drop(&mut self) {
+        let mut resume_pending = self
+            .resume_pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Fields drop after this method. Explicitly release the paint lease
+        // before restarting the pump, and let only the last modal resume it.
+        // Share the resume request so overlapping dialogs can close in either
+        // order without losing the original reader's restart.
+        let last_modal = self._session_paint.release();
+        let resume = last_modal && std::mem::take(&mut *resume_pending);
         // A dialog can outlive the turn that opened it: the tool result and
         // the final assistant message may both land before `ask()` returns.
         // `fold()` has then already cleared the interrupt token, and
@@ -1004,10 +1126,22 @@ impl Drop for DialogPause {
         // `/exit` and the double Ctrl-C would be swallowed as draft text.
         // Resume only while the turn is still live; otherwise the main loop
         // owns stdin again.
-        if self.was_running && turn_is_live() {
+        if resume && turn_is_live() {
             resume_reader();
         }
     }
+}
+
+fn join_before_modal_with(
+    was_running: bool,
+    resume_pending: &mut bool,
+    stop_and_join: impl FnOnce() -> Result<(), HandoffError>,
+) -> Result<(), HandoffError> {
+    stop_and_join()?;
+    if was_running {
+        *resume_pending = true;
+    }
+    Ok(())
 }
 
 /// The reader loop: own the terminal's events while the main thread is parked
@@ -1024,25 +1158,96 @@ impl Drop for DialogPause {
 /// this safe: a tick and an answer paint serialize and can never interleave an
 /// erase-and-reprint pair.
 fn pump_loop() {
+    #[cfg(windows)]
+    let clipboard = crate::image_paste::Win32Clipboard::new();
     while PUMP_RUNNING.load(Ordering::SeqCst) {
-        let Ok(true) = event::poll(PUMP_POLL) else {
-            // A poll *failure* (a vanished console) ends the thread; a
-            // timeout loops on and re-checks the stop flag.
-            if event::poll(Duration::ZERO).is_err() {
-                return;
+        match super::poll_composer_event(PUMP_POLL) {
+            Ok(true) => {}
+            Ok(false) => {
+                // Nothing to read is the idle tick: advance the busy frame if
+                // its interval has come round, then re-check the stop flag.
+                super::publish_turn_tick();
+                continue;
             }
-            // Nothing to read is the idle tick: advance the busy frame if its
-            // interval has come round. Cheap and self-cancelling - with no frame
-            // live, and on any path where no band is armed at all, it paints zero
-            // bytes.
-            super::publish_turn_tick();
-            continue;
-        };
-        let Ok(ev) = super::read_composer_event() else {
+            // A vanished console ends this reader. Do not poll again merely to
+            // diagnose an error: that could prefetch a later event at handoff.
+            Err(_) => return,
+        }
+        let Ok(Some(ev)) = read_owned_busy_event_with(
+            || reader_owns_next_event(
+                PUMP_RUNNING.load(Ordering::SeqCst),
+                super::SESSION_MODAL_PAINTS.load(Ordering::SeqCst),
+            ),
+            super::read_composer_event,
+        ) else {
             return;
         };
+        let notice = super::take_composer_notice();
         let live = turn_is_live();
-        if let Some(action) = with_keyboard(|kb| kb.pump_event(ev, live)).flatten() {
+        let handled = with_keyboard(|kb| {
+            let policy = super::right_click::RightClickPolicy {
+                native_windows: cfg!(windows),
+                remote: super::right_click::remote_environment(),
+                capture_active: true,
+                mouse_disabled: super::env_truthy(std::env::var("CLAUDE_CODE_DISABLE_MOUSE").ok().as_deref()),
+                clicks_disabled: super::is_mouse_clicks_disabled(),
+                text_focused: true,
+                application_focused: super::right_click::application_focus().active(),
+                owner_active: PUMP_RUNNING.load(Ordering::SeqCst),
+                modal_active: super::SESSION_MODAL_PAINTS.load(Ordering::SeqCst) != 0,
+            };
+            let Some(ev) = kb.owned_mouse_event_with(ev, policy, || {
+                #[cfg(windows)]
+                {
+                    match clipboard.try_read_text() {
+                        crate::image_paste::ClipboardTextRead::Text(text) => Some(text),
+                        _ => None,
+                    }
+                }
+                #[cfg(not(windows))]
+                None
+            }) else {
+                return (None, None);
+            };
+            // Keep the same binding/multiline mapping as pump_event. Only
+            // actual user input follows the tail: resize/focus and key-up
+            // events must leave an older review page where the user put it.
+            let input = match &ev {
+                Event::Key(key)
+                    if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+                {
+                    Some(kb.map_key(key))
+                }
+                Event::Paste(text) => Some(InputEvent::Paste(text.clone())),
+                Event::Mouse(mouse)
+                    if matches!(
+                        mouse.kind,
+                        crossterm::event::MouseEventKind::ScrollUp
+                            | crossterm::event::MouseEventKind::ScrollDown
+                    ) =>
+                {
+                    Some(kb.map_wheel(mouse))
+                }
+                _ => None,
+            };
+            (kb.pump_event_with_notice(ev, live, notice), input)
+        });
+        if let Some((Some(action), input)) = handled {
+            // The follow paint can acquire the band lock; release the busy
+            // keyboard first. Paging keeps review active across repeated
+            // PgUp/PgDn or wheel events instead of jumping to the tail first.
+            if let Some(input) = input
+                && !matches!(
+                    input,
+                    InputEvent::PageUp
+                        | InputEvent::PageDown
+                        | InputEvent::ScrollUp
+                        | InputEvent::ScrollDown
+                )
+                && super::follow_session_input(&input).is_err()
+            {
+                return;
+            }
             match action {
                 BusyKeyAction::ModeChanged(mode) => super::publish_busy_mode(mode),
                 BusyKeyAction::PageStreamPreview(direction) => {
@@ -1055,6 +1260,21 @@ fn pump_loop() {
             }
             refresh_draft();
         }
+    }
+}
+
+fn reader_owns_next_event(running: bool, modal_depth: usize) -> bool {
+    running && modal_depth == 0
+}
+
+fn read_owned_busy_event_with(
+    owner_active: impl FnOnce() -> bool,
+    read_event: impl FnOnce() -> std::io::Result<Event>,
+) -> std::io::Result<Option<Event>> {
+    if owner_active() {
+        read_event().map(Some)
+    } else {
+        Ok(None)
     }
 }
 
@@ -1073,13 +1293,13 @@ pub(crate) fn republish_draft() {
     if (!pump_is_running() && !busy_turn_active()) || !super::band_frame_live() {
         return;
     }
-    super::publish_busy_draft(&|width| {
+    super::publish_busy_draft(&|width, budget| {
         let snapshot = with_keyboard(|kb| {
             kb.painted_version = kb.version;
             kb.draft_snapshot()
         });
         snapshot.map_or_else(Default::default, |draft| {
-            let (rows, caret) = draft.layout(width);
+            let (rows, caret) = draft.layout_with_budget(width, budget);
             (rows, draft.multiline, caret)
         })
     });
@@ -1091,20 +1311,36 @@ impl DraftSnapshot {
         self.layout(width).0
     }
 
+    #[cfg(test)]
     fn layout(&self, width: u16) -> (Vec<String>, Option<(u16, usize)>) {
-        if self.text.is_empty() && self.status.is_none() && !self.multiline {
+        self.layout_with_budget(width, BUSY_DRAFT_MAX_ROWS + 2 * usize::from(self.multiline))
+    }
+
+    fn layout_with_budget(&self, width: u16, budget: usize) -> (Vec<String>, Option<(u16, usize)>) {
+        if width == 0
+            || budget == 0
+            || (self.text.is_empty() && self.status.is_none() && !self.multiline)
+        {
             return (Vec::new(), None);
         }
+        let max_rows = if self.multiline {
+            budget.saturating_sub(2).max(1)
+        } else {
+            BUSY_DRAFT_MAX_ROWS.min(budget)
+        };
         let mut cursor = None;
         let status = self
             .status
             .as_deref()
             .filter(|s| !s.is_empty())
             .map(|s| MeasuredText::without_normalization(s, usize::from(width.max(1))));
-        let room = BUSY_DRAFT_MAX_ROWS - usize::from(self.multiline);
-        let status_rows = status.as_ref().map_or(0, |s| s.line_count().min(room - 1));
+        let minimum_text_rows = if self.multiline { max_rows.min(2) } else { 1 };
+        let hint_rows = usize::from(self.multiline && max_rows > minimum_text_rows);
+        let status_rows = status.as_ref().map_or(0, |s| {
+            s.line_count().min(max_rows - minimum_text_rows - hint_rows)
+        });
         let mut rows = Vec::new();
-        if self.multiline && width > 0 {
+        if hint_rows > 0 {
             rows.push(multiline::hint(usize::from(width)).to_owned());
         }
         if let Some(status) = status {
@@ -1133,12 +1369,12 @@ impl DraftSnapshot {
                 &self.text.replace('\t', "    "),
                 super::input_body_columns_for(width, true),
             );
-            let room = room - status_rows;
+            let text_rows = max_rows - hint_rows - status_rows;
             // The band can trim this window from the head again on a short screen.
             let (caret_row, caret_col) = measured.position(caret);
             let end = caret_row + 1;
             let continuation = " ".repeat(marker_width);
-            for index in end.saturating_sub(room)..end {
+            for index in end.saturating_sub(text_rows)..end {
                 let prefix: &str = if marker.is_empty() {
                     ""
                 } else if index == 0 {
@@ -1183,14 +1419,21 @@ pub(crate) fn apply_fold(state: &mut InteractiveState, folded: BusyFold) {
         caret,
         multiline,
         literal_draft,
+        pasted_contents,
         commits,
+        committed_pastes,
         status,
         interrupted,
+        right_click_selection_cleanup,
     } = folded;
-    for text in commits {
+    if right_click_selection_cleanup {
+        state.finish_right_click_selection();
+    }
+    for (index, text) in commits.into_iter().enumerate() {
         // Parity with `InteractiveState::submit`'s history push, replayed
         // through the real store now that the main thread owns the writer.
-        if let Err(error) = state.history.push(&text) {
+        let pasted = committed_pastes.get(index).cloned().unwrap_or_default();
+        if let Err(error) = state.history.push_with_pastes(&text, &pasted) {
             state.status = Some(format!("history not saved: {error:#}"));
         }
     }
@@ -1207,6 +1450,8 @@ pub(crate) fn apply_fold(state: &mut InteractiveState, folded: BusyFold) {
         state.input.set_text(&draft);
         state.input.set_offset(caret);
         state.multiline = multiline;
+        state.pasted_contents = pasted_contents;
+        state.advance_paste_id();
         if !literal_draft {
             state.maybe_truncate_input_to_placeholder();
         }
@@ -1256,6 +1501,504 @@ mod tests {
     fn keyboard() -> (BusyKeyboard, TurnQueue) {
         let queue = TurnQueue::new();
         (BusyKeyboard::new(queue.clone()), queue)
+    }
+
+    fn right_click_policy() -> super::super::right_click::RightClickPolicy {
+        super::super::right_click::RightClickPolicy {native_windows:true,remote:false,capture_active:true,mouse_disabled:false,clicks_disabled:false,text_focused:true,application_focused:true,owner_active:true,modal_active:false}
+    }
+
+    fn right_click_event() -> Event {
+        Event::Mouse(crossterm::event::MouseEvent {kind:crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Right),modifiers:KeyModifiers::empty(),column:7,row:2})
+    }
+
+    #[test]
+    fn modal_join_barrier_waits_for_a_stopping_reader_before_consuming_its_next_event() {
+        let source = std::sync::Arc::new(Mutex::new(std::collections::VecDeque::from([
+            Event::FocusLost,
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty())),
+        ])));
+        let old_source = std::sync::Arc::clone(&source);
+        let (at_read, ready) = std::sync::mpsc::channel();
+        let (release_read, released) = std::sync::mpsc::channel();
+        let reader = thread::spawn(move || {
+            let event = read_owned_busy_event_with(|| true, || {
+                at_read.send(()).unwrap();
+                released.recv_timeout(Duration::from_secs(2)).unwrap();
+                Ok(old_source.lock().unwrap().pop_front().unwrap())
+            }).unwrap().unwrap();
+            assert_eq!(event, Event::FocusLost);
+        });
+        ready.recv_timeout(Duration::from_secs(2)).unwrap();
+        let slot = std::sync::Arc::new(Mutex::new(Some(reader)));
+        let fold_slot = std::sync::Arc::clone(&slot);
+        let running = std::sync::Arc::new(AtomicBool::new(true));
+        let fold_running = std::sync::Arc::clone(&running);
+        let (fold_stopping, stopping) = std::sync::mpsc::channel();
+        let fold = thread::spawn(move || {
+            let mut reader = fold_slot.lock().unwrap();
+            fold_running.store(false, Ordering::SeqCst);
+            fold_stopping.send(()).unwrap();
+            join_reader(&mut reader, Duration::from_secs(2))
+        });
+        stopping.recv_timeout(Duration::from_secs(2)).unwrap();
+        let modal_slot = std::sync::Arc::clone(&slot);
+        let modal_source = std::sync::Arc::clone(&source);
+        let (joining, join_started) = std::sync::mpsc::channel();
+        let (consumed, modal_event) = std::sync::mpsc::channel();
+        let modal = thread::spawn(move || {
+            let mut resume_pending = false;
+            join_before_modal_with(running.load(Ordering::SeqCst), &mut resume_pending, || {
+                joining.send(()).unwrap();
+                let mut reader = modal_slot.lock().unwrap();
+                join_reader(&mut reader, Duration::from_secs(2)).map(|_| ())
+            }).unwrap();
+            assert!(!resume_pending);
+            consumed.send(modal_source.lock().unwrap().pop_front().unwrap()).unwrap();
+        });
+        join_started.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(modal_event.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+        assert_eq!(source.lock().unwrap().len(), 2);
+        release_read.send(()).unwrap();
+        assert_eq!(fold.join().unwrap(), Ok(true));
+        assert_eq!(modal_event.recv_timeout(Duration::from_secs(2)).unwrap(), Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty())));
+        modal.join().unwrap();
+        assert!(slot.lock().unwrap().is_none());
+        assert!(source.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn modal_join_barrier_preserves_resume_intent_and_refuses_failed_handoffs() {
+        for was_running in [false, true] {
+            for already_pending in [false, true] {
+                let calls = std::cell::Cell::new(0);
+                let mut pending = already_pending;
+                assert_eq!(join_before_modal_with(was_running, &mut pending, || { calls.set(calls.get()+1); Ok(()) }), Ok(()));
+                assert_eq!(calls.get(),1);
+                assert_eq!(pending, already_pending || was_running);
+                let mut pending = already_pending;
+                assert_eq!(join_before_modal_with(was_running, &mut pending, || Err(HandoffError::TimedOut)), Err(HandoffError::TimedOut));
+                assert_eq!(pending, already_pending);
+            }
+        }
+    }
+
+    #[test]
+    fn busy_focus_loss_and_ssh_markers_decline_without_reading_or_queueing() {
+        let (mut keyboard, queue) = keyboard();
+        keyboard.mouse_capture_active = true;
+        keyboard.input.set_text("kept busy draft");
+        let focus = super::super::right_click::ApplicationFocus::new();
+        focus.observe(&Event::FocusLost);
+        let mut candidate = right_click_policy();
+        candidate.application_focused = focus.active();
+        assert_eq!(keyboard.owned_mouse_event_with(right_click_event(),candidate,||panic!("unfocused busy clipboard read")),Some(right_click_event()));
+        for marker in ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"] {
+            let mut candidate = right_click_policy();
+            candidate.remote = super::super::right_click::remote_environment_with(|name| (name == marker).then(|| std::ffi::OsString::from("remote")));
+            assert_eq!(keyboard.owned_mouse_event_with(right_click_event(),candidate,||panic!("SSH busy clipboard read")),Some(right_click_event()));
+        }
+        assert_eq!(keyboard.input.text(),"kept busy draft");
+        assert!(!keyboard.right_click_selection_cleanup);
+        assert!(queue.is_empty());
+        focus.observe(&Event::FocusGained);
+        candidate.application_focused = focus.active();
+        assert!(matches!(keyboard.owned_mouse_event_with(right_click_event(),candidate,||Some("editable".into())),Some(Event::Paste(_))));
+    }
+
+    #[test]
+    fn busy_owned_right_click_is_editable_until_a_distinct_physical_enter_and_cleans_fold_selection() {
+        let (mut keyboard, queue) = keyboard();
+        keyboard.mouse_capture_active = true;
+        let reads = std::cell::Cell::new(0);
+        let event = keyboard.owned_mouse_event_with(right_click_event(),right_click_policy(),|| { reads.set(reads.get()+1);Some("甲\r\n乙\n".into()) }).unwrap();
+        assert_eq!(reads.get(),1);
+        keyboard.pump_event(event,true).unwrap();
+        assert_eq!(keyboard.input.text(),"甲\n乙\n");
+        assert!(queue.is_empty());
+        keyboard.pump_event(press(KeyCode::Char('改')),true).unwrap();
+        assert!(queue.is_empty());
+        let expected = keyboard.input.text();
+        keyboard.pump_event(press(KeyCode::Enter),true).unwrap();
+        assert_eq!(queued_texts(&queue),[expected]);
+        let mut state = fixture_state();
+        state.selection.is_dragging = true;
+        state.mouse_clicks.count = 2;
+        apply_fold(&mut state,keyboard.into_fold());
+        assert!(!state.selection.is_dragging);
+        assert_eq!(state.mouse_clicks.count,0);
+        assert_eq!(reads.get(),1);
+    }
+
+    #[test]
+    fn busy_no_text_keeps_draft_and_never_enqueues() {
+        for payload in [None,Some(String::new())] {
+            let (mut keyboard, queue) = keyboard();
+            keyboard.mouse_capture_active = true;
+            keyboard.input.set_text("kept");
+            keyboard.status = Some("kept status".into());
+            assert!(keyboard.owned_mouse_event_with(right_click_event(),right_click_policy(),||payload).is_none());
+            assert_eq!(keyboard.input.text(),"kept");
+            assert_eq!(keyboard.status.as_deref(),Some("kept status"));
+            assert!(keyboard.right_click_selection_cleanup);
+            assert!(queue.is_empty());
+        }
+    }
+
+    #[test]
+    fn busy_stop_or_modal_after_read_cannot_read_or_cache_clipboard_for_the_next_owner() {
+        let (mut keyboard, queue) = keyboard();
+        keyboard.mouse_capture_active = true;
+        for stopped in [false,true] {
+            let mut policy = right_click_policy();
+            policy.owner_active = !stopped;
+            policy.modal_active = !stopped;
+            let owned = right_click_event();
+            assert_eq!(keyboard.owned_mouse_event_with(owned.clone(),policy,||panic!("handoff read clipboard")),Some(owned));
+        }
+        assert!(!keyboard.right_click_selection_cleanup);
+        assert!(keyboard.input.is_empty());
+        assert!(queue.is_empty());
+        for (running,depth) in [(false,0),(false,1),(true,1),(true,2)] {
+            assert!(!reader_owns_next_event(running,depth));
+        }
+        assert!(reader_owns_next_event(true,0));
+    }
+
+    #[test]
+    fn busy_modal_lease_after_poll_leaves_prefetched_event_in_its_source() {
+        let mut source = std::collections::VecDeque::from([right_click_event(),press(KeyCode::Enter)]);
+        let original = source.clone();
+        let observed = read_owned_busy_event_with(||reader_owns_next_event(true,1),||Ok(source.pop_front().unwrap())).unwrap();
+        assert_eq!(observed,None);
+        assert_eq!(source,original);
+        let (mut keyboard,queue) = keyboard();
+        keyboard.mouse_capture_active = true;
+        let modal_depth = std::cell::Cell::new(0);
+        let owned = read_owned_busy_event_with(||reader_owns_next_event(true,modal_depth.get()),|| {
+            let event = source.pop_front().unwrap();
+            modal_depth.set(1);
+            Ok(event)
+        }).unwrap().unwrap();
+        let mut policy = right_click_policy();
+        policy.modal_active = modal_depth.get() != 0;
+        let event = keyboard.owned_mouse_event_with(owned,policy,||panic!("post-read modal lease must forbid clipboard read")).unwrap();
+        assert!(keyboard.pump_event(event,true).is_none());
+        assert_eq!(source.pop_front(),Some(press(KeyCode::Enter)));
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn busy_modal_waits_for_the_owned_clipboard_read_to_finish_before_input_handoff() {
+        let (read_started, started) = std::sync::mpsc::channel();
+        let (release_read, released) = std::sync::mpsc::channel();
+        let (draft_sent, draft_received) = std::sync::mpsc::channel();
+        let handle = thread::spawn(move || {
+            let (mut keyboard,queue) = keyboard();
+            keyboard.mouse_capture_active = true;
+            let mut source = std::collections::VecDeque::from([right_click_event(),press(KeyCode::Enter)]);
+            let owned = read_owned_busy_event_with(||reader_owns_next_event(true,0),||Ok(source.pop_front().unwrap())).unwrap().unwrap();
+            let event = keyboard.owned_mouse_event_with(owned,right_click_policy(),|| {
+                read_started.send(()).unwrap();
+                released.recv_timeout(Duration::from_secs(2)).unwrap();
+                Some("owned composer draft\n尾".into())
+            }).unwrap();
+            keyboard.pump_event(event,true).unwrap();
+            assert!(queue.is_empty());
+            assert_eq!(source.pop_front(),Some(press(KeyCode::Enter)));
+            draft_sent.send(keyboard.input.text()).unwrap();
+        });
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        let mut reader = Some(handle);
+        assert_eq!(join_reader(&mut reader,Duration::ZERO),Err(HandoffError::TimedOut));
+        assert!(reader.is_some());
+        let modal_input: std::collections::VecDeque<Event> = std::collections::VecDeque::new();
+        release_read.send(()).unwrap();
+        assert_eq!(join_reader(&mut reader,Duration::from_secs(2)),Ok(true));
+        assert_eq!(draft_received.recv_timeout(Duration::from_secs(2)).unwrap(),"owned composer draft\n尾");
+        assert!(modal_input.is_empty());
+    }
+
+    #[test]
+    fn clipboard_failure_notice_preserves_busy_draft_and_survives_the_idle_fold() {
+        const NOTICE: &str = "Clipboard read failed; input kept in draft, not sent.";
+        let (mut kb, queue) = keyboard();
+        assert_eq!(
+            kb.pump_event_with_notice(Event::Paste("abc\n".into()), true, Some(NOTICE)),
+            Some(BusyKeyAction::Redraw)
+        );
+        assert_eq!(kb.input.text(), "abc\n");
+        assert!(queued_texts(&queue).is_empty());
+        assert_eq!(kb.status.as_deref(), Some(NOTICE));
+        assert!(
+            kb.draft_snapshot()
+                .rows(80)
+                .iter()
+                .any(|row| row.contains(NOTICE))
+        );
+        let mut state = InteractiveState::with_history(
+            super::super::HistoryStore::in_memory("clipboard-retry-busy", None),
+            (80, 30),
+        );
+        apply_fold(&mut state, kb.into_fold());
+        assert_eq!(state.input.text(), "abc\n");
+        assert_eq!(state.status.as_deref(), Some(NOTICE));
+        let now = Instant::now();
+        assert_eq!(
+            state.apply(InputEvent::Char('!'), now),
+            super::super::InteractiveOutcome::Redraw
+        );
+        assert_eq!(
+            state.apply(InputEvent::Submit, now),
+            super::super::InteractiveOutcome::Submit("abc\n!".into())
+        );
+        assert!(queued_texts(&queue).is_empty());
+    }
+
+    #[test]
+    fn busy_multiline_notice_keeps_two_text_rows_and_survives_navigation() {
+        const NOTICE: &str = "Input kept in draft. Press Enter to send.";
+        let (mut kb, queue) = keyboard();
+        kb.handle(InputEvent::ToggleMultiline, true);
+        kb.pump_event_with_notice(
+            Event::Paste("alpha  甲?\nbeta  乙".into()),
+            true,
+            Some(NOTICE),
+        );
+        let (rows, caret) = kb.draft_snapshot().layout_with_budget(74, 12);
+        assert_eq!(
+            rows,
+            [multiline::HINT, NOTICE, "❯\u{a0}alpha  甲?", "  beta  乙",]
+        );
+        assert_eq!(caret, Some((10, 3)));
+        kb.handle(InputEvent::Submit, true);
+        kb.handle(InputEvent::Paste("busy-tail\nidle-tail".into()), true);
+        let (expanded, caret) = kb.draft_snapshot().layout_with_budget(74, 12);
+        assert_eq!(
+            expanded,
+            [
+                multiline::HINT,
+                "❯\u{a0}alpha  甲?",
+                "  beta  乙",
+                "  busy-tail",
+                "  idle-tail",
+            ]
+        );
+        assert_eq!(caret, Some((11, 4)));
+        kb.status = Some(NOTICE.into());
+        for event in [
+            InputEvent::Tick,
+            InputEvent::Resize(74, 30),
+            InputEvent::Left,
+            InputEvent::Right,
+        ] {
+            kb.handle(event, true);
+            assert_eq!(kb.status.as_deref(), Some(NOTICE));
+        }
+        assert!(queue.is_empty());
+        kb.handle(InputEvent::Backspace, true);
+        assert_eq!(kb.status, None);
+        assert_eq!(kb.input.text(), "alpha  甲?\nbeta  乙\nbusy-tail\nidle-tai");
+    }
+
+    #[test]
+    fn queued_host_turn_seed_and_fold_preserve_the_unsent_draft_caret_mode_and_notice() {
+        const NOTICE: &str = "Input kept in draft. Press Enter to send.";
+        let mut state = InteractiveState::with_history(
+            HistoryStore::in_memory("queued-host-seed", None),
+            (74, 30),
+        );
+        state.apply(InputEvent::ToggleMultiline, std::time::Instant::now());
+        state.input.set_text("alpha  甲?\nbeta  乙");
+        state.input.set_offset(2);
+        state.status = Some(NOTICE.into());
+        let (mut keyboard, queue) = keyboard();
+        keyboard.seed_draft(
+            state.input.clone(),
+            state.multiline.clone(),
+            state.status.clone(),
+            state.pasted_contents.clone(),
+        );
+        state.input.clear();
+        state.multiline = multiline::DraftMode::default();
+        state.status = None;
+        keyboard.handle(InputEvent::Left, true);
+        assert_eq!(keyboard.status.as_deref(), Some(NOTICE));
+        keyboard.handle(InputEvent::Char('!'), true);
+        apply_fold(&mut state, keyboard.into_fold());
+        assert_eq!(state.input.text(), "a!lpha  甲?\nbeta  乙");
+        assert_eq!(state.input.offset(), 2);
+        assert!(state.multiline.active());
+        assert_eq!(state.status, None);
+        assert!(queue.is_empty());
+        assert_eq!(state.history.entries().len(), 0);
+    }
+
+    #[test]
+    fn busy_literal_slash_remains_a_model_prompt_after_finishing_multiline_editing() {
+        let (mut keyboard, queue) = keyboard();
+        keyboard.handle(InputEvent::ToggleMultiline, true);
+        keyboard.handle(InputEvent::Paste("/status".into()), true);
+        keyboard.handle(InputEvent::Cancel, true);
+        keyboard.handle(InputEvent::Submit, true);
+        assert!(queue.take_host_command().is_none());
+        let queued = queue.take_turn_end();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].command.value.extract_text(), "/status");
+        assert_eq!(queued[0].command.skip_slash_commands, Some(true));
+    }
+
+    #[test]
+    fn seeded_busy_text_and_image_chips_reach_the_queue_wire_and_history_once() {
+        let mut state = fixture_state();
+        let display = "inspect [Pasted text #1] [Image #2]";
+        state.input.set_text(display);
+        state.pasted_contents.insert(
+            "1".into(),
+            serde_json::json!({
+                "id": 1, "type": "text", "content": "first\n第二😀"
+            }),
+        );
+        let image = serde_json::json!({
+            "id": 2, "type": "image", "content": "AAAA", "mediaType": "image/png",
+            "filename": "seed.png", "dimensions": {"width": 2, "height": 3}
+        });
+        state.pasted_contents.insert("2".into(), image.clone());
+        state.pasted_contents.insert(
+            "3".into(),
+            serde_json::json!({
+                "id": 3, "type": "image", "content": "DELETED"
+            }),
+        );
+        let original = state.pasted_contents.clone();
+        let (mut keyboard, queue) = keyboard();
+        keyboard.seed_draft(
+            state.input.clone(),
+            state.multiline.clone(),
+            None,
+            original.clone(),
+        );
+        state.input.clear();
+        state.pasted_contents.clear();
+        assert_eq!(
+            keyboard.handle(InputEvent::Submit, true),
+            BusyKeyAction::Queued("inspect first\n第二😀 [Image #2]".into())
+        );
+        let commands = queue.snapshot();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].pasted_contents, vec![image]);
+        assert_eq!(commands[0].skip_slash_commands, Some(true));
+        let blocks = crate::attachments::queued_command_blocks(&commands);
+        assert!(blocks.iter().any(|block| matches!(block, crate::api::ContentBlock::Image(url) if url == "data:image/png;base64,AAAA")));
+        assert!(!format!("{blocks:?}").contains("DELETED"));
+        apply_fold(&mut state, keyboard.into_fold());
+        assert!(state.input.is_empty());
+        assert!(state.pasted_contents.is_empty());
+        assert_eq!(state.history.entries().len(), 1);
+        assert_eq!(state.history.entries()[0].display, display);
+        assert_eq!(state.history.entries()[0].pasted_contents, original);
+    }
+
+    #[test]
+    fn seeded_busy_rejected_and_unsent_drafts_keep_paste_maps_and_caret() {
+        for reject in [false, true] {
+            let mut state = fixture_state();
+            state.input.set_text("[Pasted text #8] [Image #9]");
+            state.input.set_offset(3);
+            state.pasted_contents.insert(
+                "8".into(),
+                serde_json::json!({
+                    "id": 8, "type": "text", "content": "unsubmitted source"
+                }),
+            );
+            state.pasted_contents.insert(
+                "9".into(),
+                serde_json::json!({
+                    "id": 9, "type": "image", "content": "BBBB", "sourcePath": "seed.png"
+                }),
+            );
+            let original = state.input_snapshot();
+            let (mut keyboard, queue) = keyboard();
+            keyboard.seed_draft(
+                state.input.clone(),
+                state.multiline.clone(),
+                None,
+                state.pasted_contents.clone(),
+            );
+            state.input.clear();
+            state.pasted_contents.clear();
+            if reject {
+                for index in 0..crate::command_queue::MAX_PENDING_TURN_COMMANDS {
+                    queue.enqueue_user_prompt(&format!("pending-{index}"));
+                }
+                assert_eq!(
+                    keyboard.handle(InputEvent::Submit, true),
+                    BusyKeyAction::Redraw
+                );
+                assert!(
+                    keyboard
+                        .status
+                        .as_deref()
+                        .unwrap()
+                        .starts_with("queue full")
+                );
+            }
+            apply_fold(&mut state, keyboard.into_fold());
+            assert_eq!(state.input_snapshot(), original);
+            assert_eq!(state.next_paste_id, 10);
+            assert!(state.history.entries().is_empty());
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn busy_multiline_notice_frame_respects_narrow_and_short_terminal_geometry(
+            width in 1u16..=80,
+            height in 0usize..=12,
+            first in proptest::sample::select(vec!["alpha 甲?", "a", "甲", "e\u{301}", "😀"]),
+            second in proptest::sample::select(vec!["beta 乙", "b", "乙", "e\u{301}", "😀"]),
+        ) {
+            let (mut kb, queue) = keyboard();
+            kb.handle(InputEvent::ToggleMultiline, true);
+            let text = format!("{first}\n{second}");
+            kb.pump_event_with_notice(
+                Event::Paste(text.clone()),
+                true,
+                Some("Input kept in draft. Press Enter to send."),
+            );
+            let (rows, caret) = kb.draft_snapshot().layout_with_budget(width, height.saturating_sub(1));
+            let mut band = super::super::LiveBand::with_rows(width, height.saturating_sub(1));
+            band.set_editor(&mut Vec::new(), rows, true, caret).unwrap();
+            let painted = band.block_parts();
+            proptest::prop_assert!(painted.rows.len() <= height.saturating_sub(1));
+            proptest::prop_assert!(painted.rows.iter().all(|row| row.width() <= usize::from(width)));
+            if height > 1 {
+                let (column, row) = painted.caret.expect("the draft tail keeps its caret");
+                proptest::prop_assert!(column < width);
+                proptest::prop_assert!(row < painted.rows.len());
+            } else {
+                proptest::prop_assert!(painted.rows.is_empty());
+                proptest::prop_assert!(painted.caret.is_none());
+            }
+            proptest::prop_assert_eq!(kb.input.text(), text);
+            proptest::prop_assert!(queue.is_empty());
+        }
+    }
+
+    #[test]
+    fn clipboard_failure_notice_still_allows_a_distinct_busy_enter_to_queue_once() {
+        let (mut kb, queue) = keyboard();
+        kb.pump_event_with_notice(
+            Event::Paste("abc\n".into()),
+            true,
+            Some("Clipboard read failed; input kept in draft, not sent."),
+        );
+        kb.pump_event(press(KeyCode::Char('!')), true);
+        assert!(queued_texts(&queue).is_empty());
+        assert_eq!(
+            kb.pump_event(press(KeyCode::Enter), true),
+            Some(BusyKeyAction::Queued("abc\n!".into()))
+        );
+        assert_eq!(queued_texts(&queue), ["abc\n!"]);
     }
 
     /// A drive over recorded events - the same seam

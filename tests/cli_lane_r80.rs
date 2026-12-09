@@ -46,18 +46,45 @@ use std::process::Command;
 /// developer's exported `CODENESS_MODEL` cannot mask a parse-layer difference.
 /// The parsed-value tests below never reach provider resolution, but several
 /// also spawn the real binary, and those runs must not depend on the host env.
-fn binary() -> Command {
+fn binary(scratch: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_codeness"));
-    for name in [
-        "CODENESS_MODEL",
-        "ANTHROPIC_MODEL",
-        "ANTHROPIC_BASE_URL",
-        "ANTHROPIC_API_KEY",
-        "DOGE_API_KEY",
-        "CODENESS_CONFIG_DIR",
-    ] {
-        command.env_remove(name);
+    for (name, _) in std::env::vars_os() {
+        let normalized = name.to_string_lossy().to_ascii_uppercase();
+        if [
+            "CODENESS_",
+            "CLAUDEX_",
+            "CLAUDE_",
+            "ANTHROPIC_",
+            "OPENAI_",
+            "DOGE_",
+            "BEDROCK_",
+            "VERTEX_",
+            "AZURE_OPENAI_",
+            "GOOGLE_",
+            "GEMINI_",
+        ]
+        .iter()
+        .any(|prefix| normalized.starts_with(prefix))
+            || matches!(normalized.as_str(), "MAX_THINKING_TOKENS" | "NODE_ENV")
+        {
+            command.env_remove(name);
+        }
     }
+    let home = scratch.join("home");
+    fs::create_dir_all(&home).expect("isolated CLI home");
+    command
+        .env("CODENESS_CONFIG_DIR", scratch.join("config"))
+        .env("CLAUDE_CONFIG_DIR", scratch.join("legacy-config"))
+        .env("CLAUDEX_CONFIG_DIR", scratch.join("claudex-config"))
+        .env("DOGE_CONFIG_DIR", scratch.join("doge-config"))
+        .env("USERPROFILE", &home)
+        .env("HOME", &home)
+        // Even a credential-gate regression must stay on a dead local endpoint.
+        .env("CODENESS_BASE_URL", "http://127.0.0.1:1")
+        .env("ANTHROPIC_BASE_URL", "http://127.0.0.1:1")
+        .env("OPENAI_BASE_URL", "http://127.0.0.1:1")
+        .env("API_TIMEOUT_MS", "1000")
+        .args(["--setting-sources", "user"]);
     command
 }
 
@@ -86,7 +113,7 @@ fn run(argv: &[&str]) -> (Option<i32>, String, String) {
     let _ = fs::remove_dir_all(&scratch);
     fs::create_dir_all(&scratch).expect("scratch cwd under target/");
 
-    let output = binary()
+    let output = binary(&scratch)
         .args(argv)
         .current_dir(&scratch)
         .output()
@@ -271,7 +298,9 @@ fn valued_legacy_flags_require_exactly_one_value() {
             "`{argv:?}` is not declared at all: {stderr}"
         );
         assert!(
-            stderr.contains("a value is required") || stderr.contains("requires a value"),
+            stderr.contains("argument missing")
+                && stderr.contains(if argv[0] == "-n" { "--name" } else { argv[0] })
+                && !stderr.contains("Usage:"),
             "`{argv:?}` lost the missing-value rejection: {stderr}\n{stdout}"
         );
     }
@@ -415,14 +444,13 @@ fn an_unquoted_multi_word_prompt_is_rejected_by_legacy_and_by_this_cli_alike() {
         );
     }
 
-    // The half that DID differ: clap's message and its usage block. Legacy prints
-    // `error: too many arguments. Expected 1 argument but got 2.` and no usage;
-    // clap prints `unexpected value … no more were expected` plus `Usage:`.
-    // Reported as a residual divergence, so pin the shapes rather than pretend.
+    // The production parser now renders the measured commander diagnostic too.
+    // Pin the argument count and the absence of clap's Usage/help trailer.
     let (_, _, stderr) = run(&["-p", "say", "hi"]);
-    assert!(
-        stderr.contains("say") || stderr.contains("unexpected value"),
-        "the rejection must name what was rejected: {stderr}"
+    assert_eq!(
+        stderr.trim(),
+        "error: too many arguments. Expected 1 argument but got 2.",
+        "the rejection must match the measured legacy argument-count diagnostic"
     );
 }
 

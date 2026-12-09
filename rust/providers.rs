@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use super::{
-    ContentBlock, Message, ProviderTurn, RichEvent, RichMessage, RichOptions, SseFrame,
+    ContentBlock, InvalidProviderToolArguments, Message, ProviderTurn, RichEvent, RichMessage, RichOptions, SseFrame,
     SseFrameAction, TurnStatus, provider_sse_error, update_usage,
 };
 use crate::{
@@ -599,7 +599,11 @@ fn chat_messages(message: &RichMessage) -> Result<Vec<Value>> {
 fn response_items(message: &RichMessage) -> Result<Vec<Value>> {
     let mut content = Vec::new();
     let mut items = Vec::new();
+    let ordered_native = message.content.iter().any(|block| matches!(block, ContentBlock::ResponsesReasoning(_)));
     for block in &message.content {
+        if ordered_native && !matches!(block, ContentBlock::Text(_) | ContentBlock::Image(_)) && !content.is_empty() {
+            items.push(json!({"type":"message","role":message.role,"content":std::mem::take(&mut content)}));
+        }
         match block {
             ContentBlock::Text(text) => content.push(json!({"type":if message.role == "assistant" {"output_text"} else {"input_text"},"text":text})),
             ContentBlock::Image(url) if message.role == "user" => { image_source(url)?; content.push(json!({"type":"input_image","image_url":url})); },
@@ -610,6 +614,7 @@ fn response_items(message: &RichMessage) -> Result<Vec<Value>> {
             ContentBlock::ToolUse(call) if message.role == "assistant" => items.push(json!({"type":"function_call","call_id":call.id,"name":call.name,"arguments":tool_arguments_text(&call.input)})),
             ContentBlock::ToolResult(result) if message.role == "user" => items.push(json!({"type":"function_call_output","call_id":result.id,"output":responses_tool_result(result)})),
             ContentBlock::ToolReferences { id, names } if message.role == "user" => items.push(json!({"type":"function_call_output","call_id":id,"output":reference_json_text(names)?})),
+            ContentBlock::ResponsesReasoning(item) if message.role == "assistant" => items.push(item.replay_value()?),
             // Legacy keeps only the assistant's `text` and `tool_use` blocks
             // (`src/services/api/openaiResponsesCompat.ts:206-229`).
             ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } if message.role == "assistant" => {}
@@ -627,7 +632,7 @@ fn response_items(message: &RichMessage) -> Result<Vec<Value>> {
         // key). Found by the golden comparison in
         // `rust/computer_use/golden.rs:205`, not by reading.
         let message_item = json!({"type":"message","role":message.role,"content":content});
-        if message.role == "user" {
+        if message.role == "user" || ordered_native {
             // Responses function_call_output items must follow their
             // function_call before a subsequent user message. Preserve any
             // accompanying user text/images after those results.
@@ -1019,13 +1024,70 @@ fn is_javascript_whitespace(character: char) -> bool {
     ) || ('\u{2000}'..='\u{200A}').contains(&character)
 }
 
+fn tool_arguments(raw: &str) -> Result<Value> {
+    let arguments: Value = serde_json::from_str(raw)
+        .map_err(|error| InvalidProviderToolArguments::invalid_json(&error))?;
+    require_tool_object(&arguments)?;
+    Ok(arguments)
+}
+
+fn require_tool_object(arguments: &Value) -> Result<()> {
+    if !arguments.is_object() {
+        return Err(InvalidProviderToolArguments::expected_object().into());
+    }
+    Ok(())
+}
+
+fn tool_identity_field(field: &Value) -> Result<&str> {
+    field.as_str().filter(|text| !text.trim().is_empty())
+        .ok_or_else(|| InvalidProviderToolArguments::invalid_identity().into())
+}
+
+fn require_tool_identity(id: &str, name: &str) -> Result<()> {
+    if id.trim().is_empty() || name.trim().is_empty() {
+        return Err(InvalidProviderToolArguments::invalid_identity().into());
+    }
+    Ok(())
+}
+
+fn validate_responses_tool_identities(output: &[Value]) -> Result<()> {
+    let mut ids = std::collections::BTreeSet::new();
+    for item in output.iter().filter(|item| item["type"] == "function_call") {
+        let id = tool_identity_field(&item["call_id"])?;
+        tool_identity_field(&item["name"])?;
+        // A tool name can recur: two independent Read calls are legitimate.
+        // Only invocation ids must be unique within an assistant turn.
+        if !ids.insert(id) {
+            return Err(InvalidProviderToolArguments::invalid_identity().into());
+        }
+    }
+    Ok(())
+}
+
+fn validate_cut_tool_arguments(raw: &str) -> Result<()> {
+    match tool_arguments(raw) {
+        Ok(_) => Ok(()),
+        Err(error) if error.downcast_ref::<InvalidProviderToolArguments>()
+            .is_some_and(InvalidProviderToolArguments::is_incomplete_json) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn gemini_tool_arguments(call: &Value) -> Result<Value> {
+    // Gemini's args field is optional for a zero-argument function. An
+    // explicitly supplied non-object is malformed, not an omitted field.
+    let Some(arguments) = call.get("args") else {
+        return Ok(json!({}));
+    };
+    require_tool_object(arguments)?;
+    Ok(arguments.clone())
+}
+
 fn push_call(turn: &mut ProviderTurn, id: &str, name: &str, arguments: &Value) -> Result<()> {
-    if id.is_empty()
-        || name.is_empty()
-        || !arguments.is_object()
-        || turn.tool_calls.iter().any(|c| c.id == id)
-    {
-        bail!("invalid or duplicate provider tool call");
+    require_tool_object(arguments)?;
+    require_tool_identity(id, name)?;
+    if turn.tool_calls.iter().any(|c| c.id == id) {
+        return Err(InvalidProviderToolArguments::invalid_identity().into());
     }
     let call = ToolCall {
         id: id.into(),
@@ -1041,7 +1103,8 @@ fn chat_call_field<'a>(field: &'a Value, output_cut: bool, label: &str) -> Resul
     match field {
         Value::String(raw) => Ok(raw),
         Value::Null if output_cut => Ok(""),
-        _ => bail!("missing or invalid Chat tool {label}"),
+        _ if label == "arguments" => Err(InvalidProviderToolArguments::invalid_field().into()),
+        _ => Err(InvalidProviderToolArguments::invalid_identity().into()),
     }
 }
 
@@ -1049,7 +1112,8 @@ fn chat_delta_string<'a>(field: &'a Value, label: &str) -> Result<Option<&'a str
     match field {
         Value::Null => Ok(None),
         Value::String(text) => Ok(Some(text)),
-        _ => bail!("invalid Chat tool {label} delta: expected a string"),
+        _ if label == "arguments" => Err(InvalidProviderToolArguments::invalid_field().into()),
+        _ => Err(InvalidProviderToolArguments::invalid_identity().into()),
     }
 }
 
@@ -1075,25 +1139,34 @@ fn chat_tool_batch<'a>(
 ) -> Result<Option<Vec<(usize, ToolCall)>>> {
     let mut calls = Vec::new();
     let mut ids = std::collections::BTreeSet::new();
-    for part in parts {
-        let (index, id, name, raw) = part?;
-        if id.is_empty() || name.is_empty() {
-            if output_cut {
-                return Ok(None);
-            }
-            bail!("missing Chat tool id or name");
+    let mut truncated = false;
+    // Validate every member even when an earlier one was cut off. Otherwise
+    // a malformed identity or non-EOF JSON sibling would disappear as a cut.
+    let parts: Vec<_> = parts.collect::<Result<_>>()?;
+    for (index, id, name, raw) in parts {
+        if (!id.is_empty() && id.trim().is_empty()) || (!name.is_empty() && name.trim().is_empty()) {
+            return Err(InvalidProviderToolArguments::invalid_identity().into());
         }
-        if !ids.insert(id) {
-            bail!("invalid or duplicate provider tool call");
+        let partial_identity = id.is_empty() || name.is_empty();
+        if partial_identity {
+            if output_cut {
+                truncated = true;
+            } else {
+                return Err(InvalidProviderToolArguments::invalid_identity().into());
+            }
+        } else if !ids.insert(id) {
+            return Err(InvalidProviderToolArguments::invalid_identity().into());
         }
         let args: Value = match serde_json::from_str(raw) {
             Ok(args) => args,
-            Err(err) if output_cut && err.is_eof() => return Ok(None),
-            Err(err) => return Err(err).context("invalid Chat tool arguments"),
+            Err(err) if output_cut && err.is_eof() => {
+                truncated = true;
+                continue;
+            }
+            Err(err) => return Err(InvalidProviderToolArguments::invalid_json(&err).into()),
         };
-        if !args.is_object() {
-            bail!("invalid or duplicate provider tool call");
-        }
+        require_tool_object(&args)?;
+        if partial_identity { continue; }
         calls.push((
             index,
             ToolCall {
@@ -1103,7 +1176,7 @@ fn chat_tool_batch<'a>(
             },
         ));
     }
-    Ok(Some(calls))
+    Ok((!truncated).then_some(calls))
 }
 
 const EFFORT_BETA: &str = "effort-2025-11-24";
@@ -1339,7 +1412,13 @@ fn applied_effort<'a>(
     effort: &'a str,
     gates: &ThinkingGates,
 ) -> &'a str {
-    if effort == "max" && !supports_max_effort(model, kind, gates) {
+    if effort == "xhigh" && kind.is_anthropic_messages() {
+        if supports_max_effort(model, kind, gates) {
+            "max"
+        } else {
+            "high"
+        }
+    } else if effort == "max" && !supports_max_effort(model, kind, gates) {
         "high"
     } else {
         effort
@@ -1698,6 +1777,7 @@ impl ChatThinking {
             Some("low") => Some("low"),
             Some("medium") => Some("medium"),
             Some("high") => Some("high"),
+            Some("xhigh") => Some("xhigh"),
             Some("max") => Some("max"),
             Some(n) if n.parse::<i64>().is_ok() => Some("high"),
             _ => None,
@@ -2072,7 +2152,7 @@ fn anthropic_rich_body_with(
     let intent = thinking_intent(options, &gates)?;
     let mut system = Vec::new();
     let mut rest = Vec::new();
-    for m in messages {
+    for (index, m) in messages.iter().enumerate() {
         validate_role(&m.role)?;
         if m.content.is_empty() {
             bail!("rich message content cannot be empty");
@@ -2104,12 +2184,16 @@ fn anthropic_rich_body_with(
             } else {
                 bail!("system message requires text");
             }
-        } else if m.role == "assistant" && m.content.iter().all(is_thinking_block) {
+        } else if m.role == "assistant" && m.content.iter().all(is_thinking_block)
+            && !crate::query_helpers::is_anthropic_recovery_pair(m, messages.get(index + 1))
+        {
             // Legacy `filterOrphanedThinkingOnlyMessages`
             // (`src/utils/messages.ts:4996-5063`, run by normalizeMessagesForAPI
             // at `:2311`) drops a thinking-only assistant message unless a
             // same-`message.id` sibling carries other content. A RichMessage is
             // already the whole merged response, so it has no such sibling.
+            // A complete native-only response followed by our recovery meta
+            // user is a retained exchange, with its original response boundary.
             continue;
         } else {
             rest.push(json!({"role":m.role,"content":anthropic_blocks(m)?}));
@@ -2510,8 +2594,8 @@ impl ProviderAdapter for Anthropic {
                 )),
                 "tool_use" => push_call(
                     &mut turn,
-                    block["id"].as_str().context("missing tool id")?,
-                    block["name"].as_str().context("missing tool name")?,
+                    tool_identity_field(&block["id"])?,
+                    tool_identity_field(&block["name"])?,
                     &block["input"],
                 )?,
                 // Legacy keeps the response content as the API returned it
@@ -2716,7 +2800,7 @@ impl ProviderAdapter for Chat {
         if let Some(calls) = message["tool_calls"].as_array() {
             let parts = calls.iter().enumerate().map(|(i, call)| {
                 if !call.is_object() || call["type"] != "function" {
-                    bail!("unsupported Chat tool type");
+                    return Err(InvalidProviderToolArguments::invalid_identity().into());
                 }
                 Ok((
                     i,
@@ -2905,6 +2989,7 @@ impl ProviderAdapter for Responses {
             None if turn.status != TurnStatus::Completed => &[],
             None => bail!("missing Responses output"),
         };
+        validate_responses_tool_identities(output)?;
         if matches!(&turn.status, TurnStatus::Incomplete(reason) if reason == "max_output_tokens")
             && output.iter().any(|item| item["type"] == "function_call")
         {
@@ -2928,13 +3013,15 @@ impl ProviderAdapter for Responses {
                         }
                     }
                 }
-                "function_call" if turn.status == TurnStatus::TruncatedToolBatch => continue,
+                "function_call" if turn.status == TurnStatus::TruncatedToolBatch => {
+                    let raw = item["arguments"].as_str().ok_or_else(InvalidProviderToolArguments::invalid_field)?;
+                    validate_cut_tool_arguments(raw)?;
+                }
                 "function_call" => {
                     let raw = item["arguments"]
                         .as_str()
-                        .context("missing Responses arguments")?;
-                    let args: Value =
-                        serde_json::from_str(raw).context("invalid Responses arguments")?;
+                        .ok_or_else(InvalidProviderToolArguments::invalid_field)?;
+                    let args = tool_arguments(raw)?;
                     // Legacy's stop flag flips per *arguments delta*, not per
                     // call item (`openaiResponsesCompat.ts:500-511`), so an
                     // item that carries no argument text at all is not a
@@ -2943,33 +3030,19 @@ impl ProviderAdapter for Responses {
                     saw_tool_call |= !raw.is_empty();
                     push_call(
                         &mut turn,
-                        item["call_id"]
-                            .as_str()
-                            .context("missing Responses call_id")?,
-                        item["name"]
-                            .as_str()
-                            .context("missing Responses function name")?,
+                        tool_identity_field(&item["call_id"])?,
+                        tool_identity_field(&item["name"])?,
                         &args,
                     )?;
                 }
                 "reasoning" => {
-                    if let Some(parts) = item["summary"].as_array() {
-                        let thinking: String = parts
-                            .iter()
-                            .filter_map(|part| part["text"].as_str())
-                            .collect();
-                        if !thinking.is_empty() {
-                            turn.content.push(ContentBlock::Thinking {
-                                thinking,
-                                signature: String::new(),
-                            });
-                        }
-                    }
+                    turn.content.push(ContentBlock::ResponsesReasoning(super::ResponsesReasoningItem::received(item)?));
                 }
                 other => bail!("unsupported Responses output item: {other}"),
             }
         }
         turn.stop_reason = Some(responses_stop_reason(saw_tool_call).into());
+        super::responses_reasoning::validate_received_turn(&turn)?;
         Ok(turn)
     }
 }
@@ -3080,7 +3153,7 @@ fn gemini_thinking_budget(model: &str, effort: &str, output_cap: u32) -> Result<
         "none" => return Ok(None),
         "low" => 1024,
         "medium" => 4096,
-        "high" | "max" => 8192,
+        "high" | "xhigh" | "max" => 8192,
         level if level.parse::<i64>().is_ok() => 8192,
         other => bail!("unsupported Gemini reasoning_effort: {other}"),
     };
@@ -3478,14 +3551,8 @@ impl ProviderAdapter for Gemini {
                 }
                 if let Some(call) = part.get("functionCall") {
                     counter += 1;
-                    let name = call["name"]
-                        .as_str()
-                        .context("missing Gemini function name")?;
-                    let args = call
-                        .get("args")
-                        .filter(|value| value.is_object())
-                        .cloned()
-                        .unwrap_or_else(|| json!({}));
+                    let name = tool_identity_field(&call["name"])?;
+                    let args = gemini_tool_arguments(call)?;
                     push_call(&mut turn, &format!("toolu_gemini_{counter}"), name, &args)?;
                     continue;
                 }
@@ -3714,6 +3781,10 @@ pub struct RichStream {
     /// Responses sends the same part in delta, part-done, item-done and final
     /// response events. Each part owns one block across all of those frames.
     responses_parts: BTreeMap<(u64, ResponsesTextKind, u64), usize>,
+    responses_native: BTreeMap<u64, (usize, super::ResponsesReasoningItem)>,
+    responses_completed: BTreeMap<u64, Value>,
+    responses_identities: BTreeMap<u64, String>,
+    responses_kinds: BTreeMap<u64, String>,
     /// Next free content-block key. Chat and Responses have no block index of
     /// their own that can be trusted (Chat's `tool_calls[].index` restarts at
     /// 0, Responses reuses `output_index` for text and calls), so blocks are
@@ -3725,19 +3796,38 @@ pub struct RichStream {
     /// assembled by [`Self::finish`], and its caller skips these ids when it
     /// emits the completed turn so each call reaches the executor exactly once.
     streamed_tool_ids: std::collections::BTreeSet<String>,
+    /// An EOF-shaped argument error cannot be classified as truncation until
+    /// the terminal stop reason arrives. No subsequent call may dispatch past
+    /// this barrier while that decision is pending.
+    pending_tool_arguments: Option<InvalidProviderToolArguments>,
+    closed_anthropic_blocks: std::collections::BTreeSet<usize>,
+    early_tools: bool,
 }
 #[derive(Default)]
 struct PartialTool {
     id: String,
     name: String,
     args: String,
+    /// Anthropic opens a tool block with an object before streaming JSON.
+    /// Use it only when no argument delta arrived (including zero-arg calls).
+    initial_input: Option<Value>,
+    saw_argument_delta: bool,
 }
 
 impl PartialTool {
+    fn arguments(&self) -> Result<Value> {
+        if !self.saw_argument_delta {
+            if let Some(arguments) = &self.initial_input {
+                return Ok(arguments.clone());
+            }
+        }
+        tool_arguments(&self.args)
+    }
+
     fn merge_responses_arguments(&mut self, arguments: &str) -> Result<()> {
         let suffix = arguments
             .strip_prefix(&self.args)
-            .context("Responses tool arguments differ from streamed deltas")?;
+            .ok_or_else(InvalidProviderToolArguments::inconsistent_snapshot)?;
         self.args.push_str(suffix);
         Ok(())
     }
@@ -3789,6 +3879,27 @@ pub(crate) fn provider_error_envelope(value: &Value) -> String {
     )
 }
 
+fn validate_responses_completed_snapshot(previous: &Value, snapshot: &Value) -> Result<()> {
+    let previous = previous.as_object().ok_or_else(|| super::responses_reasoning::protocol_error("Responses completed output item is not an object"))?;
+    if !snapshot.is_object() || previous.iter().any(|(key, value)| snapshot.get(key) != Some(value)) {
+        return Err(super::responses_reasoning::protocol_error("Responses terminal output conflicts with a completed output item"));
+    }
+    Ok(())
+}
+
+fn validate_responses_terminal_manifest(completed: &BTreeMap<u64, Value>, response: &Value) -> Result<()> {
+    let Some(output) = response.get("output") else {
+        return Ok(());
+    };
+    let output = output.as_array().ok_or_else(|| super::responses_reasoning::protocol_error("Responses terminal output must be an array when present"))?;
+    for (ordinal, previous) in completed {
+        let snapshot = usize::try_from(*ordinal).ok().and_then(|ordinal| output.get(ordinal))
+            .ok_or_else(|| super::responses_reasoning::protocol_error("Responses terminal output omitted a completed output item"))?;
+        validate_responses_completed_snapshot(previous, snapshot)?;
+    }
+    Ok(())
+}
+
 impl RichStream {
     #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(format: ApiFormat) -> Self {
@@ -3810,11 +3921,26 @@ impl RichStream {
             tool_slots: Default::default(),
             text_slot: None,
             responses_parts: BTreeMap::new(),
+            responses_native: BTreeMap::new(),
+            responses_completed: BTreeMap::new(),
+            responses_identities: BTreeMap::new(),
+            responses_kinds: BTreeMap::new(),
             next_block_key: 0,
             saw_anthropic_stop: false,
             chat_finish: None,
             streamed_tool_ids: Default::default(),
+            pending_tool_arguments: None,
+            closed_anthropic_blocks: Default::default(),
+            early_tools: true,
         }
+    }
+
+    /// Blocking consumers return one authoritative turn and never execute the
+    /// per-block preview. Keeping this explicit permits whole-batch recovery
+    /// after an output cut when no tool could have started.
+    pub(crate) fn without_early_tools(mut self) -> Self {
+        self.early_tools = false;
+        self
     }
     /// Block key for a provider tool ordinal, allocating the next free content
     /// block on first sight and replaying it for every continuation frame.
@@ -3891,6 +4017,25 @@ impl RichStream {
         item: &Value,
         emit: &mut impl FnMut(RichEvent),
     ) -> Result<()> {
+        self.responses_item_kind(output_index, item["type"].as_str().context("missing Responses item type")?)?;
+        if item["type"] == "reasoning" {
+            let received = super::ResponsesReasoningItem::received(item)?;
+            if let Some(id) = received.id() {
+                if self.responses_identities.get(&output_index).is_some_and(|previous| previous != id) {
+                    bail!("Responses reasoning identity changed");
+                }
+                if self.responses_identities.iter().any(|(index, previous)| *index != output_index && previous == id) {
+                    bail!("duplicate Responses reasoning identity");
+                }
+                self.responses_identities.insert(output_index, id.to_owned());
+            }
+            if let Some((_, previous)) = self.responses_native.get_mut(&output_index) {
+                previous.merge_snapshot(&received)?;
+            } else {
+                let key = self.take_block_key();
+                self.responses_native.insert(output_index, (key, received));
+            }
+        }
         for field in ["summary", "content"] {
             let Some(parts) = item[field].as_array() else {
                 continue;
@@ -3921,22 +4066,22 @@ impl RichStream {
     }
 
     fn responses_tool_item_snapshot(&mut self, output_index: usize, item: &Value) -> Result<()> {
-        let id = item["call_id"]
-            .as_str()
-            .context("missing Responses call_id")?;
-        let name = item["name"]
-            .as_str()
-            .context("missing Responses function name")?;
+        self.responses_item_kind(output_index as u64, "function_call")?;
+        let id = tool_identity_field(&item["call_id"])?;
+        let name = tool_identity_field(&item["name"])?;
         let key = self.tool_key(output_index);
+        if self.tool_parts.iter().any(|(other, part)| *other != key && part.id == id) {
+            return Err(InvalidProviderToolArguments::invalid_identity().into());
+        }
         let part = self.tool_parts.entry(key).or_default();
         if (!part.id.is_empty() && part.id != id) || (!part.name.is_empty() && part.name != name) {
-            bail!("Responses tool call identity changed");
+            return Err(InvalidProviderToolArguments::invalid_identity().into());
         }
         part.id = id.to_owned();
         part.name = name.to_owned();
         if let Some(arguments) = item.get("arguments") {
             part.merge_responses_arguments(
-                arguments.as_str().context("invalid Responses arguments")?,
+                arguments.as_str().ok_or_else(InvalidProviderToolArguments::invalid_field)?,
             )?;
         }
         Ok(())
@@ -4007,6 +4152,61 @@ impl RichStream {
             emit,
         )
     }
+    fn responses_item_kind(&mut self, output_index: u64, kind: &str) -> Result<()> {
+        if !matches!(kind, "reasoning" | "message" | "function_call") {
+            bail!("unsupported Responses output item type");
+        }
+        if self.responses_kinds.get(&output_index).is_some_and(|previous| previous != kind) {
+            bail!("Responses output item type changed");
+        }
+        self.responses_kinds.insert(output_index, kind.to_owned());
+        Ok(())
+    }
+    fn responses_completed_item(&mut self, output_index: u64, item: &Value) -> Result<()> {
+        if let Some(previous) = self.responses_completed.get(&output_index) {
+            validate_responses_completed_snapshot(previous, item)?;
+        }
+        self.responses_completed.insert(output_index, item.clone());
+        Ok(())
+    }
+    fn responses_terminal_manifest(&self, response: &Value) -> Result<()> {
+        validate_responses_terminal_manifest(&self.responses_completed, response)?;
+        let Some(output) = response.get("output") else {
+            return Ok(());
+        };
+        let output = output.as_array().context("Responses terminal output must be an array when present")?;
+        validate_responses_tool_identities(output)?;
+        for (ordinal, key) in &self.tool_slots {
+            let item = output.get(*ordinal).filter(|item| item["type"] == "function_call")
+                .ok_or_else(|| super::responses_reasoning::protocol_error("Responses terminal output omitted a streamed tool call"))?;
+            if let Some(part) = self.tool_parts.get(key) {
+                if (!part.id.is_empty() && item["call_id"] != part.id)
+                    || (!part.name.is_empty() && item["name"] != part.name)
+                    || !item["arguments"].as_str().is_some_and(|arguments| arguments.starts_with(&part.args))
+                {
+                    return Err(super::responses_reasoning::protocol_error("Responses terminal output conflicts with a streamed tool call"));
+                }
+            }
+        }
+        for ((ordinal, kind, part_index), key) in &self.responses_parts {
+            if *kind != ResponsesTextKind::Answer {
+                continue;
+            }
+            let Some(text) = self.text_parts.get(key).filter(|text| !text.is_empty()) else {
+                continue;
+            };
+            let part = usize::try_from(*ordinal).ok().and_then(|ordinal| output.get(ordinal))
+                .filter(|item| item["type"] == "message")
+                .and_then(|item| item["content"].as_array())
+                .and_then(|parts| usize::try_from(*part_index).ok().and_then(|index| parts.get(index)));
+            if !part.is_some_and(|part| part["type"] == "output_text"
+                && part["text"].as_str().is_some_and(|snapshot| snapshot.starts_with(text)))
+            {
+                return Err(super::responses_reasoning::protocol_error("Responses terminal output omitted or changed streamed answer content"));
+            }
+        }
+        Ok(())
+    }
     fn take_block_key(&mut self) -> usize {
         let key = self.next_block_key;
         self.next_block_key += 1;
@@ -4063,6 +4263,15 @@ impl RichStream {
             .get_mut(&index)
             .context("Content block not found")
     }
+
+    fn require_anthropic_delta_block(&self, index: usize, expected: &str) -> Result<()> {
+        if self.closed_anthropic_blocks.contains(&index)
+            || self.anthropic_block_types.get(&index).copied() != Some(expected)
+        {
+            return Err(InvalidProviderToolArguments::invalid_block_update().into());
+        }
+        Ok(())
+    }
     fn tool_delta(
         &mut self,
         index: usize,
@@ -4071,6 +4280,9 @@ impl RichStream {
         args: &str,
         emit: &mut impl FnMut(RichEvent),
     ) -> Result<()> {
+        if self.closed_anthropic_blocks.contains(&index) {
+            return Err(InvalidProviderToolArguments::invalid_field().into());
+        }
         let part = self.tool_parts.entry(index).or_default();
         // Chat may replace the id or name of a slot; its arguments remain a
         // single append-only JSON document (openaiCompat.ts:468-477).
@@ -4085,6 +4297,7 @@ impl RichStream {
             emit(RichEvent::FirstToken);
         }
         self.emitted = true;
+        part.saw_argument_delta |= !args.is_empty();
         part.args.push_str(args);
         emit(RichEvent::ToolUseDelta {
             index,
@@ -4191,6 +4404,9 @@ impl RichStream {
                     }
                     "content_block_start" => {
                         let i = value["index"].as_u64().context("missing block index")? as usize;
+                        if self.anthropic_block_types.contains_key(&i) {
+                            return Err(InvalidProviderToolArguments::invalid_identity().into());
+                        }
                         let b = &value["content_block"];
                         match b["type"].as_str().unwrap_or("") {
                             "text" => {
@@ -4210,8 +4426,15 @@ impl RichStream {
                                 self.text_parts.entry(i).or_default();
                             }
                             "tool_use" => {
+                                require_tool_object(&b["input"])?;
+                                let id = tool_identity_field(&b["id"])?;
+                                let name = tool_identity_field(&b["name"])?;
+                                if self.tool_parts.values().any(|part| part.id == id) {
+                                    return Err(InvalidProviderToolArguments::invalid_identity().into());
+                                }
                                 self.anthropic_block_types.insert(i, "tool_use");
-                                self.tool_delta(i, b["id"].as_str(), b["name"].as_str(), "", emit)?
+                                self.tool_delta(i, Some(id), Some(name), "", emit)?;
+                                self.tool_parts.get_mut(&i).unwrap().initial_input = Some(b["input"].clone());
                             }
                             "thinking" => {
                                 // Legacy discards the start block's own `thinking`
@@ -4233,23 +4456,37 @@ impl RichStream {
                         }
                     }
                     "content_block_delta" => {
-                        let i = value["index"].as_u64().context("missing delta index")? as usize;
+                        let i = value["index"].as_u64().ok_or_else(InvalidProviderToolArguments::invalid_block_update)? as usize;
                         let d = &value["delta"];
+                        let expected = match d["type"].as_str() {
+                            Some("text_delta") => "text",
+                            Some("input_json_delta") => "tool_use",
+                            Some("thinking_delta" | "signature_delta") => "thinking",
+                            _ => return Err(InvalidProviderToolArguments::invalid_block_update().into()),
+                        };
+                        self.require_anthropic_delta_block(i, expected)?;
                         match d["type"].as_str().unwrap_or("") {
                             "text_delta" => self.text(
                                 i,
-                                d["text"].as_str().context("missing text delta")?,
+                                d["text"].as_str().ok_or_else(InvalidProviderToolArguments::invalid_block_update)?,
                                 emit,
                             ),
-                            "input_json_delta" => self.tool_delta(
-                                i,
-                                None,
-                                None,
-                                d["partial_json"].as_str().context("missing partial_json")?,
-                                emit,
-                            )?,
+                            "input_json_delta" => {
+                                self.tool_delta(
+                                    i,
+                                    None,
+                                    None,
+                                    d["partial_json"].as_str().ok_or_else(InvalidProviderToolArguments::invalid_field)?,
+                                    emit,
+                                )?;
+                                // An explicitly streamed empty document is not
+                                // the absence of argument deltas. The start
+                                // object's zero-argument default applies only
+                                // when no delta event arrived at all.
+                                self.tool_parts.get_mut(&i).unwrap().saw_argument_delta = true;
+                            }
                             "thinking_delta" => {
-                                let t = d["thinking"].as_str().context("missing thinking delta")?;
+                                let t = d["thinking"].as_str().ok_or_else(InvalidProviderToolArguments::invalid_block_update)?;
                                 // `claude.ts:2286-2298`: appended to the open
                                 // thinking block, and still surfaced to the
                                 // caller as a normalized reasoning event.
@@ -4258,11 +4495,11 @@ impl RichStream {
                             }
                             "signature_delta" => {
                                 let s =
-                                    d["signature"].as_str().context("missing signature delta")?;
+                                    d["signature"].as_str().ok_or_else(InvalidProviderToolArguments::invalid_block_update)?;
                                 // Assigned, not appended (`claude.ts:2284`).
                                 self.anthropic_thinking_block(i)?.signature = s.into();
                             }
-                            other => bail!("unsupported Anthropic delta: {other}"),
+                            _ => unreachable!("native delta kind was validated above"),
                         }
                     }
                     "message_delta" => {
@@ -4301,17 +4538,37 @@ impl RichStream {
                     }
                     "content_block_stop" => {
                         let i = value["index"].as_u64().context("missing block index")? as usize;
+                        if !self.anthropic_block_types.contains_key(&i)
+                            || !self.closed_anthropic_blocks.insert(i)
+                        {
+                            return Err(InvalidProviderToolArguments::invalid_block_update().into());
+                        }
                         // Legacy yields the assistant message at
                         // `content_block_stop` (`claude.ts:2309-2372`), not when
                         // the whole stream ends, which is what lets `query.ts`
                         // hand a completed `tool_use` to the streaming executor
                         // while the rest of the turn is still arriving. Emit the
-                        // finished call here for the same reason: a later stream
-                        // failure must have a queued call to discard.
+                        // finished call here for the same reason. An unfinished
+                        // JSON document must wait for the terminal stop reason:
+                        // only a real output cut may recover it without running
+                        // the malformed call.
                         if self.anthropic_block_types.get(&i) == Some(&"tool_use") {
-                            let call = self.completed_tool_call(i)?;
-                            self.streamed_tool_ids.insert(call.id.clone());
-                            emit(RichEvent::ToolUse(call));
+                            match self.completed_tool_call(i) {
+                                Ok(call) if self.early_tools && self.pending_tool_arguments.is_none() => {
+                                    self.streamed_tool_ids.insert(call.id.clone());
+                                    emit(RichEvent::ToolUse(call));
+                                }
+                                Ok(_) => {}
+                                Err(error) => {
+                                    if let Some(arguments) = error.downcast_ref::<InvalidProviderToolArguments>() {
+                                        if arguments.is_incomplete_json() {
+                                            self.pending_tool_arguments = Some(*arguments);
+                                            return Ok(());
+                                        }
+                                    }
+                                    return Err(error);
+                                }
+                            }
                         }
                     }
                     "ping" => {}
@@ -4352,14 +4609,8 @@ impl RichStream {
                                 continue;
                             }
                             if let Some(call) = part.get("functionCall") {
-                                let name = call["name"]
-                                    .as_str()
-                                    .context("missing Gemini function name")?;
-                                let args = call
-                                    .get("args")
-                                    .filter(|value| value.is_object())
-                                    .cloned()
-                                    .unwrap_or_else(|| json!({}));
+                                let name = tool_identity_field(&call["name"])?;
+                                let args = gemini_tool_arguments(call)?;
                                 let ordinal = self.tool_parts.len() + 1;
                                 let index = GEMINI_TOOL_INDEX_BASE + ordinal - 1;
                                 let id = format!("toolu_gemini_{ordinal}");
@@ -4422,11 +4673,11 @@ impl RichStream {
                                 .get("type")
                                 .is_some_and(|kind| !kind.is_null() && kind != "function")
                             {
-                                bail!("invalid Chat tool type");
+                                return Err(InvalidProviderToolArguments::invalid_identity().into());
                             }
                             let function = &call["function"];
                             if !function.is_null() && !function.is_object() {
-                                bail!("invalid Chat tool function delta");
+                                return Err(InvalidProviderToolArguments::invalid_identity().into());
                             }
                             let id = chat_delta_string(&call["id"], "id")?;
                             let name = chat_delta_string(&function["name"], "name")?;
@@ -4463,7 +4714,7 @@ impl RichStream {
                     let key = self.tool_key(index as usize);
                     let arguments = value["arguments"]
                         .as_str()
-                        .context("missing Responses arguments")?;
+                        .ok_or_else(InvalidProviderToolArguments::invalid_field)?;
                     self.tool_parts
                         .entry(key)
                         .or_default()
@@ -4471,24 +4722,23 @@ impl RichStream {
                 }
                 "response.output_item.done" => {
                     let item = &value["item"];
+                    let output_index = value["output_index"].as_u64().context("missing Responses output_index")?;
                     if item["type"] == "function_call" {
                         // Same `output_index` the `added` and argument-delta
                         // events used, mapped through the block-key allocator so
                         // the call cannot land on the text block's key.
-                        let i = value["output_index"]
-                            .as_u64()
-                            .context("missing Responses output_index")?
-                            as usize;
+                        let i = usize::try_from(output_index).context("Responses output_index is too large")?;
                         self.responses_tool_item_snapshot(i, item)?;
                     } else if item["type"] == "reasoning" || item["type"] == "message" {
                         self.responses_item_snapshot(
-                            value["output_index"].as_u64().unwrap_or(0),
+                            output_index,
                             item,
                             emit,
                         )?;
                     } else {
                         bail!("unsupported Responses stream output item");
                     }
+                    self.responses_completed_item(output_index, item)?;
                 }
                 "response.output_item.added" => {
                     let i = value["output_index"]
@@ -4496,19 +4746,39 @@ impl RichStream {
                         .context("missing Responses output_index")?
                         as usize;
                     let item = &value["item"];
+                    self.responses_item_kind(i as u64, item["type"].as_str().context("missing Responses item type")?)?;
                     match item["type"].as_str().unwrap_or("") {
                         "message" => {}
                         "function_call" => {
                             let key = self.tool_key(i);
+                            let id = tool_identity_field(&item["call_id"])?;
+                            let name = tool_identity_field(&item["name"])?;
+                            if self.tool_parts.iter().any(|(other, part)| {
+                                if *other == key {
+                                    (!part.id.is_empty() && part.id != id) || (!part.name.is_empty() && part.name != name)
+                                } else { part.id == id }
+                            }) {
+                                return Err(InvalidProviderToolArguments::invalid_identity().into());
+                            }
+                            let arguments = match item.get("arguments") {
+                                Some(value) => value.as_str().ok_or_else(InvalidProviderToolArguments::invalid_field)?,
+                                None => "",
+                            };
                             self.tool_delta(
                                 key,
-                                item["call_id"].as_str(),
-                                item["name"].as_str(),
-                                item["arguments"].as_str().unwrap_or(""),
+                                Some(id),
+                                Some(name),
+                                arguments,
                                 emit,
                             )?;
                         }
                         "reasoning" => {
+                            if let Some(id) = item["id"].as_str() {
+                                if self.responses_identities.get(&(i as u64)).is_some_and(|previous| previous != id) {
+                                    bail!("Responses reasoning identity changed");
+                                }
+                                self.responses_identities.insert(i as u64, id.to_owned());
+                            }
                             // No delta to derive from an `added` item: legacy's
                             // `getEventThinkingDelta` does not read `item` (the
                             // summary deltas arrive as their own events), so this
@@ -4529,12 +4799,13 @@ impl RichStream {
                         None,
                         value["delta"]
                             .as_str()
-                            .context("missing function arguments delta")?,
+                            .ok_or_else(InvalidProviderToolArguments::invalid_field)?,
                         emit,
                     )?;
                 }
                 "response.completed" | "response.failed" | "response.incomplete" => {
                     let response = &value["response"];
+                    self.responses_terminal_manifest(response)?;
                     if let Some(usage) = response.get("usage") {
                         self.turn.usage = Some(usage.clone());
                         emit(RichEvent::Usage(usage.clone()));
@@ -4577,6 +4848,13 @@ impl RichStream {
                         for (index, item) in output.iter().enumerate() {
                             if status == "response.completed" && item["type"] == "function_call" {
                                 self.responses_tool_item_snapshot(index, item)?;
+                            } else if item["type"] == "function_call" {
+                                let raw = item["arguments"].as_str().ok_or_else(InvalidProviderToolArguments::invalid_field)?;
+                                if self.turn.status == TurnStatus::TruncatedToolBatch {
+                                    validate_cut_tool_arguments(raw)?;
+                                } else {
+                                    tool_arguments(raw)?;
+                                }
                             } else {
                                 self.responses_item_snapshot(index as u64, item, emit)?;
                             }
@@ -4603,6 +4881,24 @@ impl RichStream {
         &self.streamed_tool_ids
     }
 
+    /// Preserve an already observed invalid argument document if the transport
+    /// fails before finish() can classify the terminal status. A decoder/read
+    /// error must not hide this evidence and enable a replay of the request.
+    pub(crate) fn tool_argument_error(&self) -> Option<InvalidProviderToolArguments> {
+        let mut pending = self.pending_tool_arguments;
+        for part in self.tool_parts.values() {
+            if let Err(error) = part.arguments() {
+                if let Some(arguments) = error.downcast_ref::<InvalidProviderToolArguments>() {
+                    if !arguments.is_incomplete_json() {
+                        return Some(*arguments);
+                    }
+                    pending = Some(*arguments);
+                }
+            }
+        }
+        pending
+    }
+
     /// Build the [`ToolCall`] for a tool block whose `content_block_stop`
     /// arrived.
     ///
@@ -4615,22 +4911,13 @@ impl RichStream {
             .tool_parts
             .get(&index)
             .context("Content block not found")?;
-        let args: Value = match serde_json::from_str(if part.args.is_empty() {
-            "{}"
-        } else {
-            &part.args
-        }) {
-            Ok(parsed) => parsed,
-            Err(_) => Value::Object(serde_json::Map::new()),
-        };
-        if part.id.is_empty()
-            || part.name.is_empty()
-            || !args.is_object()
-            || self.streamed_tool_ids.contains(&part.id)
+        require_tool_identity(&part.id, &part.name)?;
+        if self.streamed_tool_ids.contains(&part.id)
             || self.turn.tool_calls.iter().any(|call| call.id == part.id)
         {
-            bail!("invalid or duplicate streamed provider tool call");
+            return Err(InvalidProviderToolArguments::invalid_identity().into());
         }
+        let args = part.arguments()?;
         Ok(ToolCall {
             id: part.id.clone(),
             input: normalize_provider_tool_input(&part.name, &args),
@@ -4639,6 +4926,26 @@ impl RichStream {
     }
 
     pub fn finish(mut self) -> Result<ProviderTurn> {
+        // A pending malformed call must never become a generic early-EOF
+        // failure, which permits non-streaming fallback. Only an explicit
+        // output-limit completion, before any call dispatched, can safely
+        // discard this whole batch and ask for new complete calls.
+        let output_cut = self.is_complete()
+            && (self.turn.status == TurnStatus::TruncatedToolBatch
+                || matches!(&self.turn.status, TurnStatus::Incomplete(reason) if super::is_output_limit_stop(reason)));
+        let argument_error = if matches!(self.kind, ProviderKind::Anthropic | ProviderKind::Bedrock | ProviderKind::Vertex) {
+            self.tool_argument_error()
+        } else {
+            None
+        };
+        if let Some(arguments) = argument_error {
+            if output_cut && arguments.is_incomplete_json() && self.streamed_tool_ids.is_empty() {
+                self.turn.status = TurnStatus::TruncatedToolBatch;
+                self.tool_parts.clear();
+            } else {
+                return Err(arguments.into());
+            }
+        }
         if !self.is_complete() {
             return Err(super::IncompleteProviderStream.into());
         }
@@ -4646,13 +4953,31 @@ impl RichStream {
             && self.turn.status != TurnStatus::Completed
             && !self.tool_parts.is_empty()
         {
-            if matches!(&self.turn.status, TurnStatus::Incomplete(reason) if reason == "max_output_tokens")
-            {
+            for part in self.tool_parts.values() {
+                if output_cut { validate_cut_tool_arguments(&part.args)?; }
+                else { part.arguments()?; }
+            }
+            if output_cut {
                 self.turn.status = TurnStatus::TruncatedToolBatch;
             }
             self.tool_parts.clear();
         }
         let mut blocks = std::collections::BTreeMap::new();
+        let mut responses_order = BTreeMap::new();
+        for ((output_index, kind, part_index), key) in &self.responses_parts {
+            if *kind == ResponsesTextKind::Answer {
+                responses_order.insert(*key, (*output_index, *part_index));
+            }
+        }
+        for (output_index, key) in &self.tool_slots {
+            responses_order.insert(*key, (*output_index as u64, 0));
+        }
+        for (output_index, (key, item)) in self.responses_native {
+            responses_order.insert(key, (output_index, 0));
+            if blocks.insert(key, ContentBlock::ResponsesReasoning(item)).is_some() {
+                bail!("stream content index collision");
+            }
+        }
         for (index, text) in self.text_parts {
             blocks.insert(index, ContentBlock::Text(text));
         }
@@ -4668,6 +4993,9 @@ impl RichStream {
         // thinking block keeps its original position ahead of the `tool_use`
         // it led to.
         for (index, part) in self.thinking_parts {
+            if self.kind == ProviderKind::OpenAiResponses {
+                continue;
+            }
             let block = ContentBlock::Thinking {
                 thinking: part.thinking,
                 signature: part.signature,
@@ -4688,12 +5016,7 @@ impl RichStream {
             let output_cut = self.turn.stop_reason.as_deref() == Some("max_tokens");
             let tools = std::mem::take(&mut self.tool_parts);
             let parts = tools.iter().map(|(&i, p)| {
-                let raw = if p.args.is_empty() && !output_cut {
-                    "{}"
-                } else {
-                    &p.args
-                };
-                Ok((i, p.id.as_str(), p.name.as_str(), raw))
+                Ok((i, p.id.as_str(), p.name.as_str(), p.args.as_str()))
             });
             if let Some(batch) = chat_tool_batch(parts, output_cut)? {
                 for (index, call) in batch {
@@ -4707,28 +5030,10 @@ impl RichStream {
             }
         }
         for (index, part) in self.tool_parts {
-            // Legacy's fallback, not an invention: `normalizeContentFromAPI`
-            // does `normalizedInput = parsed ?? {}` when the streamed tool
-            // input fails to parse, and its own comment says "We fall back to
-            // {} which means downstream validation sees empty input"
-            // (`src/utils/messages.ts:2676-2697`). This is the case an
-            // output-token cut mid-call produces — truncated JSON — and the
-            // turn loop's recovery depends on the call surviving to be
-            // reported. A non-object that DID parse still fails the check
-            // below, as before.
-            let args: Value = match serde_json::from_str(&part.args) {
-                Ok(parsed) => parsed,
-                Err(error) if self.kind == ProviderKind::OpenAiResponses => {
-                    return Err(error).context("invalid Responses arguments");
-                }
-                Err(_) => Value::Object(serde_json::Map::new()),
-            };
-            if part.id.is_empty()
-                || part.name.is_empty()
-                || !args.is_object()
-                || self.turn.tool_calls.iter().any(|call| call.id == part.id)
-            {
-                bail!("invalid or duplicate streamed provider tool call");
+            let args = part.arguments()?;
+            require_tool_identity(&part.id, &part.name)?;
+            if self.turn.tool_calls.iter().any(|call| call.id == part.id) {
+                return Err(InvalidProviderToolArguments::invalid_identity().into());
             }
             let call = ToolCall {
                 id: part.id,
@@ -4740,7 +5045,13 @@ impl RichStream {
                 bail!("stream content index collision");
             }
         }
-        self.turn.content.extend(blocks.into_values());
+        if self.kind == ProviderKind::OpenAiResponses {
+            let mut ordered: Vec<_> = blocks.into_iter().collect();
+            ordered.sort_by_key(|(key, _)| responses_order.get(key).copied().unwrap_or((u64::MAX, *key as u64)));
+            self.turn.content.extend(ordered.into_iter().map(|(_, block)| block));
+        } else {
+            self.turn.content.extend(blocks.into_values());
+        }
         if self.turn.content.is_empty() && self.turn.status == TurnStatus::Completed {
             // Every compat adapter in legacy synthesizes one empty text
             // block when a turn produces no content at all
@@ -4752,6 +5063,13 @@ impl RichStream {
             // truncation case is already rejected above by `!finished`.
             self.turn.content.push(ContentBlock::Text(String::new()));
         }
+        if self.kind == ProviderKind::OpenAiResponses {
+            self.turn.tool_calls = self.turn.content.iter().filter_map(|block| match block {
+                ContentBlock::ToolUse(call) => Some(call.clone()),
+                _ => None,
+            }).collect();
+            super::responses_reasoning::validate_received_turn(&self.turn)?;
+        }
         Ok(self.turn)
     }
 }
@@ -4760,6 +5078,611 @@ impl RichStream {
 mod tests {
     use super::*;
     use crate::tools::ToolResult;
+
+    fn strict_tool_block(index: usize, id: &str, raw: &str) -> Vec<Value> {
+        vec![
+            json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":id,"name":"Read","input":{}}}),
+            json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":raw}}),
+            json!({"type":"content_block_stop","index":index}),
+        ]
+    }
+
+    #[test]
+    fn malformed_tool_arguments_json_requires_objects_on_every_provider() {
+        for invalid in [Value::Null, json!([]), json!(3), json!("opaque-argument-canary")] {
+            for kind in [ProviderKind::Anthropic, ProviderKind::Bedrock, ProviderKind::Vertex, ProviderKind::OpenAiChat, ProviderKind::OpenAiResponses, ProviderKind::Gemini] {
+                let body = match kind {
+                    ProviderKind::Anthropic | ProviderKind::Bedrock | ProviderKind::Vertex => json!({"content":[{"type":"tool_use","id":"bad","name":"Read","input":invalid}],"stop_reason":"tool_use"}),
+                    ProviderKind::OpenAiChat => json!({"choices":[{"message":{"tool_calls":[{"type":"function","id":"bad","function":{"name":"Read","arguments":invalid.to_string()}}]},"finish_reason":"tool_calls"}]}),
+                    ProviderKind::OpenAiResponses => json!({"status":"completed","output":[{"type":"function_call","call_id":"bad","name":"Read","arguments":invalid.to_string()}]}),
+                    ProviderKind::Gemini => json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"Read","args":invalid}}]},"finishReason":"STOP"}]}),
+                };
+                let error = adapter_for(kind).turn(&body).unwrap_err();
+                assert!(InvalidProviderToolArguments::is(&error), "{kind:?}: {error:#}");
+                assert!(!format!("{error:#} {error:?}").contains("opaque-argument-canary"));
+            }
+        }
+        for raw in ["", "{", "{}{}", "{\"opaque-argument-canary\":]"] {
+            for kind in [ProviderKind::OpenAiChat, ProviderKind::OpenAiResponses] {
+                let body = if kind == ProviderKind::OpenAiChat {
+                    json!({"choices":[{"message":{"tool_calls":[{"type":"function","id":"bad","function":{"name":"Read","arguments":raw}}]},"finish_reason":"tool_calls"}]})
+                } else {
+                    json!({"status":"completed","output":[{"type":"function_call","call_id":"bad","name":"Read","arguments":raw}]})
+                };
+                let error = adapter_for(kind).turn(&body).unwrap_err();
+                assert!(InvalidProviderToolArguments::is(&error));
+                assert!(!format!("{error:#} {error:?}").contains("opaque-argument-canary"));
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_tool_arguments_native_stream_never_emits_a_bad_call() {
+        for kind in [ProviderKind::Anthropic, ProviderKind::Bedrock, ProviderKind::Vertex] {
+            for raw in ["", "{", "{}{}", "[]", "null", "{\"opaque-argument-canary\":]"] {
+                let mut state = RichStream::for_kind(kind);
+                let mut events = Vec::new();
+                let mut result = Ok(());
+                let frames = strict_tool_block(0, "bad", raw).into_iter().chain([
+                    json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
+                    json!({"type":"message_stop"}),
+                ]);
+                for frame in frames {
+                    result = state.accept(frame.to_string().as_str(), &mut |event| events.push(event));
+                    if result.is_err() { break; }
+                }
+                let error = match result {
+                    Err(error) => error,
+                    Ok(()) => state.finish().unwrap_err(),
+                };
+                assert!(InvalidProviderToolArguments::is(&error), "{kind:?}/{raw}: {error:#}");
+                assert!(!events.iter().any(|event| matches!(event, RichEvent::ToolUse(_))));
+                assert!(!format!("{error:#} {error:?}").contains("opaque-argument-canary"));
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_tool_arguments_pending_cut_blocks_later_calls_until_terminal_status() {
+        for stop in ["tool_use", "max_tokens"] {
+            let mut state = RichStream::new(ApiFormat::Anthropic);
+            let mut emitted = Vec::new();
+            for frame in strict_tool_block(0, "cut", "{").into_iter()
+                .chain(strict_tool_block(1, "later-valid", "{}"))
+                .chain([json!({"type":"message_delta","delta":{"stop_reason":stop}}), json!({"type":"message_stop"})])
+            {
+                state.accept(frame.to_string().as_str(), &mut |event| emitted.push(event)).unwrap();
+            }
+            assert!(!emitted.iter().any(|event| matches!(event, RichEvent::ToolUse(_))));
+            if stop == "max_tokens" {
+                let turn = state.finish().unwrap();
+                assert_eq!(turn.status, TurnStatus::TruncatedToolBatch);
+                assert!(turn.tool_calls.is_empty());
+            } else {
+                assert!(InvalidProviderToolArguments::is(&state.finish().unwrap_err()));
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_tool_arguments_output_cut_after_a_dispatched_call_is_terminal() {
+        let mut state = RichStream::new(ApiFormat::Anthropic);
+        let mut emitted = Vec::new();
+        for frame in strict_tool_block(0, "valid", "{}").into_iter()
+            .chain(strict_tool_block(1, "cut", "{"))
+            .chain([json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"}}), json!({"type":"message_stop"})])
+        {
+            state.accept(frame.to_string().as_str(), &mut |event| emitted.push(event)).unwrap();
+        }
+        let ids: Vec<_> = emitted.iter().filter_map(|event| match event {
+            RichEvent::ToolUse(call) => Some(call.id.as_str()), _ => None,
+        }).collect();
+        assert_eq!(ids, ["valid"]);
+        assert!(InvalidProviderToolArguments::is(&state.finish().unwrap_err()));
+    }
+
+    #[test]
+    fn malformed_tool_arguments_do_not_erase_explicit_zero_argument_inputs() {
+        for input in [json!({}), json!({"path":"initial"})] {
+            let mut state = RichStream::new(ApiFormat::Anthropic);
+            let mut emitted = Vec::new();
+            for frame in [
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"zero","name":"Read","input":input}}),
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
+                json!({"type":"message_stop"}),
+            ] {
+                state.accept(frame.to_string().as_str(), &mut |event| emitted.push(event)).unwrap();
+            }
+            let turn = state.finish().unwrap();
+            assert_eq!(turn.tool_calls[0].input, input);
+            let early = emitted.iter().find_map(|event| match event {RichEvent::ToolUse(call) => Some(call), _ => None}).unwrap();
+            assert_eq!(early, &turn.tool_calls[0]);
+        }
+        let missing = json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"Read"}}]},"finishReason":"STOP"}]});
+        let turn = GEMINI.turn(&missing).unwrap();
+        assert_eq!(turn.tool_calls[0].input, json!({}));
+        let mut state = RichStream::for_kind(ProviderKind::Gemini);
+        state.accept(missing.to_string().as_str(), &mut |_| {}).unwrap();
+        assert_eq!(state.finish().unwrap().tool_calls[0].input, json!({}));
+        for invalid in [Value::Null, json!([]), json!("opaque-argument-canary")] {
+            let frame = json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":"Read","args":invalid}}]},"finishReason":"STOP"}]});
+            let mut state = RichStream::for_kind(ProviderKind::Gemini);
+            assert!(InvalidProviderToolArguments::is(&state.accept(frame.to_string().as_str(), &mut |_| {}).unwrap_err()));
+        }
+    }
+
+    #[test]
+    fn malformed_tool_arguments_string_protocols_require_final_json_for_zero_args() {
+        for kind in [ProviderKind::OpenAiChat, ProviderKind::OpenAiResponses] {
+            for field in [None, Some(Value::Null), Some(json!("")), Some(json!({})), Some(json!("{}"))] {
+                let mut call = if kind == ProviderKind::OpenAiChat {
+                    json!({"type":"function","id":"zero","function":{"name":"Read"}})
+                } else {
+                    json!({"type":"function_call","call_id":"zero","name":"Read"})
+                };
+                if let Some(arguments) = &field {
+                    if kind == ProviderKind::OpenAiChat { call["function"]["arguments"] = arguments.clone(); }
+                    else { call["arguments"] = arguments.clone(); }
+                }
+                let body = if kind == ProviderKind::OpenAiChat {
+                    json!({"choices":[{"message":{"tool_calls":[call]},"finish_reason":"tool_calls"}]})
+                } else { json!({"status":"completed","output":[call]}) };
+                let result = adapter_for(kind).turn(&body);
+                if field == Some(json!("{}")) {
+                    assert_eq!(result.unwrap().tool_calls[0].input, json!({}));
+                } else {
+                    assert!(InvalidProviderToolArguments::is(&result.unwrap_err()), "{kind:?}/{field:?}");
+                }
+            }
+        }
+        for raw in ["", "{}"] {
+            let mut state = RichStream::new(ApiFormat::Openai);
+            for frame in [
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"zero","function":{"name":"Read","arguments":raw}}]}}]}),
+                json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+            ] { state.accept(frame.to_string().as_str(), &mut |_| {}).unwrap(); }
+            if raw.is_empty() { assert!(InvalidProviderToolArguments::is(&state.finish().unwrap_err())); }
+            else { assert_eq!(state.finish().unwrap().tool_calls[0].input, json!({})); }
+        }
+    }
+
+    #[test]
+    fn malformed_tool_arguments_cannot_change_an_already_dispatched_block() {
+        let mut state = RichStream::new(ApiFormat::Anthropic);
+        for frame in strict_tool_block(0, "valid", "{}") {
+            state.accept(frame.to_string().as_str(), &mut |_| {}).unwrap();
+        }
+        let changed = json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}});
+        let error = state.accept(changed.to_string().as_str(), &mut |_| {}).unwrap_err();
+        assert!(InvalidProviderToolArguments::is(&error));
+    }
+
+    #[test]
+    fn malformed_tool_arguments_responses_cut_only_tolerates_unfinished_json() {
+        for raw in ["{", "{}", "{}{}", "null", "[]", "{\"canary\":]"] {
+            let call = json!({"type":"function_call","call_id":"cut","name":"Read","arguments":raw});
+            let response = json!({"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[call]});
+            let mut stream = RichStream::new(ApiFormat::OpenaiResponses);
+            let result = (|| {
+                for frame in [
+                    json!({"type":"response.output_item.added","output_index":0,"item":call}),
+                    json!({"type":"response.incomplete","response":response}),
+                ] { stream.accept(frame.to_string().as_str(), &mut |_| {})?; }
+                stream.finish()
+            })();
+            for result in [RESPONSES.turn(&response), result] {
+                if matches!(raw, "{" | "{}") {
+                    let turn = result.unwrap();
+                    assert_eq!(turn.status, TurnStatus::TruncatedToolBatch);
+                    assert!(turn.tool_calls.is_empty());
+                } else {
+                    assert!(InvalidProviderToolArguments::is(&result.unwrap_err()), "{raw}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_tool_arguments_blank_and_duplicate_identities_fail_on_json_wires() {
+        let body = |kind, id: Value, name: Value, duplicate| {
+            let call = match kind {
+                ProviderKind::Anthropic | ProviderKind::Bedrock | ProviderKind::Vertex => json!({"type":"tool_use","id":id,"name":name,"input":{}}),
+                ProviderKind::OpenAiChat => json!({"type":"function","id":id,"function":{"name":name,"arguments":"{}"}}),
+                ProviderKind::OpenAiResponses => json!({"type":"function_call","call_id":id,"name":name,"arguments":"{}"}),
+                ProviderKind::Gemini => json!({"functionCall":{"name":name,"args":{}}}),
+            };
+            let calls = if duplicate { vec![call.clone(), call] } else { vec![call] };
+            match kind {
+                ProviderKind::Anthropic | ProviderKind::Bedrock | ProviderKind::Vertex => json!({"content":calls,"stop_reason":"tool_use"}),
+                ProviderKind::OpenAiChat => json!({"choices":[{"message":{"tool_calls":calls},"finish_reason":"tool_calls"}]}),
+                ProviderKind::OpenAiResponses => json!({"status":"completed","output":calls}),
+                ProviderKind::Gemini => json!({"candidates":[{"content":{"parts":calls},"finishReason":"STOP"}]}),
+            }
+        };
+        for kind in [ProviderKind::Anthropic, ProviderKind::Bedrock, ProviderKind::Vertex, ProviderKind::OpenAiChat, ProviderKind::OpenAiResponses, ProviderKind::Gemini] {
+            for invalid in [json!(""), json!(" \t"), Value::Null, json!(17)] {
+                let error = adapter_for(kind).turn(&body(kind, json!("valid"), invalid.clone(), false)).unwrap_err();
+                assert!(InvalidProviderToolArguments::is(&error), "{kind:?}: {error:#}");
+                if kind != ProviderKind::Gemini {
+                    let error = adapter_for(kind).turn(&body(kind, invalid, json!("Read"), false)).unwrap_err();
+                    assert!(InvalidProviderToolArguments::is(&error), "{kind:?}: {error:#}");
+                }
+            }
+            if kind != ProviderKind::Gemini {
+                assert!(InvalidProviderToolArguments::is(&adapter_for(kind).turn(&body(kind, json!("same"), json!("Read"), true)).unwrap_err()));
+            }
+        }
+        // Repeated tool names with distinct invocation ids remain valid.
+        assert_eq!(ANTHROPIC.turn(&json!({"content":[
+            {"type":"tool_use","id":"first","name":"Read","input":{}},
+            {"type":"tool_use","id":"second","name":"Read","input":{}},
+        ],"stop_reason":"tool_use"})).unwrap().tool_calls.len(), 2);
+        assert_eq!(GEMINI.turn(&body(ProviderKind::Gemini, json!("ignored"), json!("Read"), true)).unwrap().tool_calls.len(), 2);
+    }
+
+    #[test]
+    fn malformed_tool_arguments_stream_identity_cannot_replay_or_split_a_call() {
+        for kind in [ProviderKind::Anthropic, ProviderKind::Bedrock, ProviderKind::Vertex] {
+            for (index, id, name) in [(1, "valid", "Read"), (1, " \t", "Read"), (1, "other", " \t"), (0, "other", "Read")] {
+                let mut state = RichStream::for_kind(kind);
+                let mut emitted = Vec::new();
+                for frame in strict_tool_block(0, "valid", "{}") {
+                    state.accept(frame.to_string().as_str(), &mut |event| emitted.push(event)).unwrap();
+                }
+                let frame = json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":id,"name":name,"input":{}}});
+                let error = state.accept(frame.to_string().as_str(), &mut |event| emitted.push(event)).unwrap_err();
+                assert!(InvalidProviderToolArguments::is(&error));
+                assert_eq!(emitted.iter().filter(|event| matches!(event, RichEvent::ToolUse(_))).count(), 1);
+            }
+        }
+        for invalid in ["", " \t"] {
+            assert!(InvalidProviderToolArguments::is(&finish_chat_deltas(&[
+                json!({"index":0,"id":invalid,"function":{"name":"Read","arguments":"{}"}}),
+            ]).unwrap_err()));
+            assert!(InvalidProviderToolArguments::is(&finish_chat_deltas(&[
+                json!({"index":0,"id":"valid","function":{"name":invalid,"arguments":"{}"}}),
+            ]).unwrap_err()));
+        }
+        assert!(InvalidProviderToolArguments::is(&finish_chat_deltas(&[
+            json!({"index":0,"id":"same","function":{"name":"Read","arguments":"{}"}}),
+            json!({"index":1,"id":"same","function":{"name":"Read","arguments":"{}"}}),
+        ]).unwrap_err()));
+        for (id, raw) in [("cut", "{}"), (" \t", "{}"), ("other", "[]"), ("other", "{}{}") ] {
+            let response = json!({"choices":[{"message":{"tool_calls":[
+                {"type":"function","id":"cut","function":{"name":"Read","arguments":"{"}},
+                {"type":"function","id":id,"function":{"name":"Read","arguments":raw}},
+            ]},"finish_reason":"length"}]});
+            assert!(InvalidProviderToolArguments::is(&CHAT.turn(&response).unwrap_err()), "a cut must not hide invalid sibling {id}/{raw}");
+        }
+        for (id, name) in [("same", "Read"), (" \t", "Read"), ("other", " \t")] {
+            let mut state = RichStream::new(ApiFormat::OpenaiResponses);
+            let first = json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"same","name":"Read","arguments":"{}"}});
+            state.accept(first.to_string().as_str(), &mut |_| {}).unwrap();
+            let next = json!({"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","call_id":id,"name":name,"arguments":"{}"}});
+            assert!(InvalidProviderToolArguments::is(&state.accept(next.to_string().as_str(), &mut |_| {}).unwrap_err()));
+        }
+        let mut state = RichStream::for_kind(ProviderKind::Gemini);
+        let frame = json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":" \t","args":{}}}]},"finishReason":"STOP"}]});
+        assert!(InvalidProviderToolArguments::is(&state.accept(frame.to_string().as_str(), &mut |_| {}).unwrap_err()));
+    }
+
+    #[test]
+    fn malformed_tool_arguments_native_deltas_require_their_open_block_kind() {
+        for kind in [ProviderKind::Anthropic, ProviderKind::Bedrock, ProviderKind::Vertex] {
+            for block_type in [None, Some("text"), Some("tool_use"), Some("thinking")] {
+                for closed in [false, true] {
+                    for (delta_type, field, expected) in [
+                        ("text_delta", "text", "text"),
+                        ("input_json_delta", "partial_json", "tool_use"),
+                        ("thinking_delta", "thinking", "thinking"),
+                        ("signature_delta", "signature", "thinking"),
+                    ] {
+                        let mut state = RichStream::for_kind(kind);
+                        if let Some(block_type) = block_type {
+                            let start = json!({"type":"content_block_start","index":0,"content_block":{"type":block_type,"id":"call","name":"Read","input":{},"text":"","thinking":"","signature":""}});
+                            state.accept(start.to_string().as_str(), &mut |_| {}).unwrap();
+                            if closed {
+                                state.accept(r#"{"type":"content_block_stop","index":0}"#, &mut |_| {}).unwrap();
+                            }
+                        }
+                        let mut delta = json!({"type":delta_type});
+                        delta[field] = json!(if field == "partial_json" { "{}" } else { "delta" });
+                        let frame = json!({"type":"content_block_delta","index":0,"delta":delta});
+                        let mut emitted = Vec::new();
+                        let result = state.accept(frame.to_string().as_str(), &mut |event| emitted.push(event));
+                        if !closed && block_type == Some(expected) {
+                            assert!(result.is_ok());
+                        } else {
+                            assert!(InvalidProviderToolArguments::is(&result.unwrap_err()), "{kind:?}/{block_type:?}/{closed}/{delta_type}");
+                            assert!(emitted.is_empty(), "a rejected delta must not alter caller-visible evidence");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn native_reasoning_fixture() -> Value {
+        json!({"type":"reasoning","id":"rs-native-fixture","summary":[{"type":"summary_text","text":"Public summary"}],"encrypted_content":"opaque-native-canary","status":"completed"})
+    }
+
+    fn bind_native_fixture(turn: &mut ProviderTurn) {
+        let source = super::super::ResponsesReasoningSource::new(
+            &reqwest::Url::parse("http://127.0.0.1:9/v1/responses").unwrap(),
+            "fixture",
+        ).unwrap();
+        super::super::responses_reasoning::bind_turn(turn, &source).unwrap();
+    }
+
+    #[test]
+    fn responses_native_json_replays_exact_reasoning_before_the_tool() {
+        let reasoning = native_reasoning_fixture();
+        let mut turn = RESPONSES.turn(&json!({"status":"completed","output":[
+            reasoning,
+            {"type":"function_call","call_id":"call-native","name":"Read","arguments":"{}"}
+        ]})).unwrap();
+        bind_native_fixture(&mut turn);
+        let history = [RichMessage::user("read"), turn.assistant_message(), RichMessage::tool_results([ToolResult::success("call-native", "fixture-ok")])];
+        let body = RESPONSES.rich_body("fixture", 100, &history, &RichOptions::default(), false).unwrap();
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input[1], native_reasoning_fixture());
+        assert_eq!(input[2]["type"], "function_call");
+        assert_eq!(input[3]["type"], "function_call_output");
+        assert!(input[3]["output"].as_str().unwrap().contains("fixture-ok"));
+    }
+
+    #[test]
+    fn responses_native_stream_snapshots_are_idempotent_and_provider_ordered() {
+        let reasoning = native_reasoning_fixture();
+        let call = json!({"type":"function_call","call_id":"call-native","name":"Read","arguments":"{}"});
+        let mut stream = RichStream::new(ApiFormat::OpenaiResponses);
+        for event in [
+            json!({"type":"response.output_item.done","output_index":1,"item":call}),
+            json!({"type":"response.output_item.done","output_index":0,"item":reasoning}),
+            json!({"type":"response.completed","response":{"status":"completed","output":[reasoning,call]}}),
+        ] {
+            stream.accept(event.to_string().as_str(), &mut |_| {}).unwrap();
+        }
+        let mut turn = stream.finish().unwrap();
+        bind_native_fixture(&mut turn);
+        assert_eq!(turn.content.len(), 2);
+        assert!(matches!(turn.content[0], ContentBlock::ResponsesReasoning(_)));
+        assert!(matches!(turn.content[1], ContentBlock::ToolUse(_)));
+        let body = RESPONSES.rich_body("fixture", 100, &[turn.assistant_message()], &RichOptions::default(), false).unwrap();
+        assert_eq!(body["input"][0], native_reasoning_fixture());
+        assert_eq!(body["input"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn responses_native_conflicting_ciphertext_is_rejected_without_payload() {
+        let mut stream = RichStream::new(ApiFormat::OpenaiResponses);
+        let first = json!({"type":"response.output_item.done","output_index":0,"item":native_reasoning_fixture()});
+        stream.accept(first.to_string().as_str(), &mut |_| {}).unwrap();
+        let mut changed = native_reasoning_fixture();
+        changed["encrypted_content"] = json!("different-opaque-canary");
+        let event = json!({"type":"response.completed","response":{"status":"completed","output":[changed]}});
+        let error = stream.accept(event.to_string().as_str(), &mut |_| {}).unwrap_err().to_string();
+        assert!(error.contains("conflicts"));
+        assert!(!error.contains("opaque-canary"));
+    }
+
+    #[test]
+    fn responses_native_state_is_refused_on_every_other_wire() {
+        let mut turn = RESPONSES.turn(&json!({"status":"completed","output":[native_reasoning_fixture()]})).unwrap();
+        bind_native_fixture(&mut turn);
+        for kind in [ProviderKind::Anthropic, ProviderKind::OpenAiChat, ProviderKind::Gemini, ProviderKind::Bedrock, ProviderKind::Vertex] {
+            assert!(adapter_for(kind).rich_body("fixture", 100, &[turn.assistant_message()], &RichOptions::default(), false).is_err(), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn responses_native_duplicate_ids_and_type_changes_fail_before_tool_events() {
+        let raw = native_reasoning_fixture();
+        let response = json!({"status":"completed","output":[raw,raw,{"type":"function_call","call_id":"side-effect","name":"Write","arguments":"{}"}]});
+        assert!(RESPONSES.turn(&response).is_err());
+        let mut stream = RichStream::new(ApiFormat::OpenaiResponses);
+        let mut events = Vec::new();
+        let event = json!({"type":"response.output_item.done","output_index":0,"item":raw});
+        stream.accept(event.to_string().as_str(), &mut |event| events.push(event)).unwrap();
+        let changed = json!({"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"changed"}]}]}});
+        assert!(stream.accept(changed.to_string().as_str(), &mut |event| events.push(event)).is_err());
+        assert!(!events.iter().any(|event| matches!(event, RichEvent::ToolUse(_))));
+        let mut duplicate = RichStream::new(ApiFormat::OpenaiResponses);
+        let terminal = json!({"type":"response.completed","response":response});
+        assert!(duplicate.accept(terminal.to_string().as_str(), &mut |_| {}).is_err());
+    }
+
+    #[test]
+    fn responses_native_out_of_order_tools_match_json_execution_order() {
+        let reasoning = native_reasoning_fixture();
+        let first = json!({"type":"function_call","call_id":"first","name":"Read","arguments":"{\"file_path\":\"first.txt\"}"});
+        let second = json!({"type":"function_call","call_id":"second","name":"Glob","arguments":"{\"pattern\":\"*.rs\"}"});
+        let response = json!({"status":"completed","output":[reasoning,first,second]});
+        let json_turn = RESPONSES.turn(&response).unwrap();
+        let mut stream = RichStream::new(ApiFormat::OpenaiResponses);
+        for event in [
+            json!({"type":"response.output_item.done","output_index":2,"item":second}),
+            json!({"type":"response.output_item.done","output_index":1,"item":first}),
+            json!({"type":"response.completed","response":response}),
+        ] {
+            stream.accept(event.to_string().as_str(), &mut |_| {}).unwrap();
+        }
+        let stream_turn = stream.finish().unwrap();
+        assert_eq!(stream_turn.content, json_turn.content);
+        assert_eq!(stream_turn.tool_calls, json_turn.tool_calls);
+        assert_eq!(stream_turn.tool_calls.iter().map(|call| call.id.as_str()).collect::<Vec<_>>(), ["first", "second"]);
+    }
+
+    #[test]
+    fn responses_native_missing_cipher_fails_before_tools_or_final_commit() {
+        for cipher in [None, Some(Value::Null), Some(json!(""))] {
+            for with_tool in [false, true] {
+                let mut reasoning = native_reasoning_fixture();
+                match &cipher {
+                    Some(value) => reasoning["encrypted_content"] = value.clone(),
+                    None => { reasoning.as_object_mut().unwrap().remove("encrypted_content"); }
+                }
+                let output = if with_tool {
+                    json!([reasoning,{"type":"function_call","call_id":"side-effect","name":"Write","arguments":"{}"}])
+                } else {
+                    json!([reasoning,{"type":"message","content":[{"type":"output_text","text":"final"}]}])
+                };
+                let response = json!({"status":"completed","output":output});
+                let error = RESPONSES.turn(&response).unwrap_err();
+                assert!(error.to_string().contains("no encrypted reasoning state"));
+                let mut stream = RichStream::new(ApiFormat::OpenaiResponses);
+                let mut events = Vec::new();
+                let event = json!({"type":"response.completed","response":response});
+                stream.accept(event.to_string().as_str(), &mut |event| events.push(event)).unwrap();
+                assert!(stream.finish().is_err());
+                assert!(!events.iter().any(|event| matches!(event, RichEvent::ToolUse(_) | RichEvent::Complete(_))));
+            }
+        }
+    }
+
+    fn terminal_manifest_output() -> Vec<Value> {
+        vec![
+            native_reasoning_fixture(),
+            json!({"type":"function_call","id":"fc-manifest","call_id":"call-manifest","name":"Read","arguments":"{\"file_path\":\"fixture.txt\"}"}),
+            json!({"type":"message","id":"msg-manifest","role":"assistant","content":[{"type":"output_text","text":"manifest answer"}]}),
+        ]
+    }
+
+    fn stream_completed_manifest_items(output: &[Value], events: &mut Vec<RichEvent>) -> RichStream {
+        let mut state = RichStream::new(ApiFormat::OpenaiResponses);
+        for index in [2, 1, 0] {
+            let event = json!({"type":"response.output_item.done","output_index":index,"item":output[index]});
+            state.accept(event.to_string().as_str(), &mut |event| events.push(event)).unwrap();
+        }
+        state
+    }
+
+    #[test]
+    fn responses_explicit_terminal_manifest_cannot_omit_completed_items() {
+        let original = terminal_manifest_output();
+        let mut invalid = vec![json!([]), json!([original[0]]), json!([original[0],original[1]]), json!([original[0],original[2]]), json!([original[1],original[2]]), Value::Null, json!({}), json!("not-an-array")];
+        for (ordinal, field, changed) in [
+            (0,"id",json!("changed-native")),
+            (0,"type",json!("message")),
+            (0,"encrypted_content",json!("changed-opaque-canary")),
+            (1,"call_id",json!("changed-call")),
+            (1,"name",json!("Glob")),
+            (1,"arguments",json!("{\"file_path\":\"different.txt\"}")),
+            (2,"id",json!("changed-message")),
+            (2,"content",json!([{"type":"output_text","text":"different answer"}])),
+        ] {
+            let mut output = original.clone();
+            output[ordinal][field] = changed;
+            invalid.push(json!(output));
+        }
+        for output in invalid {
+            let mut events = Vec::new();
+            let mut state = stream_completed_manifest_items(&original, &mut events);
+            let terminal = json!({"type":"response.completed","response":{"status":"completed","output":output}});
+            let error = state.accept(terminal.to_string().as_str(), &mut |event| events.push(event)).unwrap_err();
+            assert!(error.is::<super::super::responses_reasoning::ResponsesProtocolError>());
+            assert!(!format!("{error:#} {error:?}").contains("opaque-canary"));
+            assert!(!events.iter().any(|event| matches!(event,RichEvent::ToolUse(_) | RichEvent::Complete(_))));
+            assert!(state.finish().is_err());
+        }
+    }
+
+    #[test]
+    fn responses_missing_or_consistent_terminal_manifest_preserves_json_sse_parity() {
+        let output = terminal_manifest_output();
+        let expected = RESPONSES.turn(&json!({"status":"completed","output":output})).unwrap();
+        for terminal_output in [None,Some(json!(output))] {
+            let mut events = Vec::new();
+            let mut state = stream_completed_manifest_items(&output, &mut events);
+            let mut response = json!({"status":"completed"});
+            if let Some(output) = terminal_output {
+                response["output"] = output;
+            }
+            let terminal = json!({"type":"response.completed","response":response});
+            state.accept(terminal.to_string().as_str(), &mut |_| {}).unwrap();
+            let completed = state.finish().unwrap();
+            assert_eq!(completed.content,expected.content);
+            assert_eq!(completed.tool_calls,expected.tool_calls);
+        }
+        for added in [false,true] {
+            let mut state = RichStream::new(ApiFormat::OpenaiResponses);
+            if added {
+                let provisional = json!({"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":output[0]["id"]}});
+                state.accept(provisional.to_string().as_str(), &mut |_| {}).unwrap();
+            }
+            let terminal = json!({"type":"response.completed","response":{"status":"completed","output":output}});
+            state.accept(terminal.to_string().as_str(), &mut |_| {}).unwrap();
+            let completed = state.finish().unwrap();
+            assert_eq!(completed.content,expected.content);
+            assert_eq!(completed.tool_calls,expected.tool_calls);
+        }
+    }
+
+    #[test]
+    fn responses_completed_snapshots_allow_terminal_enrichment_but_never_ghost_tools() {
+        let call = json!({"type":"function_call","call_id":"plain-call","name":"Read","arguments":"{}"});
+        let mut state = RichStream::new(ApiFormat::OpenaiResponses);
+        let done = json!({"type":"response.output_item.done","output_index":0,"item":call});
+        state.accept(done.to_string().as_str(), &mut |_| {}).unwrap();
+        let terminal = json!({"type":"response.completed","response":{"status":"completed","output":[]}});
+        assert!(state.accept(terminal.to_string().as_str(), &mut |_| {}).is_err());
+        let mut state = RichStream::new(ApiFormat::OpenaiResponses);
+        state.accept(done.to_string().as_str(), &mut |_| {}).unwrap();
+        let mut enriched = call.clone();
+        enriched["status"] = json!("completed");
+        let terminal = json!({"type":"response.completed","response":{"status":"completed","output":[enriched]}});
+        state.accept(terminal.to_string().as_str(), &mut |_| {}).unwrap();
+        assert_eq!(state.finish().unwrap().tool_calls.len(),1);
+    }
+
+    #[test]
+    fn responses_terminal_manifest_cannot_commit_provisional_ghost_tools_or_text() {
+        let mut preludes = Vec::new();
+        preludes.push(vec![json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"provisional","name":"Read","arguments":"{}"}})]);
+        for argument_event in ["response.function_call_arguments.delta","response.function_call_arguments.done"] {
+            let mut event = json!({"type":argument_event,"output_index":0});
+            event[if argument_event.ends_with(".delta") {"delta"} else {"arguments"}] = json!("{}");
+            preludes.push(vec![json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"provisional","name":"Read","arguments":""}}),event]);
+        }
+        preludes.push(vec![json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{}"})]);
+        preludes.push(vec![json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"streamed answer"})]);
+        for prelude in &preludes {
+            let mut state = RichStream::new(ApiFormat::OpenaiResponses);
+            let mut events = Vec::new();
+            for event in prelude {
+                state.accept(event.to_string().as_str(), &mut |event| events.push(event)).unwrap();
+            }
+            let terminal = json!({"type":"response.completed","response":{"status":"completed","output":[]}});
+            assert!(state.accept(terminal.to_string().as_str(), &mut |event| events.push(event)).is_err());
+            assert!(state.finish().is_err());
+            assert!(!events.iter().any(|event| matches!(event,RichEvent::ToolUse(_) | RichEvent::Complete(_))));
+        }
+        for output in [
+            json!([{"type":"message","content":[]}]),
+            json!([{"type":"message","content":[{"type":"output_text","text":"changed answer"}]}]),
+            json!([{"type":"function_call","call_id":"provisional","name":"Read"}]),
+            json!([{"type":"function_call","call_id":"provisional","name":"Read","arguments":""}]),
+        ] {
+            let tool = output[0]["type"] == "function_call";
+            let prelude = if tool {&preludes[0]} else {&preludes[4]};
+            let mut state = RichStream::new(ApiFormat::OpenaiResponses);
+            for event in prelude {
+                state.accept(event.to_string().as_str(), &mut |_| {}).unwrap();
+            }
+            let terminal = json!({"type":"response.completed","response":{"status":"completed","output":output}});
+            assert!(state.accept(terminal.to_string().as_str(), &mut |_| {}).is_err());
+        }
+        for prelude in &preludes[..3] {
+            let mut state = RichStream::new(ApiFormat::OpenaiResponses);
+            for event in prelude {
+                state.accept(event.to_string().as_str(), &mut |_| {}).unwrap();
+            }
+            let terminal = json!({"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","call_id":"provisional","name":"Read","arguments":"{}"}]}});
+            state.accept(terminal.to_string().as_str(), &mut |_| {}).unwrap();
+            assert_eq!(state.finish().unwrap().tool_calls.len(),1);
+        }
+    }
 
     #[test]
     fn adapters_carry_the_provider_message_id() {
@@ -5087,7 +6010,7 @@ mod tests {
 
     #[test]
     fn effort_wire_chat_distinguishes_explicit_levels_without_enabling_disabled_thinking() {
-        for effort in ["none", "low", "medium", "high", "max"] {
+        for effort in ["none", "low", "medium", "high", "xhigh", "max"] {
             let options = RichOptions {
                 reasoning_effort: Some(effort.into()),
                 ..Default::default()
@@ -5158,7 +6081,7 @@ mod tests {
 
     #[test]
     fn effort_wire_responses_none_max_and_summary_match_legacy() {
-        for effort in ["none", "low", "medium", "high", "max"] {
+        for effort in ["none", "low", "medium", "high", "xhigh", "max"] {
             let body = RESPONSES
                 .rich_body(
                     "fake-model",
@@ -5223,6 +6146,55 @@ mod tests {
             )
             .unwrap();
         assert!(disabled.get("reasoning").is_none());
+    }
+
+    #[test]
+    fn xhigh_anthropic_family_uses_declared_max_or_high_without_changing_max() {
+        let _guard = crate::env_guard::EnvGuard::set_multiple(&[
+            ("CLAUDE_CODE_ALWAYS_ENABLE_EFFORT", "0"),
+            ("CLAUDE_CODE_DISABLE_THINKING", "0"),
+            ("MAX_THINKING_TOKENS", ""),
+            (
+                "CLAUDE_CODE_MODEL_CAPABILITIES",
+                "fixture-max=effort,max_effort;fixture-high=effort;fixture-none=thinking",
+            ),
+        ]);
+        for kind in [
+            ProviderKind::Anthropic,
+            ProviderKind::Bedrock,
+            ProviderKind::Vertex,
+        ] {
+            for (model, expected) in [
+                ("claude-opus-4-6", Some("max")),
+                ("claude-sonnet-4-6", Some("high")),
+                ("claude-sonnet-4-5", None),
+                ("fixture-max", Some("max")),
+                ("fixture-high", Some("high")),
+                ("fixture-none", None),
+            ] {
+                for requested in ["xhigh", "max"] {
+                    let body = adapter_for(kind)
+                        .rich_body(
+                            model,
+                            32_000,
+                            &[RichMessage::user("hi")],
+                            &RichOptions {
+                                reasoning_effort: Some(requested.into()),
+                                thinking_mode: Some("adaptive".into()),
+                                ..Default::default()
+                            },
+                            false,
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        body.pointer("/output_config/effort")
+                            .and_then(Value::as_str),
+                        expected,
+                        "{kind:?}/{model}/{requested}: {body}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -6667,12 +7639,11 @@ mod tests {
         );
     }
 
-    /// Reasoning summaries stay in unsigned thinking blocks on both transports.
     #[test]
     fn responses_reasoning_item_is_carried_like_streaming() {
         let adapter = adapter(ApiFormat::OpenaiResponses);
         let wire = json!({"status":"completed","output":[
-            {"type":"reasoning","id":"rs-1","summary":[{"type":"summary_text","text":"trace"}]},
+            {"type":"reasoning","id":"rs-1","summary":[{"type":"summary_text","text":"trace"}],"encrypted_content":"fixture-trace"},
             {"type":"message","content":[{"type":"output_text","text":"hi"}]},
             {"type":"function_call","call_id":"c","name":"Read","arguments":"{}"}
         ]});
@@ -6684,15 +7655,12 @@ mod tests {
         assert_eq!(turn.tool_calls.len(), 1);
         match turn.content.as_slice() {
             [
-                ContentBlock::Thinking {
-                    thinking,
-                    signature,
-                },
+                ContentBlock::ResponsesReasoning(item),
                 ContentBlock::Text(text),
                 ContentBlock::ToolUse(_),
             ] => {
-                assert_eq!(thinking, "trace");
-                assert_eq!(signature, "", "the Responses wire never signs reasoning");
+                assert_eq!(item.summary_text(), "trace");
+                assert!(item.replay_value().is_err());
                 assert_eq!(text, "hi");
             }
             other => panic!("unexpected turn content: {other:?}"),
@@ -6707,22 +7675,22 @@ mod tests {
                 .unwrap(),
             "hi"
         );
-        // Empty summary opens nothing and does not fail the turn.
         let empty = adapter
             .turn(&json!({"status":"completed","output":[
-                {"type":"reasoning","id":"rs-2","summary":[]},
+                {"type":"reasoning","id":"rs-2","summary":[],"encrypted_content":"fixture-empty"},
                 {"type":"message","content":[{"type":"output_text","text":"hi"}]}
             ]}))
             .unwrap();
         // `ContentBlock` (api.rs:80) deliberately has no `PartialEq`, so
         // compare by shape instead of `assert_eq!` on the vec (E0369).
         match empty.content.as_slice() {
-            [ContentBlock::Text(text)] => assert_eq!(text, "hi"),
+            [ContentBlock::ResponsesReasoning(item), ContentBlock::Text(text)] => {
+                assert!(item.summary_text().is_empty());
+                assert_eq!(text, "hi");
+            }
             other => panic!("expected one text block, got {other:?}"),
         }
-        // Follow-up on the Responses wire drops the thinking block, so the
-        // carried summary cannot poison the next request.
-        let body = adapter
+        let replay = adapter
             .rich_body(
                 "m",
                 100,
@@ -6730,13 +7698,8 @@ mod tests {
                 &RichOptions::default(),
                 false,
             )
-            .unwrap();
-        let serialized = body.to_string();
-        assert!(
-            !serialized.contains("trace"),
-            "thinking must not replay: {serialized}"
-        );
-        assert!(serialized.contains("hi"));
+            ;
+        assert!(replay.is_err(), "unbound native source must be explicit");
     }
     #[test]
     fn function_tool_descriptions_are_opt_in_and_keep_the_original_schema() {
@@ -6930,21 +7893,13 @@ mod tests {
             1,
             "the turn completes and its tool call runs, not aborted at the thinking block"
         );
-        // A Responses reasoning item parses like the streaming path (unsigned
-        // thinking block); only the bespoke opaque `Reasoning` block — which
-        // this port manufactures for Chat/Gemini — still fails closed where
-        // it has no signed form (see the `reasoning` arms of
-        // `anthropic_blocks`/`response_items`/`gemini_parts`). Previously this
-        // asserted the item bailed with "replay"; that unconditional bail
-        // also refused text-only turns, and is superseded by
-        // `responses_reasoning_item_is_carried_like_streaming`.
         let responses_turn = adapter(ApiFormat::OpenaiResponses)
-            .turn(&json!({"status":"completed","output":[{"type":"reasoning","id":"rs-1","summary":[{"type":"summary_text","text":"trace"}]},{"type":"function_call","call_id":"c","name":"Read","arguments":"{}"}]}))
+            .turn(&json!({"status":"completed","output":[{"type":"reasoning","id":"rs-1","summary":[{"type":"summary_text","text":"trace"}],"encrypted_content":"fixture-trace"},{"type":"function_call","call_id":"c","name":"Read","arguments":"{}"}]}))
             .unwrap();
         assert_eq!(responses_turn.tool_calls.len(), 1);
         assert!(matches!(
             responses_turn.content[0],
-            ContentBlock::Thinking { .. }
+            ContentBlock::ResponsesReasoning(_)
         ));
         // The streaming `added` frame no longer fails: it opens no block (the
         // summary deltas do), matching legacy's `getEventThinkingDelta`.
@@ -6966,7 +7921,7 @@ mod tests {
             r#"{"type":"response.reasoning_summary_text.delta","item_id":"rs","output_index":0,"summary_index":0,"delta":"step one"}"#,
             r#"{"type":"response.reasoning_summary_text.done","item_id":"rs","output_index":0,"summary_index":0,"text":"step one"}"#,
             r#"{"type":"response.reasoning_summary_part.done","item_id":"rs","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":"step one"}}"#,
-            r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs","summary":[{"type":"summary_text","text":"step one"}]}}"#,
+            r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs","summary":[{"type":"summary_text","text":"step one"}],"encrypted_content":"fixture-step-one"}}"#,
             r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"message","id":"m"}}"#,
             r#"{"type":"response.output_text.delta","item_id":"m","output_index":1,"content_index":0,"delta":"answer"}"#,
             r#"{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":10,"output_tokens":5}}}"#,
@@ -6988,21 +7943,17 @@ mod tests {
         assert_eq!(turn.status, TurnStatus::Completed);
         match turn.content.as_slice() {
             [
-                ContentBlock::Thinking {
-                    thinking,
-                    signature,
-                },
+                ContentBlock::ResponsesReasoning(item),
                 ContentBlock::Text(text),
             ] => {
-                assert_eq!(thinking, "step one");
-                assert_eq!(signature, "", "the Responses wire never signs reasoning");
+                assert_eq!(item.summary_text(), "step one");
+                assert!(item.replay_value().is_err());
                 assert_eq!(text, "answer");
             }
             other => panic!("unexpected turn content: {other:?}"),
         }
         assert!(turn.tool_calls.is_empty());
-        // The next request must only replay the visible answer.
-        let body = adapter(ApiFormat::OpenaiResponses)
+        let replay = adapter(ApiFormat::OpenaiResponses)
             .rich_body(
                 "m",
                 100,
@@ -7010,16 +7961,8 @@ mod tests {
                 &RichOptions::default(),
                 false,
             )
-            .unwrap();
-        let inputs = body["input"].as_array().expect("Responses input array");
-        assert!(
-            inputs
-                .iter()
-                .all(|item| !matches!(item["type"].as_str(), Some("reasoning" | "thinking"))),
-            "the thinking block must not be replayed: {inputs:?}"
-        );
-        assert!(body.to_string().contains("answer"));
-        assert!(!body.to_string().contains("step one"));
+            ;
+        assert!(replay.is_err(), "unbound native source must not silently disappear");
     }
 
     #[test]
@@ -7034,7 +7977,7 @@ mod tests {
             r#"{"type":"response.output_text.done","output_index":1,"content_index":0,"text":"哈哈！"}"#,
             r#"{"type":"response.content_part.done","output_index":1,"content_index":0,"part":{"type":"output_text","text":"哈哈！"}}"#,
             r#"{"type":"response.output_item.done","output_index":1,"item":{"type":"message","content":[{"type":"output_text","text":"哈哈！"},{"type":"output_text","text":"嗨。"}]}}"#,
-            r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"考虑"},{"type":"summary_text","text":"好了"}]},{"type":"message","content":[{"type":"output_text","text":"哈哈！"},{"type":"output_text","text":"嗨。"}]},{"type":"message","content":[{"type":"output_text","text":"嗨。"}]}]}}"#,
+            r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"考虑"},{"type":"summary_text","text":"好了"}],"encrypted_content":"fixture-cn"},{"type":"message","content":[{"type":"output_text","text":"哈哈！"},{"type":"output_text","text":"嗨。"}]},{"type":"message","content":[{"type":"output_text","text":"嗨。"}]}]}}"#,
         ] {
             state
                 .accept(frame, &mut |event| match event {
@@ -7056,7 +7999,7 @@ mod tests {
         for frame in [
             r#"{"type":"response.reasoning_summary_text.delta","output_index":0,"delta":"checking"}"#,
             r#"{"type":"response.output_text.done","output_index":1,"content_index":0}"#,
-            r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"checking"}]},{"type":"message","content":[{"type":"output_text","text":"Hello!"}]}]}}"#,
+            r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"checking"}],"encrypted_content":"fixture-checking"},{"type":"message","content":[{"type":"output_text","text":"Hello!"}]}]}}"#,
         ] {
             state
                 .accept(frame, &mut |event| {
@@ -7302,13 +8245,8 @@ mod tests {
             json!({"index":0,"function":{"name":"Write","arguments":"{}"}}),
         ])
         .unwrap_err();
-        assert_eq!(error.to_string(), "invalid Chat tool arguments");
-        assert!(
-            error
-                .downcast_ref::<serde_json::Error>()
-                .unwrap()
-                .is_syntax()
-        );
+        assert!(InvalidProviderToolArguments::is(&error));
+        assert!(!error.downcast_ref::<InvalidProviderToolArguments>().unwrap().is_incomplete_json());
     }
 
     #[test]
@@ -7347,21 +8285,21 @@ mod tests {
         for (next, message) in [
             (
                 json!({"index":0,"function":{"name":"Write","arguments":{"content":"ignored"}}}),
-                "invalid Chat tool arguments delta",
+                "invalid provider tool arguments",
             ),
             (
                 json!({"index":0,"function":{"name":123}}),
-                "invalid Chat tool name delta",
+                "invalid provider tool arguments",
             ),
             (
                 json!({"index":0,"id":["new-id"]}),
-                "invalid Chat tool id delta",
+                "invalid provider tool arguments",
             ),
             (
                 json!({"index":0,"function":42}),
-                "invalid Chat tool function delta",
+                "invalid provider tool arguments",
             ),
-            (json!({"index":0,"type":"other"}), "invalid Chat tool type"),
+            (json!({"index":0,"type":"other"}), "invalid provider tool arguments"),
         ] {
             let error = finish_chat_deltas(&[first.clone(), next]).unwrap_err();
             assert!(error.to_string().contains(message), "{error}");
@@ -7569,38 +8507,99 @@ mod tests {
         assert_eq!(turn.stop_reason.as_deref(), Some("tool_use"));
     }
 
-    /// The realistic Responses two-item stream: an assistant message at
-    /// `output_index` 0 and a function call at `output_index` 1. The provider's
-    /// own indices happen to be disjoint here, but they are not the block order
-    /// legacy produces — legacy numbers every block off one arrival-order
-    /// counter (`openaiResponsesCompat.ts:355`, `:472`, `:441`) and ignores
-    /// `output_index` for text — so a call that streams *before* any text must
-    /// still lead the content, whichever index each item carries.
-    #[test]
-    fn responses_stream_orders_two_items_by_arrival_not_output_index() {
-        let mut stream = RichStream::new(ApiFormat::OpenaiResponses);
-        for frame in [
-            // The call is the second output item but arrives first.
-            r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","call_id":"c-2","name":"Bash","arguments":""}}"#,
-            r#"{"type":"response.function_call_arguments.delta","output_index":1,"delta":"{\"command\":\"ls\"}"}"#,
-            r#"{"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","call_id":"c-2","name":"Bash","arguments":"{\"command\":\"ls\"}"}}"#,
-            // The message item, index 0, streams after.
-            r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","role":"assistant"}}"#,
-            r#"{"type":"response.output_text.delta","output_index":0,"delta":"working"}"#,
-            r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"working"}]}}"#,
-            r#"{"type":"response.completed","response":{"status":"completed"}}"#,
-        ] {
-            stream.accept(frame, &mut |_| {}).unwrap();
+    fn response_item_arrival_permutations(values: &[usize]) -> Vec<Vec<usize>> {
+        if values.is_empty() {
+            return vec![Vec::new()];
         }
-        let turn = stream.finish().unwrap();
-        assert_eq!(turn.content.len(), 2);
-        assert!(
-            matches!(&turn.content[0], ContentBlock::ToolUse(call) if call.id == "c-2"),
-            "the block that opened first is first, whatever its output_index"
-        );
-        assert!(matches!(&turn.content[1], ContentBlock::Text(_)));
-        assert_eq!(turn.text(), "working");
-        assert_eq!(turn.tool_calls[0].input["command"], "ls");
+        let mut result = Vec::new();
+        for (position, value) in values.iter().enumerate() {
+            let remaining: Vec<_> = values
+                .iter()
+                .enumerate()
+                .filter_map(|(index, item)| (index != position).then_some(*item))
+                .collect();
+            for mut tail in response_item_arrival_permutations(&remaining) {
+                tail.insert(0, *value);
+                result.push(tail);
+            }
+        }
+        result
+    }
+
+    #[test]
+    fn responses_stream_canonical_item_and_tool_order_matches_json_across_arrival_permutations() {
+        let text = json!({"type":"message","id":"msg-order","role":"assistant","content":[{"type":"output_text","text":"working"}]});
+        let first = json!({"type":"function_call","id":"fc-first","call_id":"first","name":"Read","arguments":"{\"file_path\":\"first.txt\"}"});
+        let second = json!({"type":"function_call","id":"fc-second","call_id":"second","name":"Glob","arguments":"{\"pattern\":\"*.rs\"}"});
+        for with_native in [false, true] {
+            let mut output = vec![text.clone(), first.clone(), second.clone()];
+            if with_native {
+                output.insert(0, json!({"type":"reasoning","id":"rs-order","summary":[{"type":"summary_text","text":"Public ordering summary"}],"encrypted_content":"opaque-order-fixture"}));
+            }
+            let expected = adapter(ApiFormat::OpenaiResponses)
+                .turn(&json!({"status":"completed","output":output}))
+                .unwrap();
+            let ordinals: Vec<_> = (0..output.len()).collect();
+            for arrival in response_item_arrival_permutations(&ordinals) {
+                for terminal_manifest in [false, true] {
+                    for repeat_done in [false, true] {
+                        let mut stream = RichStream::new(ApiFormat::OpenaiResponses);
+                        let mut events = Vec::new();
+                        for ordinal in &arrival {
+                            let item = &output[*ordinal];
+                            let added = match item["type"].as_str().unwrap() {
+                                "function_call" => json!({"type":"function_call","id":item["id"],"call_id":item["call_id"],"name":item["name"],"arguments":""}),
+                                "message" => json!({"type":"message","id":item["id"],"role":"assistant"}),
+                                "reasoning" => json!({"type":"reasoning","id":item["id"]}),
+                                _ => unreachable!(),
+                            };
+                            stream.accept(
+                                json!({"type":"response.output_item.added","output_index":ordinal,"item":added}).to_string().as_str(),
+                                &mut |event| events.push(event),
+                            ).unwrap();
+                            match item["type"].as_str().unwrap() {
+                                "function_call" => {
+                                    stream.accept(
+                                        json!({"type":"response.function_call_arguments.delta","output_index":ordinal,"delta":item["arguments"]}).to_string().as_str(),
+                                        &mut |event| events.push(event),
+                                    ).unwrap();
+                                }
+                                "message" => {
+                                    stream.accept(
+                                        json!({"type":"response.output_text.delta","output_index":ordinal,"content_index":0,"delta":"working"}).to_string().as_str(),
+                                        &mut |event| events.push(event),
+                                    ).unwrap();
+                                }
+                                "reasoning" => {}
+                                _ => unreachable!(),
+                            }
+                            let done = json!({"type":"response.output_item.done","output_index":ordinal,"item":item});
+                            stream.accept(done.to_string().as_str(), &mut |event| events.push(event)).unwrap();
+                            if repeat_done {
+                                stream.accept(done.to_string().as_str(), &mut |event| events.push(event)).unwrap();
+                            }
+                        }
+                        assert!(!events.iter().any(|event| matches!(event, RichEvent::ToolUse(_) | RichEvent::Complete(_))));
+                        let mut response = json!({"status":"completed"});
+                        if terminal_manifest {
+                            response["output"] = json!(output);
+                        }
+                        stream.accept(
+                            json!({"type":"response.completed","response":response}).to_string().as_str(),
+                            &mut |event| events.push(event),
+                        ).unwrap();
+                        let actual = stream.finish().unwrap();
+                        assert_eq!(actual.content, expected.content, "arrival={arrival:?}, native={with_native}, terminal={terminal_manifest}, duplicate_done={repeat_done}");
+                        assert_eq!(actual.tool_calls, expected.tool_calls);
+                        assert_eq!(actual.tool_calls.iter().map(|call| call.id.as_str()).collect::<Vec<_>>(), ["first", "second"]);
+                        assert_eq!(actual.tool_calls[0].input["file_path"], "first.txt");
+                        assert_eq!(actual.tool_calls[1].input["pattern"], "*.rs");
+                        assert_eq!(actual.stop_reason, expected.stop_reason);
+                        assert_eq!(actual.status, expected.status);
+                    }
+                }
+            }
+        }
     }
 
     /// Non-stream Responses stop reason: legacy has no non-stream reader either,
@@ -7965,9 +8964,52 @@ mod tests {
                 r#"{"type":"content_block_delta","index":3,"delta":{"type":"thinking_delta","thinking":"orphan"}}"#,
                 &mut |_| {},
             )
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("Content block not found"), "{error}");
+            .unwrap_err();
+        assert!(InvalidProviderToolArguments::is(&error), "{error:#}");
+    }
+
+    #[test]
+    fn signed_recovery_boundary_survives_user_interruption_normalization() {
+        let native_blocks = vec![
+            json!({"type":"thinking","thinking":"retained response A","signature":"sig-interrupted-recovery-A"}),
+            json!({"type":"redacted_thinking","data":"opaque-interrupted-recovery-A"}),
+        ];
+        let first = adapter(ApiFormat::Anthropic).turn(&json!({
+            "content":native_blocks,
+            "stop_reason":"end_turn",
+        })).unwrap();
+        let mut recovery = crate::query_helpers::FinalAnswerRecovery::default();
+        let options = RichOptions::default();
+        assert!(recovery.observe(&first, &options, false).unwrap());
+        let exchange = recovery.take_anthropic_recovery_history(&first, &options, false, false)
+            .expect("complete native-only response creates a controlled recovery exchange");
+        let mut history = vec![RichMessage::user("original request")];
+        history.extend(exchange);
+        history.push(RichMessage::user(crate::bridge_init::INTERRUPT_MESSAGE));
+        history.push(RichMessage::user("continue after interruption"));
+
+        let normalized = crate::messages::normalize_history_for_api(&history);
+        let body = adapter(ApiFormat::Anthropic).rich_body(
+            "claude-opus-4-6", 32_000, &normalized, &options, false,
+        ).unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        let retained: Vec<_> = messages.iter().filter(|message| {
+            message["role"] == "assistant" && message["content"].as_array().is_some_and(|blocks| {
+                blocks.iter().any(|block| block["signature"] == "sig-interrupted-recovery-A")
+            })
+        }).collect();
+        assert_eq!(retained.len(), 1, "normalizing later user messages must not orphan the controlled native response: {body}");
+        assert_eq!(retained[0]["content"], json!(native_blocks), "response A must retain its exact native block sequence");
+        let all_blocks: Vec<_> = messages.iter().flat_map(|message| {
+            message["content"].as_array().into_iter().flatten()
+        }).collect();
+        assert_eq!(all_blocks.iter().filter(|block| block["signature"] == "sig-interrupted-recovery-A").count(), 1);
+        assert_eq!(all_blocks.iter().filter(|block| block["data"] == "opaque-interrupted-recovery-A").count(), 1);
+        let texts = messages.iter().flat_map(|message| {
+            message["content"].as_array().into_iter().flatten()
+        }).filter_map(|block| block["text"].as_str()).collect::<Vec<_>>();
+        assert!(texts.iter().any(|text| text.contains(crate::bridge_init::INTERRUPT_MESSAGE)));
+        assert!(texts.iter().any(|text| text.contains("continue after interruption")));
     }
 
     /// The full loop: a streamed signed-thinking + tool_use turn is replayed on
@@ -8096,14 +9138,10 @@ mod tests {
         }
     }
 
-    /// An output-token cut can land mid-`tool_use`, leaving truncated JSON in
-    /// the accumulated arguments. Legacy does not fail there: `parsed ?? {}`
-    /// (`src/utils/messages.ts:2694`), whose comment states "We fall back to {}
-    /// which means downstream validation sees empty input". The port used to
-    /// bail (`incomplete streamed tool arguments`), turning a recoverable cut
-    /// into a dead run — the case `is_output_limit_stop` exists to handle.
+    /// Preserve output-limit recovery without fabricating an executable empty
+    /// object from a partially generated tool call.
     #[test]
-    fn truncated_streamed_tool_input_falls_back_to_an_empty_object() {
+    fn malformed_tool_arguments_output_cut_without_a_dispatched_call_recovers() {
         let mut state = RichStream::new(ApiFormat::Anthropic);
         for frame in [
             r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"Write","input":{}}}"#,
@@ -8116,18 +9154,12 @@ mod tests {
         let turn = state
             .finish()
             .expect("a cut mid-tool-call must not fail the stream");
-        assert_eq!(turn.tool_calls.len(), 1, "the call survives");
-        assert_eq!(
-            turn.tool_calls[0].input,
-            json!({}),
-            "unparseable streamed input becomes the empty object, as legacy"
-        );
-        // The truncation is still reported, so the loop can resume it.
-        assert_eq!(turn.status, TurnStatus::Incomplete("max_tokens".into()));
+        assert!(turn.tool_calls.is_empty());
+        assert!(!turn.content.iter().any(|block| matches!(block, ContentBlock::ToolUse(_))));
+        assert_eq!(turn.status, TurnStatus::TruncatedToolBatch);
     }
 
-    /// The fallback is only for input that CANNOT parse. A value that parses to
-    /// a non-object is still refused, because every tool's schema is an object.
+    /// Every tool's schema is an object; parseable scalars are not zero args.
     #[test]
     fn a_parsed_non_object_tool_input_is_still_refused() {
         let mut state = RichStream::new(ApiFormat::Anthropic);
@@ -8144,7 +9176,7 @@ mod tests {
                 .finish()
                 .unwrap_err()
                 .to_string()
-                .contains("invalid or duplicate streamed provider tool call"),
+                .contains("invalid provider tool arguments"),
             "a well-formed non-object input must not be silently emptied"
         );
     }

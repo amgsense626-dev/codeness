@@ -63,6 +63,14 @@ jobs:
           choco install ripgrep --no-progress -y
           "CODENESS_RIPGREP_PATH=C:\ProgramData\chocolatey\bin\rg.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
+      - name: Test filtered source export and archive
+        shell: pwsh
+        run: |
+          $env:CODENESS_TEST_STORAGE_ROOT = Join-Path $env:RUNNER_TEMP 'codeness-source-tests'
+          New-Item -ItemType Directory -Force -Path $env:CODENESS_TEST_STORAGE_ROOT | Out-Null
+          python -m unittest discover -s tests -p 'test_*source.py' -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Cache cargo registry
         uses: actions/cache@v4
         with:

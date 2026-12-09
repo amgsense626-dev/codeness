@@ -39,7 +39,7 @@ pub struct PromptModelInfo {
 /// prefix reaches the model only as noise: the child copies it into commands
 /// and its final report, where it is not the spelling the user or the shell
 /// uses. Strip it the same way the memory-file loader already does.
-fn display_path(path: &Path) -> String {
+pub(crate) fn display_path(path: &Path) -> String {
     let text = path.to_string_lossy();
     if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
         return format!(r"\\{rest}");

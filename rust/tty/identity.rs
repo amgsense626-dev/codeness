@@ -307,13 +307,20 @@ impl Identity {
         from: &super::request_footer::RequestFooter,
         now: std::time::Instant,
     ) {
-        let model = self.concrete_model().to_owned();
-        let wire = self
-            .wire_provider
-            .unwrap_or(crate::api::ProviderKind::Anthropic);
+        // The live band owns a clone of the footer while the host handles a
+        // request. A provider fallback can switch that clone to a new
+        // deployment, so adopt its model before folding usage into the idle
+        // prompt. Otherwise busy and idle state display different models and
+        // context capacities after fallback.
+        let model = from.model().to_owned();
+        let wire = from.wire();
         let footer = self
             .footer
             .get_or_insert_with(|| super::request_footer::RequestFooter::new(&model, wire));
+        footer.set_model(&model, wire);
+        self.model = crate::model_tiers::render_capability_label(&model);
+        self.model_id = Some(model);
+        self.wire_provider = Some(wire);
         footer.usage.commit(&from.usage, now);
     }
 

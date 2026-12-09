@@ -1685,6 +1685,12 @@ const CREDENTIAL_ENVELOPE_FIELD: &str = "codenessCredential";
 const CREDENTIAL_ENVELOPE_VERSION: u32 = 1;
 const DPAPI_CURRENT_USER_PROTECTION: &str = "dpapi-current-user";
 const DPAPI_CREDENTIAL_ENTROPY: &[u8] = b"codeness.credential.v1";
+/// Pre-rename envelope written by daily-driver builds before the codeness
+/// rename (`claudexCredential`, legacy DPAPI entropy). Readers accept it so
+/// existing credential files keep working across the rename; writers always
+/// emit the current envelope, migrating files on the next write.
+const LEGACY_CREDENTIAL_ENVELOPE_FIELD: &str = "claudexCredential";
+const LEGACY_DPAPI_CREDENTIAL_ENTROPY: &[u8] = b"claudex.credential.v1";
 
 /// One token-endpoint request as data: where it goes, the `Content-Type`
 /// header, and the JSON body in legacy's key order.
@@ -2376,7 +2382,7 @@ struct StoredCredentialEnvelope {
 
 #[cfg(windows)]
 pub mod dpapi {
-    use super::DPAPI_CREDENTIAL_ENTROPY;
+    use super::{DPAPI_CREDENTIAL_ENTROPY, LEGACY_DPAPI_CREDENTIAL_ENTROPY};
     use anyhow::{Context, Result, bail};
     use std::ffi::c_void;
     use std::ptr::{null, null_mut};
@@ -2448,8 +2454,12 @@ pub mod dpapi {
     }
 
     pub fn protect(plaintext: &[u8]) -> Result<Vec<u8>> {
+        protect_with(plaintext, DPAPI_CREDENTIAL_ENTROPY)
+    }
+
+    pub(super) fn protect_with(plaintext: &[u8], entropy_bytes: &[u8]) -> Result<Vec<u8>> {
         let input = blob(plaintext)?;
-        let entropy = blob(DPAPI_CREDENTIAL_ENTROPY)?;
+        let entropy = blob(entropy_bytes)?;
         let mut output = DataBlob {
             cb_data: 0,
             pb_data: null_mut(),
@@ -2477,8 +2487,19 @@ pub mod dpapi {
     }
 
     pub fn unprotect(ciphertext: &[u8]) -> Result<Vec<u8>> {
+        unprotect_with(ciphertext, DPAPI_CREDENTIAL_ENTROPY)
+    }
+
+    /// Decrypt an envelope written before the codeness rename (legacy DPAPI
+    /// entropy). Fallback only — `protect` always uses the current entropy,
+    /// so rewritten files migrate automatically.
+    pub fn unprotect_legacy(ciphertext: &[u8]) -> Result<Vec<u8>> {
+        unprotect_with(ciphertext, LEGACY_DPAPI_CREDENTIAL_ENTROPY)
+    }
+
+    fn unprotect_with(ciphertext: &[u8], entropy_bytes: &[u8]) -> Result<Vec<u8>> {
         let input = blob(ciphertext)?;
-        let entropy = blob(DPAPI_CREDENTIAL_ENTROPY)?;
+        let entropy = blob(entropy_bytes)?;
         let mut output = DataBlob {
             cb_data: 0,
             pb_data: null_mut(),
@@ -2523,6 +2544,16 @@ fn protect_credential_payload(_plaintext: &[u8]) -> Result<Vec<u8>> {
 
 #[cfg(not(windows))]
 fn unprotect_credential_payload(_ciphertext: &[u8]) -> Result<Vec<u8>> {
+    bail!("Windows DPAPI credential protection is unavailable on this target")
+}
+
+#[cfg(windows)]
+fn unprotect_legacy_credential_payload(ciphertext: &[u8]) -> Result<Vec<u8>> {
+    dpapi::unprotect_legacy(ciphertext)
+}
+
+#[cfg(not(windows))]
+fn unprotect_legacy_credential_payload(_ciphertext: &[u8]) -> Result<Vec<u8>> {
     bail!("Windows DPAPI credential protection is unavailable on this target")
 }
 
@@ -2575,7 +2606,13 @@ pub(crate) fn read_private_credential_file(
     let document = strip_utf8_bom(&bytes);
     let value: serde_json::Value = serde_json::from_slice(document)
         .with_context(|| format!("invalid {what} {}; {recovery}", path.display()))?;
-    let Some(envelope_value) = value.get(CREDENTIAL_ENVELOPE_FIELD) else {
+    // Accept the pre-rename envelope field too, so credential files written
+    // by daily-driver builds before the codeness rename keep decrypting
+    // after an upgrade instead of stranding the user signed out.
+    let envelope_value = value
+        .get(CREDENTIAL_ENVELOPE_FIELD)
+        .or_else(|| value.get(LEGACY_CREDENTIAL_ENVELOPE_FIELD));
+    let Some(envelope_value) = envelope_value else {
         return Ok(document.to_vec());
     };
     let envelope: StoredCredentialEnvelope = serde_json::from_value(envelope_value.clone())
@@ -2606,12 +2643,17 @@ pub(crate) fn read_private_credential_file(
                 path.display()
             )
         })?;
-    let plaintext = unprotect_credential_payload(&encrypted).with_context(|| {
-        format!(
-            "could not decrypt protected {what} {} for the current Windows user; {recovery}",
-            path.display()
-        )
-    })?;
+    // Legacy envelopes were protected with the pre-rename DPAPI entropy;
+    // try the current entropy first, then the legacy one, so either era's
+    // file decrypts for the current user.
+    let plaintext = unprotect_credential_payload(&encrypted)
+        .or_else(|_| unprotect_legacy_credential_payload(&encrypted))
+        .with_context(|| {
+            format!(
+                "could not decrypt protected {what} {} for the current Windows user; {recovery}",
+                path.display()
+            )
+        })?;
     if plaintext.len() as u64 > max_bytes {
         bail!(
             "decrypted {what} {} exceeded the {max_bytes}-byte limit; {recovery}",
@@ -8917,6 +8959,42 @@ mod tests {
         // version of this test asserted `Ok("ab")` and contradicted both its own
         // comment and legacy.
         assert!(parse_manual_oauth_code("ab#cd#state-9", "state-9").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn legacy_claudex_envelope_files_still_decrypt() {
+        // Daily-driver builds before the codeness rename wrote
+        // `claudexCredential` envelopes with legacy DPAPI entropy. An
+        // upgraded binary must keep reading those files (accepting the
+        // legacy field and entropy) instead of stranding the user signed
+        // out — writes still emit only the current envelope.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".credentials.json");
+        let plaintext = br#"{"claudeAiOauth":{"accessToken":"legacy-secret"}}"#;
+        let encrypted = super::dpapi::protect_with(
+            plaintext,
+            super::LEGACY_DPAPI_CREDENTIAL_ENTROPY,
+        )
+        .unwrap();
+        let document = serde_json::json!({
+            super::LEGACY_CREDENTIAL_ENVELOPE_FIELD: {
+                "version": super::CREDENTIAL_ENVELOPE_VERSION,
+                "protection": super::DPAPI_CURRENT_USER_PROTECTION,
+                "payload": URL_SAFE_NO_PAD.encode(encrypted),
+            }
+        });
+        fs::write(&path, document.to_string()).unwrap();
+        assert_eq!(
+            read_private_credential_file(
+                &path,
+                MAX_STORED_OAUTH_BYTES,
+                "credentials",
+                "run `codeness auth login` to replace the file",
+            )
+            .unwrap(),
+            plaintext
+        );
     }
 
     #[test]

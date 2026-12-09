@@ -184,8 +184,10 @@ pub fn simple_system_section() -> String {
     text("system")
 }
 
-/// `getSimpleDoingTasksSection`; the `ant` asset carries the internal-only
-/// comment, assertiveness, truthful-reporting and `/issue` bullets.
+/// `getSimpleDoingTasksSection`; the `ant` asset additionally carries the
+/// internal-only comment-policy, assertiveness and `/issue` bullets. The
+/// verify-before-completion and truthful-reporting bullets are public in
+/// both variants (see the `doing` asset in source_sections.json).
 pub fn simple_doing_tasks_section(internal_user: bool) -> String {
     text(if internal_user { "doing_ant" } else { "doing" })
 }
@@ -771,15 +773,15 @@ mod tests {
         for (name, expected) in [
             (
                 "normal",
-                "e9f762c5551d7b9f2dafddf8fcb916aeb4ba04ea15f8913e931c68c84aedae25",
+                "33b84f98af5bfec9601ca2807ea1db3809b45076d037921e17239ff3fc255d3c",
             ),
             (
                 "all-session-guidance",
-                "abc2be4a8843237db2eaa2a6a8f27e3ee362593a899fcece505177b36ecfe3ae",
+                "04cc87672e2cd2898440b49f21c2c27f0df66dcd2dfdcdedf47448f22650c9af",
             ),
             (
                 "no-tools",
-                "f3036ce922e4a2269e4956b9392660ba51e43253801cd981fca96dd581153396",
+                "52e9370a65176b99195ad68c4fbcbf72f7eadc3285e2607d6fed2b632efa7742",
             ),
             (
                 "bare",
@@ -791,27 +793,27 @@ mod tests {
             ),
             (
                 "coding-style",
-                "0777a49db4a106f44f13cb4b57a95c6a4d2c91de20b666d9926c126758ea09c6",
+                "4d0fd67c79dfbdb3e757bb030734bf946469058082433f4ca5e25836b566012f",
             ),
             (
                 "memory-scratchpad-mcp",
-                "4fdfe4e2b9e4c2044808732991fd17b3905023e12b06f717f672286dfe33efb5",
+                "79740e539fa5fdb911a07180551c5554a0069dcf0a6604ce440b356ddc992a89",
             ),
             (
                 "mcp-delta",
-                "f3036ce922e4a2269e4956b9392660ba51e43253801cd981fca96dd581153396",
+                "52e9370a65176b99195ad68c4fbcbf72f7eadc3285e2607d6fed2b632efa7742",
             ),
             (
                 "repl",
-                "bbc3f58ad91f7a66528e1d5f448c33b33f6c44e9a075de8bea7a32f21a3d6443",
+                "6706ebf92b5c52328046bd01e03d07b753cab18089281a0303e3061de789e15b",
             ),
             (
                 "embedded",
-                "ad97dd11ea7a742e6864f1a5fe2aa066d6590172bd761596f285002a8aad8d50",
+                "dfde79481ca5c815fd8675823930dcdc208ff103f3a87ea6c16139655cca3058",
             ),
             (
                 "fork",
-                "9e8e5c3f0b9df8de5fa96f91d3b1fdc5aa9a726de93d6f0d69124180838bbe8d",
+                "482f0d14326ecf3767146c120342045d5f471fb8621594f8da0bacdc2742f47d",
             ),
             (
                 "ant",

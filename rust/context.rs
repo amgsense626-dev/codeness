@@ -1,5 +1,10 @@
 //! Request-only conversation context from `src/context.ts` and `utils/api.ts`.
-use std::{fs, path::Path, process::Command, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
@@ -25,10 +30,36 @@ pub struct ConversationContext {
 }
 
 impl ConversationContext {
-    pub fn load(
+    pub fn load<F: Fn() -> bool + Sync>(
         options: &Options,
         custom_system: bool,
-        cancelled: &impl Fn() -> bool,
+        cancelled: &F,
+    ) -> Result<Self> {
+        if std::env::var("NODE_ENV").as_deref() == Ok("test") {
+            return Ok(Self::default());
+        }
+        if cancelled() {
+            bail!("conversation context loading cancelled");
+        }
+        let paths = SettingsPaths::resolve_with_settings(options.settings.as_deref())?;
+        Self::load_at(
+            &paths,
+            &options.add_dir,
+            options.bare,
+            custom_system,
+            cancelled,
+        )
+    }
+
+    /// Load request-only context for a canonical workspace while retaining the
+    /// parent session's homes and explicit --settings source. Child runs must
+    /// change paths.cwd rather than changing the process working directory.
+    pub(crate) fn load_at<F: Fn() -> bool + Sync>(
+        paths: &SettingsPaths,
+        add_dir: &[PathBuf],
+        bare: bool,
+        custom_system: bool,
+        cancelled: &F,
     ) -> Result<Self> {
         // The legacy transport suppresses meta context under NODE_ENV=test.
         if std::env::var("NODE_ENV").as_deref() == Ok("test") {
@@ -37,10 +68,9 @@ impl ConversationContext {
         if cancelled() {
             bail!("conversation context loading cancelled");
         }
-        let paths = SettingsPaths::resolve_with_settings(options.settings.as_deref())?;
         let enabled = config::enabled_setting_sources();
-        let policy = config::local_policy_sources(&paths);
-        let merged = config::load_settings_with_errors(&paths, &enabled, &policy, None).settings;
+        let policy = config::local_policy_sources(paths);
+        let merged = config::load_settings_with_errors(paths, &enabled, &policy, None).settings;
         let excludes: Vec<String> = merged["claudeMdExcludes"]
             .as_array()
             .into_iter()
@@ -48,23 +78,23 @@ impl ConversationContext {
             .filter_map(Value::as_str)
             .map(str::to_owned)
             .collect();
-        let bare = options.bare || config::env_truthy("CLAUDE_CODE_SIMPLE");
+        let bare = bare || config::env_truthy("CLAUDE_CODE_SIMPLE");
         let additional = if config::env_truthy("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD") {
-            options.add_dir.clone()
+            add_dir.to_vec()
         } else {
             Vec::new()
         };
         let files = if config::env_truthy("CLAUDE_CODE_DISABLE_CLAUDE_MDS")
-            || (bare && options.add_dir.is_empty())
+            || (bare && add_dir.is_empty())
         {
             Vec::new()
         } else {
             validate_exclusions(&excludes)?;
             agents::load_memory_files_with_options_cancellable(
-                &paths,
+                paths,
                 &enabled,
                 &MemoryLoadOptions {
-                    include_external: external_includes_approved(&paths),
+                    include_external: external_includes_approved(paths),
                     discover_standard: !bare,
                     walk_ancestors: true,
                     additional_directories: additional,
@@ -369,7 +399,7 @@ fn git_status_section(
     snapshot().map(|snapshot| format!("gitStatus: {snapshot}"))
 }
 
-fn git_output(cwd: &Path, args: &[&str], cancelled: &impl Fn() -> bool) -> Option<String> {
+fn git_output<F: Fn() -> bool + Sync>(cwd: &Path, args: &[&str], cancelled: &F) -> Option<String> {
     // `execFileNoThrow(gitExe(), …)` (`src/context.ts:64-76`).
     let mut command = Command::new(crate::git_state::git_exe());
     command
@@ -383,7 +413,7 @@ fn git_output(cwd: &Path, args: &[&str], cancelled: &impl Fn() -> bool) -> Optio
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
-fn git_snapshot(cwd: &Path, cancelled: &impl Fn() -> bool) -> Option<String> {
+fn git_snapshot<F: Fn() -> bool + Sync>(cwd: &Path, cancelled: &F) -> Option<String> {
     // `getGitStatus` (`src/context.ts:36-111`) gates on `getIsGit()` and reads
     // the branch and default branch through `getBranch()`/`getDefaultBranch()`
     // (`src/context.ts:62-63`), which read `.git/HEAD`, `refs/remotes/origin/HEAD`
@@ -393,9 +423,22 @@ fn git_snapshot(cwd: &Path, cancelled: &impl Fn() -> bool) -> Option<String> {
     }
     let branch = crate::git_state::get_branch(cwd);
     let main = crate::git_state::get_default_branch(cwd);
-    let status = git_output(cwd, &["status", "--short"], cancelled).unwrap_or_default();
-    let log = git_output(cwd, &["log", "--oneline", "-n", "5"], cancelled).unwrap_or_default();
-    let user = git_output(cwd, &["config", "user.name"], cancelled).unwrap_or_default();
+    // The three probes are independent processes with individual 3s
+    // bounds; run them concurrently so startup latency is the slowest
+    // probe, not the sum. Output assembly order below is unchanged.
+    let (status, log, user) = std::thread::scope(|scope| {
+        let status = scope.spawn(|| git_output(cwd, &["status", "--short"], cancelled));
+        let log = scope.spawn(|| git_output(cwd, &["log", "--oneline", "-n", "5"], cancelled));
+        let user = scope.spawn(|| git_output(cwd, &["config", "user.name"], cancelled));
+        (
+            status.join().ok().flatten(),
+            log.join().ok().flatten(),
+            user.join().ok().flatten(),
+        )
+    });
+    let status = status.unwrap_or_default();
+    let log = log.unwrap_or_default();
+    let user = user.unwrap_or_default();
     let status = truncate_git_status(&status);
     let mut sections = vec![
         "This is the git status at the start of the conversation. Note that this status is a snapshot in time, and will not update during the conversation.".to_owned(),

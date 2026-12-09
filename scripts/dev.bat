@@ -1,7 +1,9 @@
 @echo off
 REM Quick development workflow script
 
-setlocal
+setlocal EnableExtensions DisableDelayedExpansion
+pushd "%~dp0.." || exit /b 1
+set "rc=0"
 
 echo ========================================
 echo CodeNess Development Helper
@@ -40,47 +42,59 @@ goto end
 
 :build
 echo Building debug version...
-cargo build
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0workspace.ps1" run build --locked
+set "rc=%errorlevel%"
 goto end
 
 :run
 echo Building and running...
-shift
-cargo run %*
+REM The helper's first argument is already Cargo's `run` command.
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0workspace.ps1" -Interactive run %*
+set "rc=%errorlevel%"
 goto end
 
 :test
 echo Running tests...
-cargo test -- --nocapture
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0workspace.ps1" run test --locked -- --nocapture
+set "rc=%errorlevel%"
 goto end
 
 :check
 echo Running quick compile check...
-cargo check
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0workspace.ps1" run check --locked
+set "rc=%errorlevel%"
 goto end
 
 :fmt
 echo Formatting code...
-cargo fmt
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0workspace.ps1" run fmt
+if errorlevel 1 goto failed
 echo Checking formatting...
-cargo fmt -- --check
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0workspace.ps1" run fmt -- --check
+set "rc=%errorlevel%"
 goto end
 
 :clippy
 echo Running clippy linter...
-cargo clippy --all-targets --all-features
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0workspace.ps1" run clippy --locked --all-targets --all-features
+set "rc=%errorlevel%"
 goto end
 
 :clean
 echo Cleaning build artifacts...
-cargo clean
-echo Cleaned successfully.
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0workspace.ps1" clean -CargoTarget
+set "rc=%errorlevel%"
 goto end
 
 :doc
 echo Generating documentation...
-cargo doc --no-deps --open
+powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0workspace.ps1" run doc --locked --no-deps --open
+set "rc=%errorlevel%"
 goto end
 
+:failed
+set "rc=%errorlevel%"
+
 :end
-endlocal
+popd
+exit /b %rc%
