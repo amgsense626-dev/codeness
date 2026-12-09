@@ -150,14 +150,7 @@ rust/model_tiers/routes.rs
 rust/native_installer.rs
 rust/output.rs
 rust/output_styles.rs
-rust/perf/alerting.rs
-rust/perf/dashboard.rs
-rust/perf/diagnostic.rs
-rust/perf/examples.rs
-rust/perf/metrics.rs
 rust/perf/mod.rs
-rust/perf/storage.rs
-rust/perf/system_collector.rs
 rust/permission_prompt.rs
 rust/permission_updates.rs
 rust/permissions.rs

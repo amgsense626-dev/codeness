@@ -8352,7 +8352,7 @@ const MAX_COMPACT_INSTRUCTIONS: usize = 4 * 1024;
 /// 120k tokens, while 120k chars of English prose is ~30k, so the same constant
 /// meant two very different fractions of the summarizer's window. Tokens are
 /// what the provider bills and what the model can hold.
-const MAX_COMPACT_TRANSCRIPT_TOKENS: usize = 60_000;
+const MAX_COMPACT_TRANSCRIPT_TOKENS: usize = 200_000;
 
 /// Input-side token count of one provider turn. Each provider names the field
 /// differently, so all three spellings are accepted and `None` is honest about
@@ -8650,12 +8650,8 @@ fn request_compact_summary(
     // one-shot client flattens the transcript into the message because Rust
     // has no fork-with-prompt-cache path yet. The transcript suffix is our
     // wording, not legacy's.
-    let prompt = format!(
-        "{}\n\nConversation to summarize:\n{}",
-        compact::get_compact_prompt((!instructions.is_empty()).then_some(instructions)),
-        transcript,
-    );
-    request_summary_text(client, &prompt, cancel)
+    let prompt_head = compact::get_compact_prompt((!instructions.is_empty()).then_some(instructions));
+    request_summary_text(client, &prompt_head, transcript, cancel)
 }
 
 /// `/rewind`'s "Summarize from here" request
@@ -8675,33 +8671,68 @@ fn request_partial_compact_summary(
     if instructions.is_some_and(|text| text.chars().count() > MAX_COMPACT_INSTRUCTIONS) {
         bail!("compact instructions cannot exceed {MAX_COMPACT_INSTRUCTIONS} characters");
     }
-    let prompt = format!(
-        "{}\n\nConversation to summarize:\n{}",
-        compact::get_partial_compact_prompt(instructions, direction),
-        transcript,
-    );
-    request_summary_text(client, &prompt, cancel)
+    let prompt_head = compact::get_partial_compact_prompt(instructions, direction);
+    request_summary_text(client, &prompt_head, transcript, cancel)
+}
+
+/// Drop the oldest part of a flattened compaction transcript: at least a
+/// quarter of it, and at least the provider-reported token gap (converted
+/// at 4 UTF-16 units per token, the estimate's own ratio) plus a tenth.
+/// The cut lands just after the first newline at or past the target, so
+/// a record is never severed mid-line.
+fn drop_oldest_transcript(transcript: &str, token_gap: u64) -> String {
+    let total = crate::session_memory::utf16_len(transcript);
+    if total == 0 {
+        return String::new();
+    }
+    let by_gap = (token_gap as usize)
+        .saturating_mul(4)
+        .saturating_add(total / 10);
+    let drop_units = by_gap.max(total / 4).min(total);
+    let mut seen = 0usize;
+    let mut cut = transcript.len();
+    for (index, ch) in transcript.char_indices() {
+        seen += 1 + usize::from(u32::from(ch) > 0xFFFF);
+        if seen >= drop_units {
+            cut = match transcript[index..].find('\n') {
+                Some(offset) => index + offset + 1,
+                None => transcript.len(),
+            };
+            break;
+        }
+    }
+    let mut out = String::from("[...earlier conversation omitted (prompt-too-long retry)...]\n");
+    out.push_str(&transcript[cut.min(transcript.len())..]);
+    out
 }
 
 /// The shared provider call both compact prompts use: one system turn,
 /// one prompt turn, the token-limit retry, and the empty-response guard.
 fn request_summary_text(
     client: &ApiClient,
-    prompt: &str,
+    prompt_head: &str,
+    transcript: &str,
     cancel: &api::CancellationToken,
 ) -> Result<String> {
-    let request = vec![
-        Message::system(
-            "You produce loss-aware conversation handoff summaries for context compaction."
-                .to_owned(),
-        ),
-        Message::user(prompt),
-    ];
     // A compaction request can itself exceed the provider limit when the
-    // conversation is unusually dense.  Legacy retries that request after
-    // dropping whole API rounds from the head; keep the retry inside the
-    // summary helper so manual and automatic compaction share the same path.
-    let summary = api::compact_prompt_too_long_retry(&request, |messages| {
+    // conversation is unusually dense. Legacy retries after dropping
+    // whole API rounds from the head of the REAL history; this port sends
+    // a flattened transcript inside one user message, where round-dropping
+    // can only delete the whole request. So the retry operates on the
+    // transcript itself: on prompt-too-long, drop the oldest records by
+    // (at least) the provider-reported token gap and rebuild the prompt.
+    // Manual and automatic compaction share this path.
+    let mut transcript = transcript.to_owned();
+    let mut ptl_attempts = 0i64;
+    loop {
+        let prompt = format!("{prompt_head}\n\nConversation to summarize:\n{transcript}");
+        let request = vec![
+            Message::system(
+                "You produce loss-aware conversation handoff summaries for context compaction."
+                    .to_owned(),
+            ),
+            Message::user(&prompt),
+        ];
         // Legacy's summarizer forces thinking off
         // (`src/services/compact/compact.ts:1305` —
         // `thinkingConfig: { type: 'disabled' as const }`), and legacy derives
@@ -8711,21 +8742,38 @@ fn request_summary_text(
         // (`:1639-1643`). The plain `send_cancelable` has no way to say so — it
         // never sees a `RichOptions` — so the aux intent carries it. See
         // `AuxThinking`.
-        client.send_complete_cancelable_aux(messages, cancel, api::AuxThinking::Disabled)
-    })
-    .map_err(
-        |error| match compact::compact_summary_failure_text(&error) {
-            Some(text) => anyhow::anyhow!("{text}"),
-            None => error,
-        },
-    )?;
-    if summary.trim().is_empty() {
-        bail!("{}", compact::ERROR_MESSAGE_NO_SUMMARY);
+        match client.send_complete_cancelable_aux(&request, cancel, api::AuxThinking::Disabled) {
+            Ok(summary) => {
+                if summary.trim().is_empty() {
+                    bail!("{}", compact::ERROR_MESSAGE_NO_SUMMARY);
+                }
+                if api::starts_with_api_error_prefix(&summary) {
+                    bail!("{summary}");
+                }
+                return Ok(summary);
+            }
+            Err(error) => {
+                let gap = error
+                    .downcast_ref::<api::ProviderError>()
+                    .and_then(api::ProviderError::prompt_too_long);
+                ptl_attempts += 1;
+                let Some(verdict) = gap else {
+                    return Err(match compact::compact_summary_failure_text(&error) {
+                        Some(text) => anyhow::anyhow!("{text}"),
+                        None => error,
+                    });
+                };
+                if ptl_attempts > compact::MAX_PTL_RETRIES {
+                    return Err(error);
+                }
+                let token_gap = verdict.token_gap.unwrap_or(0);
+                transcript = drop_oldest_transcript(&transcript, token_gap);
+                if crate::session_memory::utf16_len(&transcript) == 0 {
+                    return Err(error);
+                }
+            }
+        }
     }
-    if api::starts_with_api_error_prefix(&summary) {
-        bail!("{summary}");
-    }
-    Ok(summary)
 }
 
 /// Apply one confirmed `/rewind` choice through the host's existing

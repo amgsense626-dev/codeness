@@ -449,7 +449,16 @@ pub fn rich_compact_prefix_end(messages: &[crate::api::RichMessage]) -> Option<u
 // R15_PROJECTION_BEGIN
 /// Limits apply to the final JSONL, including escaping, metadata and newlines.
 pub(crate) const COMPACT_RECORD_UTF16: usize = 4_000;
-pub(crate) const COMPACT_TRANSCRIPT_UTF16: usize = 240_000;
+/// Total transcript budget handed to the summarizer, in UTF-16 units.
+/// Raised from 240k (~60k English tokens): with a ≥167k-token context the
+/// summarizer previously saw at most a third of the conversation, and the
+/// oldest two-thirds — where the original task, constraints and early
+/// decisions live — never reached the summary. 800k units ≈ 200k English
+/// tokens; overshoot on smaller-window or CJK-dense models is handled by
+/// the transcript-aware prompt-too-long retry in `request_summary_text`
+/// (main.rs), which drops the oldest records by the provider-reported
+/// token gap instead of sending a flattened request that cannot shrink.
+pub(crate) const COMPACT_TRANSCRIPT_UTF16: usize = 800_000;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CompactProjectionStats {

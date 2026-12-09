@@ -537,6 +537,28 @@ pub(super) fn dialog_frame_with_focus(
     width: u16,
     source_focus: Option<usize>,
 ) -> Rendered {
+    dialog_frame_inner(lines, width, source_focus, false)
+}
+
+/// Like [`dialog_frame_with_focus`] for TEXT-ENTRY dialogs: the hardware
+/// caret is parked at the end of the focus line's last wrapped segment.
+/// Previously these dialogs got a focus row but `caret: None`, so the
+/// hardware cursor was hidden exactly where the user was typing. List
+/// dialogs keep `caret: None` (the ❯ marker carries selection).
+pub(super) fn dialog_frame_with_text_caret(
+    lines: Vec<Line<'static>>,
+    width: u16,
+    source_focus: Option<usize>,
+) -> Rendered {
+    dialog_frame_inner(lines, width, source_focus, true)
+}
+
+fn dialog_frame_inner(
+    lines: Vec<Line<'static>>,
+    width: u16,
+    source_focus: Option<usize>,
+    text_caret: bool,
+) -> Rendered {
     let width = width.max(1);
     let source_focus = source_focus.or_else(|| {
         lines.iter().position(|line| {
@@ -550,17 +572,27 @@ pub(super) fn dialog_frame_with_focus(
         })
     });
     let mut focus = None;
+    let mut caret = None;
     let mut rows = Vec::with_capacity(lines.len());
     for (source_row, line) in lines.into_iter().enumerate() {
         if source_focus == Some(source_row) {
             focus = Some(rows.len());
         }
         rows.extend(wrap_dialog_lines(line, width));
+        if text_caret
+            && source_focus == Some(source_row)
+            && let Some(last) = rows.last()
+        {
+            caret = Some((
+                u16::try_from(last.width()).unwrap_or(u16::MAX),
+                u16::try_from(rows.len() - 1).unwrap_or(u16::MAX),
+            ));
+        }
     }
     let area = Rect::new(0, 0, width, u16::try_from(rows.len()).unwrap_or(u16::MAX));
     let mut buffer = Buffer::empty(area);
     Paragraph::new(rows).render(area, &mut buffer);
-    Rendered::new(buffer, None).with_focus(focus)
+    Rendered::new(buffer, caret).with_focus(focus)
 }
 
 pub(super) fn wrap_dialog_lines(line: Line<'static>, width: u16) -> Vec<Line<'static>> {

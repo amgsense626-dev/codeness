@@ -39779,6 +39779,42 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn preview_head_tail_keeps_both_ends_and_counts_the_omission() {
+        // Property: for any content over budget, the head sentinel (first
+        // record) and the tail sentinel (final verdict line) both survive,
+        // and the stated omission count reconciles with the total.
+        let mut content = String::from("HEAD_SENTINEL\n");
+        for index in 0..300 {
+            content.push_str(&format!("middle line {index}\n"));
+        }
+        content.push_str("TAIL_SENTINEL FAIL\n");
+        let total = crate::session_memory::utf16_len(&content);
+        let (preview, has_more) = generate_preview_head_tail(&content, PREVIEW_SIZE_BYTES);
+        assert!(has_more);
+        assert!(preview.starts_with("HEAD_SENTINEL"), "{preview}");
+        assert!(preview.contains("TAIL_SENTINEL FAIL"), "{preview}");
+        let omitted: usize = preview
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("...[")
+                    .and_then(|rest| rest.strip_suffix(" units omitted]..."))
+                    .map(str::to_owned)
+            })
+            .and_then(|digits| digits.parse().ok())
+            .expect("omission marker with a count");
+        let kept =
+            crate::session_memory::utf16_len(&preview) - crate::session_memory::utf16_len(
+                &format!("\n...[{omitted} units omitted]...\n"),
+            );
+        assert_eq!(kept + omitted, total, "kept + omitted must equal total");
+        // Under budget the preview is the content, untouched.
+        assert_eq!(
+            generate_preview_head_tail("short", PREVIEW_SIZE_BYTES),
+            ("short".to_owned(), false)
+        );
+    }
+
+    #[test]
     fn preview_cut_prefers_a_late_newline() {
         assert_eq!(
             generate_preview("hello", PREVIEW_SIZE_BYTES),

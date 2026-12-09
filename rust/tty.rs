@@ -683,7 +683,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use crossterm::{
-    cursor::{MoveToColumn, MoveUp},
+    cursor::{Hide, MoveToColumn, MoveUp, Show},
     event::{
         DisableMouseCapture, EnableMouseCapture,
         KeyCode, KeyEvent, KeyModifiers,
@@ -13719,7 +13719,7 @@ mod approval_dialog {
                 ),
                 muted,
             )));
-            ui::dialog_frame_with_focus(lines, width, focus_row)
+            ui::dialog_frame_with_text_caret(lines, width, focus_row)
         }
 
         pub(super) fn headline_style(theme: &crate::tty::theme::Theme) -> Style {
@@ -24496,7 +24496,14 @@ impl LiveBand {
                 && last.2 == painted
                 && self.visible == painted.rows.len()
         }) {
-            return Ok(());
+            // Frame unchanged: still re-assert cursor visibility, which
+            // another painter or a focus change may have flipped since.
+            if painted.caret.is_some() {
+                queue!(out, Show)?;
+            } else {
+                queue!(out, Hide)?;
+            }
+            return out.flush();
         }
         // Decide the incremental seam while `printed` is only borrowed; the
         // result is a pair of plain indices so the mutation below is free to
@@ -24531,7 +24538,10 @@ impl LiveBand {
                 (first <= current).then_some((first, current))
             });
         if let Some((first, current)) = incremental {
-            queue!(out, MoveToColumn(0))?;
+            // Hide during the repaint: a visible caret walking rows while
+            // streaming text rewrites them is the flicker/duplicate-caret
+            // artifact users see. Shown again only when parked at a caret.
+            queue!(out, Hide, MoveToColumn(0))?;
             if current > first {
                 queue!(out, MoveUp((current - first) as u16))?;
             }
@@ -24553,7 +24563,8 @@ impl LiveBand {
                 queue!(
                     out,
                     MoveUp((self.visible - row) as u16),
-                    MoveToColumn(column)
+                    MoveToColumn(column),
+                    Show
                 )?;
             }
             self.printed = Some((self.kind, level, painted));
@@ -24562,6 +24573,7 @@ impl LiveBand {
         // `painted` was laid out after this repaint's forced size probe. A
         // second probe here could change width/budget and then paint this old
         // frame while recording its geometry as belonging to the new size.
+        queue!(out, Hide)?;
         self.erase_current_frame(out)?;
         for (index, row) in painted.rows.iter().enumerate() {
             let attributes = if index < painted.answer_rows {
@@ -24576,7 +24588,8 @@ impl LiveBand {
             queue!(
                 out,
                 MoveUp((self.visible - row) as u16),
-                MoveToColumn(column)
+                MoveToColumn(column),
+                Show
             )?;
         }
         self.printed = Some((self.kind, level, painted));

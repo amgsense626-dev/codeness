@@ -763,7 +763,7 @@ impl AgentExecutionContext {
 fn get_current_memory_mb() -> u64 {
     #[cfg(windows)]
     {
-        return crate::perf::system_collector::windows::get_process_memory()
+        return crate::lifecycle::windows_process::get_process_memory()
             .map(|bytes| bytes / (1024 * 1024))
             .unwrap_or(0);
     }

@@ -306,6 +306,66 @@ pub fn presence(pid: u32) -> io::Result<bool> {
     Ok(!signaled(&handle)?)
 }
 
+/// `PROCESS_MEMORY_COUNTERS` (psapi.h), for [`get_process_memory`].
+#[repr(C)]
+struct ProcessMemoryCounters {
+    cb: u32,
+    page_fault_count: u32,
+    peak_working_set_size: usize,
+    working_set_size: usize,
+    quota_peak_paged_pool_usage: usize,
+    quota_paged_pool_usage: usize,
+    quota_peak_non_paged_pool_usage: usize,
+    quota_non_paged_pool_usage: usize,
+    pagefile_usage: usize,
+    peak_pagefile_usage: usize,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetCurrentProcess() -> *mut c_void;
+}
+
+#[link(name = "psapi")]
+unsafe extern "system" {
+    fn K32GetProcessMemoryInfo(
+        handle: *mut c_void,
+        counters: *mut ProcessMemoryCounters,
+        size: u32,
+    ) -> i32;
+}
+
+/// Current process working-set size in bytes. Relocated here from the
+/// deleted `perf::system_collector` (its only production caller is the
+/// agent executor's process-global memory gauge).
+pub fn get_process_memory() -> Option<u64> {
+    unsafe {
+        let handle = GetCurrentProcess();
+        let mut counters = ProcessMemoryCounters {
+            cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+            page_fault_count: 0,
+            peak_working_set_size: 0,
+            working_set_size: 0,
+            quota_peak_paged_pool_usage: 0,
+            quota_paged_pool_usage: 0,
+            quota_peak_non_paged_pool_usage: 0,
+            quota_non_paged_pool_usage: 0,
+            pagefile_usage: 0,
+            peak_pagefile_usage: 0,
+        };
+        if K32GetProcessMemoryInfo(
+            handle,
+            &mut counters,
+            std::mem::size_of::<ProcessMemoryCounters>() as u32,
+        ) != 0
+        {
+            Some(counters.working_set_size as u64)
+        } else {
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

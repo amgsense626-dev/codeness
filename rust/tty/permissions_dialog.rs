@@ -1062,7 +1062,7 @@ impl PermissionsDialogState {
             text,
             subtle.add_modifier(Modifier::ITALIC),
         )));
-        ui::dialog_frame_with_focus(lines, width, input_row)
+        ui::dialog_frame_with_text_caret(lines, width, input_row)
     }
 
     fn render_rule_source(

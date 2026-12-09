@@ -1799,7 +1799,7 @@ impl OnboardingWizard {
             OnboardingStage::Custom | OnboardingStage::Success => Some(0),
             _ => None,
         };
-        let frame = super::ui::dialog_frame_with_focus(
+        let frame = super::ui::dialog_frame_with_text_caret(
             lines.into_iter().map(Line::from).collect(),
             width,
             focus,
