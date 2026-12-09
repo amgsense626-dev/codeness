@@ -190,7 +190,7 @@
     "rust/stats_aggregate.rs": "c4873703f90e8568ae5900d2f87df4facce1b6ef039de02766487c7ae40f8a8f",
     "rust/streaming_tool_executor.rs": "54b9f57a66f75d2a8ab034b50ebe462b1717e4124554a7828145c1b75d24032e",
     "rust/structured_io.rs": "4ec392fece524d020827ab06c1258db016526d56121b850403396a52fae9fdd6",
-    "rust/subagent_runner.rs": "0d05d40530ac89ad71b18b9de168dc2e46f9f4181676b48ade41de6c02614f4d",
+    "rust/subagent_runner.rs": "1822d5ecbaaa48795c970043e0398ad16199e0058e9458ff5f34b2b334812e52",
     "rust/swarm/mod.rs": "cc101b54f1a812fd0a973884a5d4c24f8d3754d165d3d96540219840a71cdd88",
     "rust/swarm/permission_bridge.rs": "d58272e29d14ad86f7cd56a4c0a102c6ca75ee18b449f8be76424b52389f0895",
     "rust/swarm/runner.rs": "4a4af8d1c9751d9ee3ee8c1fb53f73c52d78d5219e06b3160135341e281f61f4",

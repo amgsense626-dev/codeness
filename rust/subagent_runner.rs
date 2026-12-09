@@ -2249,6 +2249,14 @@ impl SubagentRunnerImpl {
             // (`FileReadTool.ts:879-890`, `:916-945`, `:999-1016`), collected
             // here and pushed after the results, as in the parent loop.
             let mut meta_notes: Vec<Vec<crate::api::ContentBlock>> = Vec::new();
+            // Settlement (mirrors the parent loop in `ask_rich`): once a call
+            // has executed, its result is evidence that must reach the
+            // transcript and history even if the post-tool hook fails or the
+            // run is cancelled mid-batch. The first such failure is recorded
+            // here and returned only after the batch — completed results
+            // plus not-executed placeholders for the rest — has been
+            // appended and pushed below.
+            let mut settlement_error: Option<anyhow::Error> = None;
             // The concrete index of the call being dispatched. A `while` (not
             // `enumerate`) because the parallel arm hands a contiguous run to a
             // worker group and the loop resumes at the run's first non-executed
@@ -2259,7 +2267,12 @@ impl SubagentRunnerImpl {
                 if cancelled() {
                     cancel.cancel();
                 }
-                cancel.check()?;
+                if settlement_error.is_none()
+                    && let Err(error) = cancel.check()
+                {
+                    settlement_error = Some(error);
+                    break;
+                }
                 if let Err(error) = monitor.begin_tool_call() {
                     // A run BUDGET is not a tool failure. Answer every call of
                     // this batch that did not run — the current one included —
@@ -2281,7 +2294,8 @@ impl SubagentRunnerImpl {
                         })
                         .map(|limit| limit.to_string());
                     let Some(limit_message) = budget_limit else {
-                        return Err(error);
+                        settlement_error = Some(error);
+                        break;
                     };
                     monitor.record_error("resource_limit", &limit_message);
                     let answer = format!(
@@ -2330,24 +2344,35 @@ impl SubagentRunnerImpl {
                     );
                     if cancelled() || cancellation.flag.load(Ordering::Acquire) {
                         // A flag with no external cancellation is the tool
-                        // timeout firing, not the user aborting.
-                        return if cancelled() {
-                            Err(cancelled_run())
-                        } else {
-                            Err(timed_out_run())
-                        };
+                        // timeout firing, not the user aborting. Settle the
+                        // batch (preserving earlier results) instead of
+                        // returning here and discarding them.
+                        settlement_error.get_or_insert_with(|| {
+                            if cancelled() {
+                                cancelled_run()
+                            } else {
+                                timed_out_run()
+                            }
+                        });
+                        break;
                     }
                     match hook_result {
                         Ok((outcome, permission)) => {
                             hook_permission = permission;
                             match outcome {
                                 crate::hooks::HookOutcome::Block { reason } => {
-                                    monitor.complete_tool_call(
+                                    {
+                                        if let Err(error) = monitor.complete_tool_call(
                                         &call.name,
                                         tool_started.elapsed(),
                                         false,
                                         Some(reason.clone()),
-                                    )?;
+                                    ) {
+                                            if settlement_error.is_none() {
+                                                settlement_error = Some(error);
+                                            }
+                                        }
+                                    }
                                     results.push(ContentBlock::ToolResult(ToolResult::failure(
                                         &call.id,
                                         format!("tool blocked by hook: {reason}"),
@@ -2357,7 +2382,8 @@ impl SubagentRunnerImpl {
                                 }
                                 crate::hooks::HookOutcome::Modified { payload } => {
                                     if !payload.is_object() {
-                                        monitor.complete_tool_call(
+                                        {
+                                            if let Err(error) = monitor.complete_tool_call(
                                             &call.name,
                                             tool_started.elapsed(),
                                             false,
@@ -2365,7 +2391,12 @@ impl SubagentRunnerImpl {
                                                 "hook modification requires object tool input"
                                                     .to_owned(),
                                             ),
-                                        )?;
+                                        ) {
+                                                if settlement_error.is_none() {
+                                                    settlement_error = Some(error);
+                                                }
+                                            }
+                                        }
                                         results.push(ContentBlock::ToolResult(
                                             ToolResult::failure(
                                                 &call.id,
@@ -2382,12 +2413,18 @@ impl SubagentRunnerImpl {
                             }
                         }
                         Err(error) => {
-                            monitor.complete_tool_call(
+                            {
+                                if let Err(error) = monitor.complete_tool_call(
                                 &call.name,
                                 tool_started.elapsed(),
                                 false,
                                 Some(format!("{error:#}")),
-                            )?;
+                            ) {
+                                    if settlement_error.is_none() {
+                                        settlement_error = Some(error);
+                                    }
+                                }
+                            }
                             results.push(ContentBlock::ToolResult(ToolResult::failure(
                                 &call.id,
                                 format!("pre-tool hook failed: {error:#}"),
@@ -2399,12 +2436,18 @@ impl SubagentRunnerImpl {
                 }
                 if !advertised {
                     let error = format!("No such tool available: {}", actual.name);
-                    monitor.complete_tool_call(
+                    {
+                        if let Err(error) = monitor.complete_tool_call(
                         &call.name,
                         tool_started.elapsed(),
                         false,
                         Some(error),
-                    )?;
+                    ) {
+                            if settlement_error.is_none() {
+                                settlement_error = Some(error);
+                            }
+                        }
+                    }
                     results.push(ContentBlock::ToolResult(ToolResult::failure(
                         &actual.id,
                         format!(
@@ -2495,33 +2538,51 @@ impl SubagentRunnerImpl {
                                         names,
                                     });
                                 }
-                                monitor.complete_tool_call(
+                                {
+                                    if let Err(error) = monitor.complete_tool_call(
                                     &actual.name,
                                     tool_started.elapsed(),
                                     true,
                                     None,
-                                )?;
+                                ) {
+                                        if settlement_error.is_none() {
+                                            settlement_error = Some(error);
+                                        }
+                                    }
+                                }
                             }
                             Err(error) => {
                                 let error = format!("ToolSearch returned invalid JSON: {error}");
-                                monitor.complete_tool_call(
+                                {
+                                    if let Err(error) = monitor.complete_tool_call(
                                     &actual.name,
                                     tool_started.elapsed(),
                                     false,
                                     Some(error.clone()),
-                                )?;
+                                ) {
+                                        if settlement_error.is_none() {
+                                            settlement_error = Some(error);
+                                        }
+                                    }
+                                }
                                 results.push(ContentBlock::ToolResult(ToolResult::failure(
                                     &call.id, error,
                                 )));
                             }
                         },
                         Err(error) => {
-                            monitor.complete_tool_call(
+                            {
+                                if let Err(error) = monitor.complete_tool_call(
                                 &actual.name,
                                 tool_started.elapsed(),
                                 false,
                                 Some(error.clone()),
-                            )?;
+                            ) {
+                                    if settlement_error.is_none() {
+                                        settlement_error = Some(error);
+                                    }
+                                }
+                            }
                             results.push(ContentBlock::ToolResult(ToolResult::failure(
                                 &call.id, error,
                             )));
@@ -2551,7 +2612,14 @@ impl SubagentRunnerImpl {
                     // more than the remaining run budget before any worker is
                     // dispatched. The next loop iteration answers every skipped
                     // call through the ordinary paired budget-stop path.
-                    if let Some(remaining) = monitor.remaining_tool_calls()? {
+                    let remaining = match monitor.remaining_tool_calls() {
+                        Ok(remaining) => remaining,
+                        Err(error) => {
+                            settlement_error.get_or_insert(error);
+                            break;
+                        }
+                    };
+                    if let Some(remaining) = remaining {
                         calls.truncate(remaining as usize);
                     }
                     let end = index + calls.len();
@@ -2561,12 +2629,18 @@ impl SubagentRunnerImpl {
                     for ((call, (result, notes)), started) in
                         calls.iter().zip(completed).zip(starts.into_iter())
                     {
-                        monitor.complete_tool_call(
+                        {
+                            if let Err(error) = monitor.complete_tool_call(
                             &call.name,
                             started.elapsed(),
                             !result.is_error,
                             result.is_error.then(|| result.content.clone()),
-                        )?;
+                        ) {
+                                if settlement_error.is_none() {
+                                    settlement_error = Some(error);
+                                }
+                            }
+                        }
                         results.push(ContentBlock::ToolResult(result));
                         // A parallel `Read` of an image/PDF records its note on
                         // its fork; push it right after this call's result, in
@@ -2606,23 +2680,39 @@ impl SubagentRunnerImpl {
                             format!("tool execution timed out after {:?}", tool_timeout),
                         );
                     }
-                    monitor.complete_tool_call(
-                        &actual.name,
-                        tool_started.elapsed(),
-                        !result.is_error,
-                        result.is_error.then(|| result.content.clone()),
-                    )?;
+                    {
+                        if let Err(error) = monitor.complete_tool_call(
+                            &actual.name,
+                            tool_started.elapsed(),
+                            !result.is_error,
+                            result.is_error.then(|| result.content.clone()),
+                        ) {
+                            if settlement_error.is_none() {
+                                settlement_error = Some(error);
+                            }
+                        }
+                    }
+                    // The result is evidence from this point on: push it
+                    // BEFORE cancellation/hook settlement so a hook failure
+                    // or abort below cannot discard an executed call.
+                    let result_content = result.content.clone();
+                    let result_is_error = result.is_error;
+                    results.push(ContentBlock::ToolResult(result));
                     // Recoverable timeout: the failure result above is already
                     // in `results` and is fed back to the model, which can pick
-                    // a faster path. Only a real cancellation ends the run.
+                    // a faster path. Only a real cancellation ends the run —
+                    // via settlement, after the batch is persisted below.
                     if cancelled() {
-                        return Err(cancelled_run());
+                        settlement_error.get_or_insert_with(cancelled_run);
+                        break;
                     }
                     // `PostToolUse` / `PostToolUseFailure` (`toolExecution.ts`):
                     // the same event pair the parent's executor fires for its own
                     // results. A blocking post-hook ends the turn, so this run
-                    // fails the way `main.rs`'s executor fails the parent's.
-                    let event = if result.is_error {
+                    // fails the way `main.rs`'s executor fails the parent's —
+                    // but only after the batch (with placeholders for the
+                    // not-executed remainder) is persisted below.
+                    let event = if result_is_error {
                         crate::hooks::HookEvent::PostToolUseFailure
                     } else {
                         crate::hooks::HookEvent::PostToolUse
@@ -2632,34 +2722,77 @@ impl SubagentRunnerImpl {
                         .as_ref()
                         .filter(|hooks| !hooks.commands_for(event).is_empty())
                     {
-                        let (outcome, _) = run_child_tool_hook(
+                        match run_child_tool_hook(
                             hooks,
                             event,
                             call,
-                            json!({"content": result.content.clone(), "is_error": result.is_error}),
+                            json!({"content": result_content, "is_error": result_is_error}),
                             &cancellation.flag,
                         )
-                        .with_context(|| format!("post-tool hook failed for {}", call.name))?;
-                        match outcome {
-                            crate::hooks::HookOutcome::Allow
-                            | crate::hooks::HookOutcome::Diagnostic { .. } => {}
-                            crate::hooks::HookOutcome::Block { reason } => {
-                                bail!("post-tool hook blocked {}: {reason}", call.name)
-                            }
-                            crate::hooks::HookOutcome::Modified { .. } => {
-                                bail!("post-tool hook cannot modify an already executed result")
+                        .with_context(|| format!("post-tool hook failed for {}", call.name))
+                        {
+                            Ok((outcome, _)) => match outcome {
+                                crate::hooks::HookOutcome::Allow
+                                | crate::hooks::HookOutcome::Diagnostic { .. } => {}
+                                crate::hooks::HookOutcome::Block { reason } => {
+                                    settlement_error.get_or_insert_with(|| {
+                                        anyhow::anyhow!(
+                                            "post-tool hook blocked {}: {reason}",
+                                            call.name
+                                        )
+                                    });
+                                    break;
+                                }
+                                crate::hooks::HookOutcome::Modified { .. } => {
+                                    settlement_error.get_or_insert_with(|| {
+                                        anyhow::anyhow!(
+                                            "post-tool hook cannot modify an already executed result"
+                                        )
+                                    });
+                                    break;
+                                }
+                            },
+                            Err(error) => {
+                                settlement_error.get_or_insert(error);
+                                break;
                             }
                         }
                     }
-                    results.push(ContentBlock::ToolResult(result));
                 }
                 if let Some(invocation) = host.take_skill_invocation() {
                     policy = policy.with_grants(invocation.allowed_tools);
                     skill_prompts.push(invocation.prompt);
                 }
                 meta_notes.extend(host.take_meta_notes());
-                cancel.check()?;
+                if settlement_error.is_none()
+                    && let Err(error) = cancel.check()
+                {
+                    settlement_error = Some(error);
+                    break;
+                }
                 index += 1;
+            }
+            if settlement_error.is_some() {
+                // Complete the pairing for calls that never ran, exactly
+                // like the budget-stop path above: one synthesized failure
+                // per remaining tool_use, so resume's
+                // `filter_unresolved_tool_uses` sees a fully answered turn
+                // and the completed results above survive in history.
+                let answered = results
+                    .iter()
+                    .filter(|block| {
+                        matches!(
+                            block,
+                            ContentBlock::ToolResult(_) | ContentBlock::ToolReferences { .. }
+                        )
+                    })
+                    .count();
+                for skipped in &turn.tool_calls[answered..] {
+                    results.push(ContentBlock::ToolResult(ToolResult::failure(
+                        &skipped.id,
+                        "not executed: subagent batch settled early (post-tool hook failure or cancellation); completed results above are preserved",
+                    )));
+                }
             }
             if let Some(parent) = &parent_tool_use_id {
                 for call in &turn.tool_calls {
@@ -2751,6 +2884,9 @@ impl SubagentRunnerImpl {
                 messages.push(RichMessage::meta_blocks(blocks));
             }
 
+            if let Some(error) = settlement_error.take() {
+                return Err(error);
+            }
             if budget_stop {
                 // The batch was answered in place above; asking the provider for
                 // another turn would spend the budget it just refused.
@@ -11123,6 +11259,69 @@ mod hook_tests {
             "the hook's own error must survive: {result}"
         );
         assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    /// Settlement (TOOL-04): a PostToolUse hook failure after a tool has
+    /// already executed must not discard the completed batch. The Write
+    /// result lands in the child transcript, the unexecuted Read gets a
+    /// synthesized not-executed failure, and only then does the run fail —
+    /// the same ordering the parent loop guarantees in `ask_rich`.
+    #[test]
+    fn post_tool_hook_failure_preserves_completed_write_and_placeholders() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let turn = json!({
+            "content": [
+                {"type": "text", "text": "writing"},
+                {"type": "tool_use", "id": "toolu_w", "name": "Write", "input": {"file_path": "out.txt", "content": "hello"}},
+                {"type": "tool_use", "id": "toolu_r", "name": "Read", "input": {"file_path": "out.txt"}}
+            ],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        });
+        let (base_url, _server) = scripted_server(vec![turn]);
+        let command = if cfg!(windows) {
+            r#"Write-Output '{"decision":"block","reason":"settlement probe"}'"#.to_owned()
+        } else {
+            r#"printf '%s' '{"decision":"block","reason":"settlement probe"}'"#.to_owned()
+        };
+        let hooks = fixture_hooks(dir.path()).with_command(
+            crate::hooks::HookEvent::PostToolUse,
+            crate::hooks::HookCommand::shell_command(
+                command,
+                crate::hooks::HookShell::default_for_platform(),
+            ),
+        );
+        let host = Arc::new(RecordingHost::new("wrote-the-file"));
+        let runner = SubagentRunnerImpl::new(
+            settings_for(base_url, data_dir.clone()),
+            host.clone(),
+            data_dir,
+        )
+        .with_process_hooks(hooks);
+        let mut request =
+            background_handle("agent-settlement", dir.path().join("output.jsonl"), "write then read")
+                .request;
+        request.tools = vec!["Write".to_owned(), "Read".to_owned()];
+        let transcript_path = runner.transcript_path(&request);
+
+        let outcome = runner.run(&request);
+        assert!(
+            outcome.is_err(),
+            "the post-hook block must still fail the run: {outcome:?}"
+        );
+        let transcript = std::fs::read_to_string(&transcript_path).unwrap_or_default();
+        assert!(
+            transcript.contains("wrote-the-file"),
+            "completed Write result must survive settlement: {transcript}"
+        );
+        assert!(
+            transcript.contains("not executed"),
+            "unexecuted Read must get a synthesized placeholder: {transcript}"
+        );
+        let calls = host.calls.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(calls.len(), 1, "Read must never execute: {calls:?}");
+        assert_eq!(calls[0].name, "Write");
     }
 
     /// Legacy's child fires the session hook set: `runAgent` hands the child
