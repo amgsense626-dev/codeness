@@ -90,6 +90,7 @@ artifacts/
 lcov.info
 release-notes.md
 proptest-regressions/
+*.proptest-regressions
 
 # Autonomous iteration workspace: agent reports and round scratch. Generated,
 # never source, and kept out of the repository.
