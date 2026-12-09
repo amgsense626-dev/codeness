@@ -206,7 +206,7 @@
     "rust/token_budget.rs": "e5dcc727ef869da00bd70111ba5ec0f6fcccb9870e2012232045cb899e5497f7",
     "rust/tokens.rs": "85599a50fa46e6b9c433b3495f3a694847848db37194f3ce32ab51f319ab7b06",
     "rust/tool_discovery.rs": "851872c23662b126c1c404c80c43a3a536e1dbbee146bd3b7624cf0d854ef151",
-    "rust/tool_loop.rs": "fab58957cc3524560a9b9cdf60b1196f2ade74fd006ecf040923635ae5a4e99d",
+    "rust/tool_loop.rs": "a73cca3002b95ef3b29aca5a448b68b6e9b767dcd0046b41a3cb81afe7280c21",
     "rust/tool_pairing.rs": "c2fc4fef6cc6275d3bc2c5d049f8b2905bd834d4d22705bcd8d72f39d523809f",
     "rust/tool_use_summary.rs": "0935b2a8b639b1c09f6834c94cbd27b92934091726ffa0348d6fcb383934b3be",
     "rust/tools/agent_tool.rs": "2a896f527af314ba47ebb352baec84aa002161a1766ee9b23632351cee8940b4",

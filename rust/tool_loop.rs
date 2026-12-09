@@ -182,6 +182,19 @@ fn denied_result(call: &ToolCall, decision: PermissionDecision) -> (ToolResult, 
     (ToolResult::failure(call.id.clone(), message), status)
 }
 
+/// Execute an allowed tool behind the dispatcher panic boundary.
+///
+/// Tool implementations are supplied by callers as closures, so the
+/// dispatcher cannot require them to be `UnwindSafe`.  Treat a panic from the
+/// actual execution closure as an ordinary tool failure instead of allowing it
+/// to unwind the turn loop (or the TUI driver).
+fn execute_safely(call: &ToolCall, execute: impl FnOnce(&ToolCall) -> ToolResult) -> ToolResult {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute(call))) {
+        Ok(result) => result,
+        Err(_) => ToolResult::failure(call.id.clone(), "tool execution panicked"),
+    }
+}
+
 /// Shared permission/error encoding for production registry and local-only
 /// callers. The integration caller supplies its own execution closure for MCP.
 /// Preserve model order; local writes are intentionally serial.
@@ -192,7 +205,7 @@ pub fn dispatch_one(
 ) -> DispatchResult {
     match decision.outcome() {
         PermissionOutcome::Allow => {
-            let result = execute(call);
+            let result = execute_safely(call, execute);
             let status = if result.is_error {
                 DispatchStatus::ExecutionFailed
             } else {
@@ -401,7 +414,7 @@ pub fn dispatch_call_with_permission_prompt(
                     input: Value::Object(input.clone()),
                 })
                 .unwrap_or_else(|| call.clone());
-            let result = execute(&rewritten);
+            let result = execute_safely(&rewritten, execute);
             let status = if result.is_error {
                 DispatchStatus::ExecutionFailed
             } else {
@@ -524,7 +537,7 @@ pub fn dispatch_call_via_sdk_permission(
                     input: Value::Object(input.clone()),
                 })
                 .unwrap_or_else(|| call.clone());
-            let result = execute(&rewritten);
+            let result = execute_safely(&rewritten, execute);
             let status = if result.is_error {
                 DispatchStatus::ExecutionFailed
             } else {
@@ -918,6 +931,19 @@ mod tests {
         assert_eq!(denied.status, DispatchStatus::NeedsApproval);
         assert!(denied.result.is_error);
         assert_eq!(denied.result.id, "blocked");
+    }
+
+    #[test]
+    fn dispatch_one_converts_executor_panic_to_execution_failure() {
+        let allowed = call("panic", "Read", json!({"file_path":"x"}));
+        let result = dispatch_one(&allowed, PermissionDecision::Allow, |_| {
+            panic!("simulated tool panic")
+        });
+
+        assert_eq!(result.status, DispatchStatus::ExecutionFailed);
+        assert_eq!(result.result.id, "panic");
+        assert_eq!(result.result.content, "tool execution panicked");
+        assert!(result.result.is_error);
     }
 
     #[test]
