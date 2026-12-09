@@ -15,6 +15,10 @@
   .\scripts\disk.ps1 -RunCargo @('build','--locked','--release','--bin','codeness')
 .EXAMPLE
   .\scripts\disk.ps1 -Prune -RetentionDays 7
+.EXAMPLE
+  .\scripts\disk.ps1 -SchedulePrune -RetentionDays 7
+.EXAMPLE
+  .\scripts\disk.ps1 -UnschedulePrune
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
@@ -22,6 +26,8 @@ param(
     [switch]$Initialize,
     [switch]$PersistEnvironment,
     [switch]$Prune,
+    [switch]$SchedulePrune,
+    [switch]$UnschedulePrune,
     [switch]$Clean,
     [switch]$CheckOnly,
     [switch]$Force,
@@ -32,6 +38,14 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+
+$taskName = 'CodeNess storage prune'
+if ($SchedulePrune -and $UnschedulePrune) {
+    throw '-SchedulePrune and -UnschedulePrune cannot be used together.'
+}
+if (($SchedulePrune -or $UnschedulePrune) -and ($Prune -or $Clean -or $RunCargo.Count -gt 0)) {
+    throw 'Task registration switches cannot be combined with -Prune, -Clean, or -RunCargo.'
+}
 
 if ($RunCargo.Count -gt 0) {
     if ($RunCargo[0] -notin @('build', 'check', 'test', 'clippy', 'fmt', 'metadata', 'tree')) {
@@ -109,9 +123,68 @@ function Set-StorageEnvironment {
     }
 }
 
+function Set-PruneSchedule {
+    param([switch]$Remove)
+
+    if ($Remove) {
+        if (-not (Get-Command Unregister-ScheduledTask -ErrorAction SilentlyContinue)) {
+            throw 'Unregister-ScheduledTask is unavailable on this host.'
+        }
+        if ($null -eq (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue)) {
+            Write-Output "Scheduled task not found: $taskName"
+            return
+        }
+        if ($PSCmdlet.ShouldProcess($taskName, 'Remove daily CodeNess storage prune task')) {
+            Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
+            Write-Output "Removed scheduled task: $taskName"
+        }
+        return
+    }
+
+    foreach ($command in @('Register-ScheduledTask', 'New-ScheduledTaskAction', 'New-ScheduledTaskTrigger')) {
+        if (-not (Get-Command $command -ErrorAction SilentlyContinue)) {
+            throw "$command is unavailable on this host."
+        }
+    }
+    if (-not $PSCommandPath) {
+        throw 'Scheduled pruning requires a script file path.'
+    }
+    $shell = (Get-Process -Id $PID).Path
+    if (-not $shell -or -not (Test-Path -LiteralPath $shell -PathType Leaf)) {
+        $shell = (Get-Command powershell.exe -ErrorAction SilentlyContinue).Source
+    }
+    if (-not $shell) {
+        throw 'Could not locate a PowerShell executable for the scheduled task.'
+    }
+    $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -Prune -RetentionDays {1} -MinFreeGB {2} -StorageRoot "{3}"' -f `
+        $PSCommandPath, $RetentionDays, $MinFreeGB, $storage
+    $action = New-ScheduledTaskAction -Execute $shell -Argument $arguments
+    $trigger = New-ScheduledTaskTrigger -Daily -At (Get-Date).Date.AddHours(3)
+    $existing = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+    if ($PSCmdlet.ShouldProcess($taskName, 'Install daily CodeNess storage prune task')) {
+        Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger `
+            -Description 'Prune expired CodeNess scratch directories under the managed storage root.' `
+            -Force | Out-Null
+        if ($existing) {
+            Write-Output "Updated scheduled task: $taskName"
+        } else {
+            Write-Output "Installed scheduled task: $taskName"
+        }
+    }
+}
+
 if ($PersistEnvironment -and -not $Initialize) { throw '-PersistEnvironment requires -Initialize.' }
 if (($Initialize -or $RunCargo.Count -gt 0 -or $Clean) -and -not $WhatIfPreference) {
     Set-StorageEnvironment
+}
+
+if ($SchedulePrune) {
+    Set-PruneSchedule
+    return
+}
+if ($UnschedulePrune) {
+    Set-PruneSchedule -Remove
+    return
 }
 
 function Get-FreeBytes {
