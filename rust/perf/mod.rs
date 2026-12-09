@@ -35,7 +35,7 @@ mod examples;
 // The probes use binary-crate modules, so they are opt-in: the standalone
 // `tests/perf_diagnostics.rs` harness mounts this file under a different crate
 // root where `crate::api` and friends do not exist.
-#[cfg(feature = "hot-path-probes")]
+#[cfg(all(test, feature = "hot-path-probes"))]
 mod hot_paths;
 pub mod metrics;
 pub mod storage;

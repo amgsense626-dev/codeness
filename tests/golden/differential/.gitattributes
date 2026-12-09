@@ -1,3 +1,0 @@
-# The differential oracles are compared byte-for-byte, so they must never be
-# checked out with CRLF line endings (core.autocrlf=true on Windows would do it).
-* text eol=lf
