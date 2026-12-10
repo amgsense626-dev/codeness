@@ -23385,6 +23385,45 @@ fn tool_requires_interaction(tool_name: &str) -> bool {
     matches!(tool_name, "AskUserQuestion" | "ExitPlanMode")
 }
 
+fn permission_denial_for_status(
+    call: &tools::ToolCall,
+    status: tool_loop::DispatchStatus,
+) -> Option<output::PermissionDenial> {
+    matches!(
+        status,
+        tool_loop::DispatchStatus::Denied | tool_loop::DispatchStatus::NeedsApproval
+    )
+    .then(|| output::PermissionDenial {
+        tool_name: output::sdk_compat_tool_name(&call.name).to_owned(),
+        tool_use_id: call.id.clone(),
+        tool_input: call.input.clone(),
+    })
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ 
+
 /// Execute one streaming-executor start: pre-hook, permission gate, then either a
 /// worker on a `LocalTools` fork (concurrency-safe + `Allow`) or the inline
 /// dispatcher. Shared by the post-turn driver and the mid-stream pump so the
@@ -23548,6 +23587,8 @@ fn run_executor_start<W: io::Write>(
                 {
                     eprintln!("codeness: could not apply host permission updates: {error:#}");
                 }
+                *pending_denial_ref.borrow_mut() =
+                    permission_denial_for_status(call, dispatched.status);
                 return dispatched.result;
             }
             // Without the shared handle the round-trip cannot be attempted;
@@ -23558,6 +23599,10 @@ fn run_executor_start<W: io::Write>(
                 .outcome()
                 == permissions::PermissionOutcome::NeedsApproval
             {
+                *pending_denial_ref.borrow_mut() = permission_denial_for_status(
+                    call,
+                    tool_loop::DispatchStatus::NeedsApproval,
+                );
                 return ToolResult::failure(call.id.clone(), SDK_STDIO_PERMISSION_REFUSAL);
             }
         }
@@ -23596,6 +23641,8 @@ fn run_executor_start<W: io::Write>(
             {
                 eprintln!("codeness: could not apply host permission updates: {error:#}");
             }
+            *pending_denial_ref.borrow_mut() =
+                permission_denial_for_status(call, dispatched.status);
             return dispatched.result;
         }
         // No prompt can be shown: take the pre-existing path, which
@@ -23611,21 +23658,13 @@ fn run_executor_start<W: io::Write>(
                 |call| registry.execute_with_progress(call, cancel, Some(&mut *progress)),
             )
             .remove(0);
-            if matches!(
-                dispatched.status,
-                tool_loop::DispatchStatus::Denied | tool_loop::DispatchStatus::NeedsApproval
-            ) {
-                *pending_denial_ref.borrow_mut() = Some(output::PermissionDenial {
-                    tool_name: call.name.clone(),
-                    tool_use_id: call.id.clone(),
-                    tool_input: call.input.clone(),
-                });
-            }
+            *pending_denial_ref.borrow_mut() =
+                permission_denial_for_status(call, dispatched.status);
             return dispatched.result;
         }
         let approvals = approvals.clone();
         let roots = roots.clone();
-        tool_loop::dispatch_calls_with_approval(
+        let dispatched = tool_loop::dispatch_calls_with_approval(
             std::slice::from_ref(call),
             &policy,
             &PermissionContext::default(),
@@ -23685,8 +23724,10 @@ fn run_executor_start<W: io::Write>(
             },
             |call| registry.execute_with_progress(call, cancel, Some(&mut *progress)),
         )
-        .remove(0)
-        .result
+        .remove(0);
+        *pending_denial_ref.borrow_mut() =
+            permission_denial_for_status(call, dispatched.status);
+        dispatched.result
     };
     let pre = match pre {
         Ok(run) => run,
@@ -23826,6 +23867,10 @@ fn run_executor_start<W: io::Write>(
             // rule) supplied one, else the carrier's, exactly like
             // `tool_loop::denied_result`.
             permissions::PermissionOutcome::Deny | permissions::PermissionOutcome::Unknown => {
+                if decision.outcome() == permissions::PermissionOutcome::Deny {
+                    *pending_denial.borrow_mut() =
+                        permission_denial_for_status(&actual, tool_loop::DispatchStatus::Denied);
+                }
                 let text = composition
                     .text(&actual.name)
                     .unwrap_or_else(|| tool_loop::unknown_tool_message(&actual.name));
@@ -24694,11 +24739,8 @@ fn ask_rich(
     // `ApiClient::fast_mode_state` (`src/utils/fastMode.ts:319-336`), so the
     // envelope's claim and the wire decision cannot drift apart.
     initial_stats.fast_mode_state = Some(client.fast_mode_state().to_owned());
-    // Legacy's success envelope carries `permission_denials: this
-    // .permissionDenials` (`QueryEngine.ts:1144`), which is the empty array
-    // until a non-`allow` decision pushes one. This loop has no denial sink, so
-    // the affirmative "denied nothing" is the truthful value and the field is
-    // present rather than omitted (PROTO-013).
+    // Start the run's denial list before the transaction takes the stats;
+    // run_executor_start appends calls rejected by the permission gate.
     initial_stats.permission_denials = Some(Vec::new());
     let mut tx = OutputTransaction::with_stats(writer, &mut stdout, initial_stats);
     let mut prompt_usage = tokens::PromptOutputUsage::default();
