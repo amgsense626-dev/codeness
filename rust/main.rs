@@ -677,7 +677,7 @@ fn headless_no_persistence_allows_piped_stdin(
 
 
 
- 
+
 
 impl RunningVersionLock {
     /// The production acquisition over the live executable. A failure to name
@@ -835,7 +835,7 @@ impl Drop for RunningVersionLock {
 
 
 
- 
+
 
 /// Startup IDE auto-discovery: the `initializeIdeIntegration` →
 /// `findAvailableIDE` → `addIde` chain that writes `dynamicMcpConfig.ide`
@@ -1416,7 +1416,7 @@ fn file_snapshot_entry(plan_path: &std::path::Path, plan: &str) -> session_jsonl
 
 
 
- 
+
 
 /// The option shape legacy builds for `teleportToRemote` from `--remote`
 /// (`src/main.tsx:3430`). Kept pure so the field mapping is testable without a
@@ -6533,7 +6533,7 @@ fn complete_onboarding(config: &mut serde_json::Value) {
 
 
 
- 
+
 
 /// Refuse a turn with legacy's unauthenticated text and exit semantics.
 ///
@@ -11089,7 +11089,7 @@ fn parse_session_utility_args(args: &[String], command: &str) -> Result<(String,
 
 
 
- 
+
 
 fn stdin_lines() -> mpsc::Receiver<io::Result<String>> {
     let (tx, rx) = mpsc::channel();
@@ -12971,7 +12971,7 @@ fn configure_session_prompt(
 
 
 
- 
+
 
 fn emit_loaded_instructions(
     registry: &mut ToolRegistry,
@@ -13385,7 +13385,7 @@ fn refresh_prompt_context(
 
 
 
- 
+
 
 /// Legacy `ALLOWED_SDK_BETAS` (`src/utils/betas.ts:37`): the only beta
 /// header an SDK/CLI caller may pass via `--betas`. The single entry is
@@ -13499,7 +13499,7 @@ fn system_init_tool_names(
 
 
 
- 
+
 
 /// Owned `system/init` payload, collected once per process from the live
 /// registries and emitted (with a fresh uuid per emission, matching legacy's
@@ -13957,7 +13957,6 @@ fn render_provider_failure(error: anyhow::Error) -> anyhow::Error {
 
 
 
- 
 
 
 
@@ -14033,7 +14032,8 @@ fn render_provider_failure(error: anyhow::Error) -> anyhow::Error {
 
 
 
- 
+
+
 
 fn write_failure_preserving_root(writer: &OutputWriter, error: anyhow::Error) -> anyhow::Error {
     match writer.write_failure_stdout(&render_run_error(&error)) {
@@ -15908,7 +15908,7 @@ fn record_approval_persist(session: &mut SessionApprovals, persist: &tty::Approv
 
 
 
- 
+
 
 /// `fileHistoryEnabled()` as a pure predicate, mirroring legacy `src/utils/fileHistory.ts:63-78`:
 ///
@@ -18286,7 +18286,6 @@ fn settings_refusal_report(
 
 
 
- 
 
 
 
@@ -18459,7 +18458,8 @@ fn settings_refusal_report(
 
 
 
- 
+
+
 
 /// Stage 2a — legacy's non-interactive applies (`src/main.tsx:1958-1971`,
 /// `:2591-2599`): trust is implicit in `-p`/piped mode, so the full chain runs for
@@ -18862,7 +18862,6 @@ fn mark_project_trusted(
 
 
 
- 
 
 
 
@@ -19161,7 +19160,6 @@ fn mark_project_trusted(
 
 
 
- 
 
 
 
@@ -19253,7 +19251,9 @@ fn mark_project_trusted(
 
 
 
- 
+
+
+
 
 fn legacy_resolved_cwd() -> Option<std::path::PathBuf> {
     let raw = std::env::current_dir().ok()?;
@@ -19798,7 +19798,7 @@ fn resolve_permission_mode_for_environment(
 
 
 
- 
+
 
 fn tool_permissions(
     options: &Options,
@@ -20922,7 +20922,7 @@ fn api_error_answer(turn: &api::ProviderTurn) -> Option<String> {
 
 
 
- 
+
 
 /// Legacy's `--max-budget-usd` spend ceiling (`src/QueryEngine.ts:971-1002`),
 /// expressed as the message that reports it.
@@ -21078,7 +21078,6 @@ fn check_max_budget_usd(registry: &ToolRegistry) -> Result<()> {
 
 
 
- 
 
 
 
@@ -22485,7 +22484,8 @@ fn check_max_budget_usd(registry: &ToolRegistry) -> Result<()> {
 
 
 
- 
+
+
 
 /// Shared bounded JSONL projection; callers keep their existing prefix/range.
 fn rich_conversation_transcript(messages: &[RichMessage]) -> Result<String> {
@@ -22902,7 +22902,7 @@ fn try_auto_compact_in_turn(
 
 
 
- 
+
 
 /// The [`attachments::PromptTurnState`] for the one producer this call site can
 /// actually feed: `budget_usd`, which legacy reads off
@@ -23422,7 +23422,7 @@ fn permission_denial_for_status(
 
 
 
- 
+
 
 /// Execute one streaming-executor start: pre-hook, permission gate, then either a
 /// worker on a `LocalTools` fork (concurrency-safe + `Allow`) or the inline
@@ -26938,7 +26938,7 @@ impl SessionState {
 
 
 
- 
+
 
 fn migrate_session(options: &Options, source: &std::path::Path) -> Result<()> {
     let data_dir = Settings::session_data_dir(options)?;
@@ -30347,7 +30347,6 @@ fn migrate_session(options: &Options, source: &std::path::Path) -> Result<()> {
 
 
 
- 
 
 
 
@@ -30884,7 +30883,6 @@ fn migrate_session(options: &Options, source: &std::path::Path) -> Result<()> {
 
 
 
- 
 
 
 
@@ -31042,7 +31040,6 @@ fn migrate_session(options: &Options, source: &std::path::Path) -> Result<()> {
 
 
 
- 
 
 
 
@@ -31483,7 +31480,6 @@ fn migrate_session(options: &Options, source: &std::path::Path) -> Result<()> {
 
 
 
- 
 
 
 
@@ -31501,7 +31497,6 @@ fn migrate_session(options: &Options, source: &std::path::Path) -> Result<()> {
 
 
 
- 
 
 
 
@@ -31748,4 +31743,9 @@ fn migrate_session(options: &Options, source: &std::path::Path) -> Result<()> {
 
 
 
- 
+
+
+
+
+
+
