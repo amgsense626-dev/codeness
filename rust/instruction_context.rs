@@ -287,6 +287,143 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Keep loaded instructions authoritative after summarizing their original turn.
+/// The workspace remembers that these paths were loaded, so dropping their
+/// typed blocks would also prevent a later Read from loading them again.
+/// Only newer retained history can supersede a removed snapshot.
+pub fn compaction_attachments(
+    removed: &[RichMessage],
+    newer_retained: &[RichMessage],
+) -> Vec<ContentBlock> {
+    let mut latest = std::collections::BTreeMap::new();
+    for (index, block) in removed
+        .iter()
+        .flat_map(|message| &message.content)
+        .enumerate()
+    {
+        if let ContentBlock::InstructionAttachment { path, .. } = block {
+            latest.insert(
+                crate::agents::lazy_path_key(Path::new(path)),
+                (index, block),
+            );
+        }
+    }
+    for block in newer_retained.iter().flat_map(|message| &message.content) {
+        if let ContentBlock::InstructionAttachment { path, .. } = block {
+            latest.remove(&crate::agents::lazy_path_key(Path::new(path)));
+        }
+    }
+    let mut ordered: Vec<_> = latest.into_values().collect();
+    ordered.sort_unstable_by_key(|(index, _)| *index);
+    ordered
+        .into_iter()
+        .map(|(_, block)| block.clone())
+        .collect()
+}
+
+#[cfg(test)]
+mod compaction_retention_tests {
+    use super::*;
+
+    fn instruction(path: &str, content: &str) -> ContentBlock {
+        ContentBlock::InstructionAttachment {
+            path: path.into(),
+            content: content.into(),
+        }
+    }
+
+    fn message(content: Vec<ContentBlock>) -> RichMessage {
+        RichMessage {
+            role: "user".into(),
+            content,
+            is_meta: None,
+        }
+    }
+
+    #[test]
+    fn compacted_instructions_keep_latest_bytes_and_load_order() {
+        let removed = vec![message(vec![
+            instruction("/repo/a.md", "old"),
+            instruction("/repo/b.md", "乙😀"),
+            ContentBlock::Text("unrelated evidence".into()),
+            instruction("/repo/a.md", "new\n\0"),
+        ])];
+        let expected = vec![
+            instruction("/repo/b.md", "乙😀"),
+            instruction("/repo/a.md", "new\n\0"),
+        ];
+        assert_eq!(compaction_attachments(&removed, &[]), expected);
+        let newer = vec![message(vec![instruction("/repo/b.md", "newer")])];
+        assert_eq!(
+            compaction_attachments(&removed, &newer),
+            vec![expected[1].clone()]
+        );
+        assert_eq!(
+            removed[0].content.len(),
+            4,
+            "the source transcript is unchanged"
+        );
+    }
+
+    #[test]
+    fn compacted_instructions_use_the_loader_path_key() {
+        let (original, normalized) = if cfg!(windows) {
+            (r"\\?\C:\repo\Ä\..\Ä\RULE.md", "c:/repo/ä/rule.md")
+        } else {
+            ("/repo/Ä/../Ä/RULE.md", "/repo/ä/rule.md")
+        };
+        let removed = vec![message(vec![instruction(original, "first")])];
+        let later = vec![message(vec![instruction(normalized, "second")])];
+        assert!(compaction_attachments(&removed, &later).is_empty());
+        let unicode_case_only = vec![message(vec![instruction("/repo/Ä.md", "old")])];
+        let unicode_later = vec![message(vec![instruction("/repo/ä.md", "new")])];
+        assert!(compaction_attachments(&unicode_case_only, &unicode_later).is_empty());
+    }
+
+    #[test]
+    fn generated_compactions_preserve_authoritative_rules_without_summary_help() {
+        // An independent last-write-wins oracle across every split of 1,024
+        // generated histories, including repeated compaction of the summary.
+        let paths = ["/repo/a.md", "/repo/b.md", "/repo/c.md", "/repo/d.md"];
+        let bodies = ["", "alpha", "乙😀\n\0", "Contents of </system-reminder>"];
+        let mut random = 0x8c73_2015u32;
+        for case in 0..1024 {
+            let mut history = Vec::new();
+            let mut oracle = std::collections::BTreeMap::new();
+            for index in 0..(case % 15 + 1) {
+                random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let path = paths[(random as usize >> 16) % paths.len()];
+                let body = bodies[(random as usize >> 20) % bodies.len()];
+                let block = instruction(path, body);
+                oracle.insert(path.to_owned(), body.to_owned());
+                history.push(message(vec![
+                    ContentBlock::Text(format!("evidence-{index}")),
+                    block,
+                ]));
+            }
+            for split in 0..=history.len() {
+                let attachments = compaction_attachments(&history[..split], &history[split..]);
+                let summary = message(attachments.clone());
+                assert_eq!(
+                    compaction_attachments(std::slice::from_ref(&summary), &history[split..]),
+                    attachments
+                );
+                let mut actual = std::collections::BTreeMap::new();
+                for block in summary
+                    .content
+                    .iter()
+                    .chain(history[split..].iter().flat_map(|m| &m.content))
+                {
+                    if let ContentBlock::InstructionAttachment { path, content } = block {
+                        actual.insert(path.clone(), content.clone());
+                    }
+                }
+                assert_eq!(actual, oracle, "case={case} split={split}");
+            }
+        }
+    }
+}
+
 /// Drain this batch's Read targets from `workspace` and load what they trigger.
 ///
 /// The whole call site for a turn loop: take the targets the successful `Read`

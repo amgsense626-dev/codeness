@@ -592,6 +592,11 @@ mod tests {
     use super::*;
     use crate::prompt_environment::{PromptModelInfo, PromptOsInfo};
 
+    static CASES: LazyLock<Value> = LazyLock::new(|| {
+        serde_json::from_str(include_str!("prompts/source_cases.json"))
+            .expect("development system prompt cases must be valid JSON")
+    });
+
     fn fixture_input() -> PromptInput {
         PromptInput {
             cwd: "/fixture/project".into(),
@@ -655,7 +660,7 @@ mod tests {
     }
 
     fn wire_sha256(name: &str) -> String {
-        let case = SOURCE["cases"]
+        let case = CASES
             .as_array()
             .unwrap()
             .iter()
@@ -709,7 +714,7 @@ mod tests {
 
     #[test]
     fn complete_sections_match_actual_source_oracle() {
-        for case in SOURCE["cases"].as_array().unwrap() {
+        for case in CASES.as_array().unwrap() {
             let fixture = &case["input"];
             let input = PromptInput {
                 bare: fixture["simple"].as_bool().unwrap(),
@@ -911,7 +916,7 @@ mod tests {
 
     #[test]
     fn dynamic_boundary_is_filtered_from_the_wire_for_every_case() {
-        for case in SOURCE["cases"].as_array().unwrap() {
+        for case in CASES.as_array().unwrap() {
             let name = case["name"].as_str().unwrap();
             let input = PromptInput {
                 bare: case["input"]["simple"].as_bool().unwrap(),

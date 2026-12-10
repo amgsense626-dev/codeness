@@ -141,7 +141,7 @@ function Set-PruneSchedule {
         return
     }
 
-    foreach ($command in @('Register-ScheduledTask', 'New-ScheduledTaskAction', 'New-ScheduledTaskTrigger')) {
+    foreach ($command in @('Register-ScheduledTask', 'New-ScheduledTaskAction', 'New-ScheduledTaskTrigger', 'New-ScheduledTaskSettingsSet')) {
         if (-not (Get-Command $command -ErrorAction SilentlyContinue)) {
             throw "$command is unavailable on this host."
         }
@@ -149,20 +149,19 @@ function Set-PruneSchedule {
     if (-not $PSCommandPath) {
         throw 'Scheduled pruning requires a script file path.'
     }
-    $shell = (Get-Process -Id $PID).Path
-    if (-not $shell -or -not (Test-Path -LiteralPath $shell -PathType Leaf)) {
-        $shell = (Get-Command powershell.exe -ErrorAction SilentlyContinue).Source
+    # The caller may be a versioned app-bundled shell that disappears on update.
+    $shell = Join-Path ([Environment]::GetFolderPath('System')) 'WindowsPowerShell\v1.0\powershell.exe'
+    if (-not (Test-Path -LiteralPath $shell -PathType Leaf)) {
+        throw 'Could not locate the stable Windows PowerShell executable for the scheduled task.'
     }
-    if (-not $shell) {
-        throw 'Could not locate a PowerShell executable for the scheduled task.'
-    }
-    $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -Prune -RetentionDays {1} -MinFreeGB {2} -StorageRoot "{3}"' -f `
+    $arguments = '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}" -Prune -RetentionDays {1} -MinFreeGB {2} -StorageRoot "{3}"' -f `
         $PSCommandPath, $RetentionDays, $MinFreeGB, $storage
     $action = New-ScheduledTaskAction -Execute $shell -Argument $arguments
     $trigger = New-ScheduledTaskTrigger -Daily -At (Get-Date).Date.AddHours(3)
+    $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::FromHours(1))
     $existing = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
     if ($PSCmdlet.ShouldProcess($taskName, 'Install daily CodeNess storage prune task')) {
-        Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger `
+        Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings `
             -Description 'Prune expired CodeNess scratch directories under the managed storage root.' `
             -Force | Out-Null
         if ($existing) {
@@ -225,7 +224,8 @@ try {
                 $marker = Join-Path $candidate '.codeness-scratch.json'
                 if (-not (Test-Path -LiteralPath $marker -PathType Leaf)) { continue }
                 $record = Get-Content -LiteralPath $marker -Raw | ConvertFrom-Json
-                if ($record.owner -ne 'codeness' -or $record.disposable -ne $true) { continue }
+                if ($record.owner -isnot [string] -or $record.owner -cne 'codeness' -or
+                    $record.disposable -isnot [bool] -or -not $record.disposable) { continue }
                 $newest = (Get-ChildItem -LiteralPath $candidate -File -Recurse -Force |
                     Measure-Object -Property LastWriteTimeUtc -Maximum).Maximum
                 if ($directory.LastWriteTimeUtc -ge $cutoff -or ($newest -and $newest -ge $cutoff)) { continue }

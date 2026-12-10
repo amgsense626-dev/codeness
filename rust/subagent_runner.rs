@@ -4759,8 +4759,12 @@ fn compact_subagent_messages(
     };
     let transcript = subagent_conversation_transcript(&conversation[..prefix_end])?;
     let summary = request_subagent_compact_summary(client, &transcript, cancel)?;
-    let summary_message = RichMessage::user(crate::session::compact_user_summary_message(
+    let mut summary_message = RichMessage::user(crate::session::compact_user_summary_message(
         &summary, true, None, false,
+    ));
+    summary_message.content.extend(crate::instruction_context::compaction_attachments(
+        &conversation[..prefix_end],
+        &conversation[prefix_end..],
     ));
     messages.splice(
         system_count..system_count + prefix_end,

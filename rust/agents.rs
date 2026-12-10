@@ -6969,7 +6969,7 @@ fn lazy_absolute_path(path: &Path, cwd: &Path) -> PathBuf {
     ))
 }
 
-fn lazy_path_key(path: &Path) -> String {
+pub(crate) fn lazy_path_key(path: &Path) -> String {
     crate::sandbox::host_normalize(
         &strip_windows_verbatim_prefix(path).to_string_lossy(),
         cfg!(windows),

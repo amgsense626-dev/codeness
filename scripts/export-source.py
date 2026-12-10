@@ -400,6 +400,44 @@ if toolchain != "1.100.1":
 tracked = set(filter(None, subprocess.check_output(["git", "ls-files", "-z"]).decode("utf-8").split("\\0")))
 if tracked != set(files) | {"SOURCE-MANIFEST.json"}:
     raise SystemExit("tracked source files differ from the manifest")
+root_inputs = {
+    ".gitattributes", ".gitignore", ".github/workflows/source.yml",
+    "Cargo.toml", "Cargo.lock", "build.rs", "package.json",
+    "rust-toolchain.toml", "LICENSE", "README.md",
+}
+embedded_assets = {
+    "rust/prompts/" + name for name in (
+        "memory_sections.json", "output_styles.json", "security_review.md",
+        "source_sections.json", "team_memory_sections.json",
+        "top_level_help.txt", "top_level_print_help.txt", "ultraplan.txt",
+    )
+}
+maintenance_scripts = {
+    "scripts/archive-source.py",
+    "scripts/disk.ps1", "scripts/export-source.py",
+}
+for name in files:
+    if not isinstance(name, str):
+        raise SystemExit("source paths must be strings")
+    relative = PurePosixPath(name)
+    runtime_rs = relative.parts[0] == "rust" and relative.suffix == ".rs" if relative.parts else False
+    development_part = any(part.lower() in {"test", "tests", "fixture", "fixtures", "bench", "benches", "examples", "target", "node_modules", "__pycache__"} for part in relative.parts)
+    development_name = re.search(r"(?:^|_)(?:tests?|fixtures?|benches?|probes?|corpus|golden)(?:_|$)", relative.stem, re.IGNORECASE)
+    if name == "rust/perf/hot_paths.rs":
+        development_name = True
+    if name == "rust/tty/theme_corpus.rs":
+        development_name = None  # Runtime theme palette data.
+    if name not in root_inputs | embedded_assets | maintenance_scripts and not (runtime_rs and not development_part and not development_name):
+        raise SystemExit(f"non-production source input: {name}")
+cargo = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
+if any(cargo["package"].get(flag) is not False for flag in ("autotests", "autobenches", "autoexamples")):
+    raise SystemExit("published source must disable automatic development targets")
+if cargo.get("test") or cargo.get("bench") or cargo.get("example") or cargo.get("dev-dependencies") or any(target.get("dev-dependencies") for target in cargo.get("target", {}).values()):
+    raise SystemExit("published source must omit development targets and dependencies")
+if "lib" in cargo and any(cargo["lib"].get(flag) is not False for flag in ("test", "doctest")):
+    raise SystemExit("published source must disable library test targets")
+if any(target.get("test") is not False for target in cargo.get("bin", [])):
+    raise SystemExit("published source must disable binary test targets")
 for name, digest in files.items():
     if not isinstance(name, str) or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
         raise SystemExit("invalid source manifest entry")
@@ -412,6 +450,9 @@ for name, digest in files.items():
         raise SystemExit(f"missing or linked source input: {name}")
     if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
         raise SystemExit(f"source hash mismatch: {name}")
+sections = json.loads((root / "rust/prompts/source_sections.json").read_text(encoding="utf-8"))
+if not isinstance(sections, dict) or set(sections) != {"assets"} or not isinstance(sections["assets"], dict):
+    raise SystemExit("published source_sections.json must contain only an assets object")
 print(f"Verified {len(files)} source inputs and their SHA-256 hashes")
 '''
 SOURCE_STAGE_SCRIPT = '''import hashlib

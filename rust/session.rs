@@ -1662,7 +1662,12 @@ impl Session {
         messages.extend_from_slice(&self.messages[prefix_count..]);
 
         let mut rich_history = aligned[..boundaries[system_count]].to_vec();
-        rich_history.push(RichMessage::user(marker));
+        let mut summary_message = RichMessage::user(marker);
+        summary_message.content.extend(crate::instruction_context::compaction_attachments(
+            &aligned[boundaries[system_count]..boundaries[prefix_count]],
+            &aligned[boundaries[prefix_count]..],
+        ));
+        rich_history.push(summary_message);
         rich_history.extend_from_slice(&aligned[boundaries[prefix_count]..]);
 
         self.messages = messages;
@@ -2157,7 +2162,12 @@ impl Session {
                 messages.push(Message::user(&summary_text));
                 messages.extend_from_slice(&self.messages[pivot..]);
                 let mut rich_history = aligned[..boundaries[system_count]].to_vec();
-                rich_history.push(RichMessage::user(summary_text.clone()));
+                let mut summary_message = RichMessage::user(summary_text.clone());
+                summary_message.content.extend(crate::instruction_context::compaction_attachments(
+                    &aligned[boundaries[system_count]..boundaries[pivot]],
+                    &aligned[boundaries[pivot]..],
+                ));
+                rich_history.push(summary_message);
                 rich_history.extend_from_slice(&aligned[boundaries[pivot]..]);
                 (messages, rich_history)
             }
@@ -2165,7 +2175,14 @@ impl Session {
                 let mut messages = self.messages[..pivot].to_vec();
                 messages.push(Message::user(&summary_text));
                 let mut rich_history = aligned[..boundaries[pivot]].to_vec();
-                rich_history.push(RichMessage::user(summary_text.clone()));
+                let mut summary_message = RichMessage::user(summary_text.clone());
+                // The kept prefix is older than this summarized suffix. Its
+                // snapshots must not override newer instructions in the suffix.
+                summary_message.content.extend(crate::instruction_context::compaction_attachments(
+                    &aligned[boundaries[pivot]..],
+                    &[],
+                ));
+                rich_history.push(summary_message);
                 (messages, rich_history)
             }
         };
@@ -10303,6 +10320,94 @@ mod tests {
         assert!(project.join("old-400.txt").is_file());
         assert!(ResumedFilePlan::for_resume(false).adopt_resumed_file);
         assert!(!ResumedFilePlan::for_resume(true).adopt_resumed_file);
+    }
+
+    #[test]
+    fn compaction_keeps_loaded_rules_and_suffix_rules_override_the_older_prefix() {
+        let rule = |content: &str| ContentBlock::InstructionAttachment {
+            path: "/fixture/domain/rules.md".into(),
+            content: content.into(),
+        };
+        let make = || {
+            let mut session = Session::new(None);
+            session.messages = vec![
+                Message::user("old question"),
+                Message::assistant("old answer".into()),
+                Message::user("new question"),
+                Message::assistant("new answer".into()),
+            ];
+            session.rich_history = session
+                .messages
+                .iter()
+                .map(|message| RichMessage {
+                    role: message.role.clone(),
+                    content: vec![ContentBlock::Text(message.content.clone())],
+                    is_meta: None,
+                })
+                .collect();
+            session.rich_history[0].content.push(rule("old rule"));
+            session.rich_history[2].content.push(rule("new rule 乙😀"));
+            session
+        };
+        for suffix in [false, true] {
+            let mut session = make();
+            if suffix {
+                session
+                    .compact_from_with_boundary(
+                        2,
+                        "summary without rules",
+                        CompactTrigger::Manual,
+                        0,
+                        false,
+                        None,
+                        false,
+                        None,
+                        Vec::new(),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    session.rich_history.last().unwrap().content.last(),
+                    Some(&rule("new rule 乙😀"))
+                );
+            } else {
+                session
+                    .compact_with_boundary(
+                        2,
+                        "summary without rules",
+                        CompactTrigger::Manual,
+                        0,
+                        false,
+                        None,
+                        false,
+                        None,
+                        Vec::new(),
+                    )
+                    .unwrap();
+                assert!(
+                    !session.rich_history[0]
+                        .content
+                        .iter()
+                        .any(|block| matches!(block, ContentBlock::InstructionAttachment { .. })),
+                    "the newer retained rule supersedes the old snapshot"
+                );
+            }
+            assert!(
+                history_alignment(&session.messages, &session.rich_history).is_some(),
+                "typed summary remains persistable"
+            );
+            let wire = crate::instruction_context::request_history(&session.rich_history).unwrap();
+            assert!(wire.iter().flat_map(|message| &message.content).any(
+                |block| matches!(block, ContentBlock::Text(text) if text.contains("new rule 乙😀"))
+            ));
+        }
+        let mut legacy = make();
+        legacy.rich_history[2].content.pop();
+        legacy.compact_to(2, "summary without rules").unwrap();
+        assert_eq!(
+            legacy.rich_history[0].content.last(),
+            Some(&rule("old rule"))
+        );
+        assert!(history_alignment(&legacy.messages, &legacy.rich_history).is_some());
     }
 
     #[test]

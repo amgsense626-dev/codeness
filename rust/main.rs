@@ -22507,8 +22507,12 @@ fn compact_in_memory_prefix(
         return Ok(false);
     }
     let summary = summarize(&conversation[system_count..prefix_end])?;
-    let summary_msg = RichMessage::user(session::compact_user_summary_message(
+    let mut summary_msg = RichMessage::user(session::compact_user_summary_message(
         &summary, true, None, false,
+    ));
+    summary_msg.content.extend(instruction_context::compaction_attachments(
+        &conversation[system_count..prefix_end],
+        &conversation[prefix_end..],
     ));
     // This is a boundary, not a message index: keep boundaries before/at the
     // replacement start; map interior boundaries to the summary's end; shift
@@ -22724,6 +22728,34 @@ mod sessionless_compact_tests {
             },
             RichMessage::tool_results([tools::ToolResult::success("old-call", "old result")]),
         ]
+    }
+
+    #[test]
+    fn compaction_keeps_loaded_rule_bytes_without_relying_on_the_summary() {
+        let rule = api::ContentBlock::InstructionAttachment {
+            path: "/fixture/domain/rules.md".into(),
+            content: "Preserve this exact domain constraint: 乙😀".into(),
+        };
+        let mut source = RichMessage::user("original task");
+        source.content.push(rule.clone());
+        let mut conversation = vec![
+            source,
+            RichMessage {
+                role: "assistant".into(),
+                content: vec![api::ContentBlock::Text("kept answer".into())],
+                is_meta: None,
+            },
+        ];
+        let mut prior = 1;
+        assert!(
+            compact_in_memory_prefix(&mut conversation, &mut prior, |_| Ok(
+                "summary omits the rule".into()
+            ))
+            .unwrap()
+        );
+        assert_eq!(conversation[0].content.last(), Some(&rule));
+        assert_eq!(conversation.len(), 2);
+        assert_eq!(prior, 1);
     }
 
     #[test]

@@ -97,6 +97,8 @@ proptest-regressions/
 .iteration/
 
 # Local audit / profiling artifacts (generated, not source).
+/rust/prompts/source_cases.json
+/scripts/ab_prompt_experiment.py
 /build_check_new.txt
 /final_check_result.txt
 /verification_final.txt
