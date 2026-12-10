@@ -103,6 +103,10 @@ def validate_scorecard_path(path: Path) -> None:
     lowered = {part.lower() for part in path.parts}
     if lowered & FORBIDDEN_PATH_PARTS:
         fail(f"scorecard path contains a credential/session marker: {path}")
+    if path.suffix.lower() != ".json":
+        fail("scorecard path must have a .json suffix")
+    if path.is_symlink():
+        fail("scorecard path must not be a symbolic link or reparse point")
     if not path.is_file():
         fail(f"scorecard path is not a regular file: {path}")
 
