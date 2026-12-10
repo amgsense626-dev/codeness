@@ -15,6 +15,7 @@ from textwrap import indent
 
 STORAGE_ROOT = Path(r"E:\claudex")
 ROOT_INPUTS = frozenset({"Cargo.toml", "Cargo.lock", "build.rs", "package.json", "rust-toolchain.toml", "LICENSE"})
+PUBLISHED_SCRIPTS = frozenset({"scripts/tracked_doc_inventory.py"})
 ASSETS = frozenset(
     "rust/prompts/" + name
     for name in (
@@ -415,6 +416,7 @@ embedded_assets = {
 maintenance_scripts = {
     "scripts/archive-source.py",
     "scripts/disk.ps1", "scripts/export-source.py",
+    "scripts/tracked_doc_inventory.py",
 }
 for name in files:
     if not isinstance(name, str):
@@ -519,6 +521,22 @@ jobs:
         shell: python
         run: |
 {indent(SOURCE_VERIFY_SCRIPT, '          ')}
+      - name: Inventory tracked docs and templates
+        shell: python
+        run: |
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          output = Path(os.environ["RUNNER_TEMP"]) / "tracked-doc-inventory.json"
+          subprocess.run([
+              sys.executable,
+              "scripts/tracked_doc_inventory.py",
+              "--root", ".",
+              "--output", str(output),
+          ], check=True)
+          print(output.read_text(encoding="utf-8"), end="")
       - name: Stage an isolated verified source tree
         shell: python
         run: |
@@ -719,7 +737,7 @@ def source_lock(text: str, manifest: dict) -> str:
 
 
 def prepare_payload(root: Path) -> dict[str, bytes]:
-    allowed = ROOT_INPUTS | ASSETS | RUNTIME_RS
+    allowed = ROOT_INPUTS | ASSETS | RUNTIME_RS | PUBLISHED_SCRIPTS
     # The publication checkout pins text to LF. Hash those same bytes so a
     # Windows source checkout cannot invalidate the published manifest.
     payload = {

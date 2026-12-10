@@ -1,7 +1,7 @@
 {
   "files": {
     ".gitattributes": "a79691a93b46e49ce460c26ef22afcc03d6eca1e63bf2edbc20e96159510f6c9",
-    ".github/workflows/source.yml": "9d0ac5e450ae0b4cd15379c78fc036d8e991b234cf7c76dd788f9246fbd336ac",
+    ".github/workflows/source.yml": "e54797a157c6ebbd21f7ad414b929d276c6c9809be0d0133b25ac5d5d03d67a1",
     ".gitignore": "4620e7be44efd0a57bba26e7e95cb2d730eb7e370938c305fc609d304bac924f",
     "Cargo.lock": "abbef6cf24661bcb7de6c5517cbbaab213df603038aee5787fbd4d2adba67307",
     "Cargo.toml": "e6a6efa511be513216336a3c53abd02181ff3708c7957336be19cf5157ff48cc",
@@ -39,7 +39,7 @@
     "rust/child_mcp.rs": "94ce1d2e2bed9e92b51b513d3d1db3490fad124053e0117b4adfef13bed1e03f",
     "rust/chrome.rs": "a2dc9d98235c19cebbf8cfb97c71586f092c00f867ea3c57b2f2a0d90ed0a89a",
     "rust/cli_args.rs": "740e86663b16915e091483deaee30320bad33e5c7408fe2560a6f440498650a2",
-    "rust/collapse_read_search.rs": "eb5b4e6407e58848cf4fc8715e2c19b23448d3936bab2383e7f2145d548e25cb",
+    "rust/collapse_read_search.rs": "32cd377b53a26a16e979bff7193f2971813beb0870c44a93fbc106433dc5f9f6",
     "rust/command_history/database.rs": "d83e367f4b25f7036c3cb54c4246e51db8d1820fa874695066038e42df0a6123",
     "rust/command_history/export.rs": "cd4eed33a0b14f3247a43e0f12f27efbbda190a66952bbba664c3a9141e2aca0",
     "rust/command_history/fuzzy_search.rs": "e8604bff1ee6c6b79c46000a390e4626279d2bc71e4877de1b366319e62ad816",
@@ -374,7 +374,8 @@
     "rust/workspaces.rs": "5de19e7ac2cc467e5973b02ae4ba1fd758d0dc0f59f0b8e61ac0497281c2eb03",
     "scripts/archive-source.py": "f05ad6ff002b280551494aa4984576108712a7b8214f55941cb3e403223f56c4",
     "scripts/disk.ps1": "1a9f25c069d042dba48673d6eb0fb50050f56620e9f562544791085496ec9e30",
-    "scripts/export-source.py": "46f9b7fd63c7d9da365ee89ef7f169ef5c902fae72503eb3a2e33bba817e0190"
+    "scripts/export-source.py": "0b1a38878fe60fa800dfd6445c2ec459dcf355c0beb69ad627d59c4a46090946",
+    "scripts/tracked_doc_inventory.py": "d4d0aef1692548fe8640fdf93c1825376f9db5c620bb63994ae8148ea0ee6cbc"
   },
   "schema_version": 1
 }
