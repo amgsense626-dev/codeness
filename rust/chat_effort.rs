@@ -378,15 +378,12 @@ fn standard_level<'a>(
         )),
         Some(level) if level.parse::<i64>().is_ok() => Ok(Some("high")),
         Some(level @ ("low" | "medium" | "high" | "xhigh")) => Ok(Some(level)),
-        // Unset intent defaults to `medium` on the standard (OpenAI-compat /
-        // Responses) wires instead of sending no level at all: with nothing
-        // on the wire, the gateway's own default silently governs reasoning
-        // depth, so the same model/prompt ran measurably weaker here than
-        // harnesses that pin a level. Explicit levels (and explicit off,
-        // which never reaches this match) are unchanged; models without
-        // effort support are still filtered by `supports_effort` at encode
-        // time, and the report derives from the wire, so it cannot drift.
-        None => Ok(Some("medium")),
+        // `None` is the provider-default/auto intent. Keep it absent from the
+        // wire: an explicit `--effort auto` must not silently become medium.
+        // The report path reads the resulting absent field and returns
+        // `EffortReport::Auto`, so the user-visible status cannot drift from
+        // the request body.
+        None => Ok(None),
         Some(other) => bail!("unsupported reasoning_effort: {other}"),
     }
 }

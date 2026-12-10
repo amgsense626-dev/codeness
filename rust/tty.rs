@@ -21889,6 +21889,20 @@ impl<W: Write> InlineRenderer<W> {
 /// Restores the terminal on every exit path, including a handler panic.
 struct RawModeGuard;
 
+fn enable_composer_raw_mode() -> io::Result<()> {
+    crossterm::terminal::enable_raw_mode()?;
+    #[cfg(windows)]
+    terminal_input_mode::reassert_owned()?;
+    Ok(())
+}
+
+fn disable_composer_raw_mode() -> io::Result<()> {
+    crossterm::terminal::disable_raw_mode()?;
+    #[cfg(windows)]
+    terminal_input_mode::suspend_owned()?;
+    Ok(())
+}
+
 impl Drop for RawModeGuard {
     fn drop(&mut self) {
         // A failed paint can leave the terminal hidden before a frame is saved.
@@ -21992,8 +22006,8 @@ impl<W: Write> prompt_editor::EditorTerminal for PromptEditorTerminal<'_, W> {
         use prompt_editor::TerminalEffect;
         match effect {
             TerminalEffect::Clear => return self.renderer.clear(),
-            TerminalEffect::Raw(true) => return crossterm::terminal::enable_raw_mode(),
-            TerminalEffect::Raw(false) => return crossterm::terminal::disable_raw_mode(),
+            TerminalEffect::Raw(true) => return enable_composer_raw_mode(),
+            TerminalEffect::Raw(false) => return disable_composer_raw_mode(),
             TerminalEffect::Capture(true) => {
                 // Bracketed paste is always restored; mouse capture only if the
                 // loop actually took it. `Handoff::restore`
@@ -23652,14 +23666,14 @@ impl BandKind {
     }
 }
 
-/// Rows the live band may occupy at once, when the terminal has them.
+/// Default capacity used by unit fixtures and the inline fallback renderer.
 ///
-/// The live block uses at most this many rows and always leaves a row for
-/// handoff. It was six, which on an ordinary 24-row terminal left the streamed
-/// answer exactly one row after the busy status and the two-row telemetry
-/// footer claimed theirs — the reply ticked over line by line instead of
-/// reading as several lines. Twelve gives a tall terminal a readable answer
-/// while a short one still clamps to `height - 1`.
+/// The session viewport does not use a fixed preview window in production:
+/// `run_tui` gives the live band the whole terminal height (minus one handoff
+/// row), so a response grows as a document and the viewport can keep its
+/// newest page in view. Keeping this constant for fixtures preserves a small,
+/// deterministic stream surface for tests and for terminals without the
+/// session viewport.
 pub(crate) const STREAM_BAND_ROWS: usize = 12;
 
 /// Rows the band holds back for the busy footer while a [`TurnFrame`] is live.
@@ -23738,8 +23752,11 @@ pub(crate) struct LiveBand {
     kind: BandKind,
     /// Retained UTF-8 suffix and the display state at its first byte.
     text: PreviewText,
-    /// Complete assistant segment for the owned journal; preview eviction is visual only.
+    /// Complete in-flight document segment for the owned journal; preview
+    /// eviction is visual only. The segment is assistant prose or reasoning,
+    /// depending on [`Self::kind`].
     session_text: String,
+    document_rows: std::cell::OnceCell<Vec<Line<'static>>>,
     theme: theme::Theme,
     wrapped_rows: std::cell::OnceCell<LiveTextRows>,
     review: Option<live_review::Review>,
@@ -24011,11 +24028,16 @@ impl LiveBand {
         Self {
             width,
             terminal_height: None,
-            row_capacity: rows.min(STREAM_BAND_ROWS),
-            budget: rows.min(STREAM_BAND_ROWS),
+            // `rows` is the caller's actual screen budget. Production passes
+            // the available terminal height; tests may still use
+            // `STREAM_BAND_ROWS` explicitly. Capping here recreated the fixed
+            // tail window even when the session viewport had a full screen.
+            row_capacity: rows,
+            budget: rows,
             kind: BandKind::Assistant,
             text: PreviewText::default(),
             session_text: String::new(),
+            document_rows: std::cell::OnceCell::new(),
             theme: theme::current(),
             wrapped_rows: std::cell::OnceCell::new(),
             review: None,
@@ -24404,10 +24426,12 @@ impl LiveBand {
                         *slot = Some(chrome.footer.clone());
                     }
                 }
+                session_viewport::finish_document_deferred(&self.session_text)?;
                 self.review = None;
                 self.draft_multiline = false;
                 self.text.clear();
                 self.session_text.clear();
+                self.document_rows.take();
                 self.wrapped_rows.take();
                 // The draft is transient like the answer: the host is about
                 // to write the committed answer with its own (unlocked)
@@ -24496,8 +24520,9 @@ impl LiveBand {
             self.session_text.clear();
         }
         self.wrapped_rows.take();
+        self.document_rows.take();
         self.text.push(delta);
-        if kind == BandKind::Assistant && session_viewport::diagnostics().owned {
+        if session_viewport::diagnostics().owned {
             self.session_text.push_str(delta);
         }
         Ok(())
@@ -24581,22 +24606,37 @@ impl LiveBand {
         // console call; a delta is far more expensive to repaint than to
         // measure.
         self.sync_terminal_size_force(out)?;
+        if session_viewport::diagnostics().owned
+            && self.frame.is_none()
+            && self.session_text.is_empty()
+            && self.draft.is_empty()
+            && self.tail.is_empty()
+        {
+            // The host will commit the final answer or paint the idle frame.
+            // Keep the previous pixels until that paint so there is no empty
+            // document flash between a finished stream and its permanent rows.
+            self.visible = 0;
+            self.printed = None;
+            return Ok(());
+        }
         let painted = self.block_parts();
         if session_viewport::diagnostics().owned {
             // A modal owns the screen even if provider deltas continue arriving.
             if SESSION_MODAL_PAINTS.load(std::sync::atomic::Ordering::SeqCst) != 0 {
                 return Ok(());
             }
-            let mut rows = painted.rows.clone();
-            if self.kind == BandKind::Reasoning {
-                for row in rows.iter_mut().take(painted.answer_rows) {
-                    row.style = row.style.add_modifier(ratatui::style::Modifier::ITALIC);
-                }
-            }
             let height = self
                 .terminal_height
                 .unwrap_or_else(|| crossterm::terminal::size().map_or(24, |size| size.1));
-            session_viewport::paint(out, rows, painted.caret, self.width, height, level)?;
+            session_viewport::paint_document(
+                out,
+                painted.rows.clone(),
+                painted.answer_rows,
+                painted.caret,
+                self.width,
+                height,
+                level,
+            )?;
             self.visible = painted.rows.len();
             self.printed = Some((self.kind, level, painted));
             return Ok(());
@@ -24758,7 +24798,11 @@ impl LiveBand {
         if width == 0 || height == 0 {
             return Ok(());
         }
-        let budget = self.row_capacity.min(usize::from(height - 1));
+        let budget = if session_viewport::diagnostics().owned {
+            usize::from(height.saturating_sub(1))
+        } else {
+            self.row_capacity.min(usize::from(height - 1))
+        };
         let changed = self.width != width
             || self
                 .terminal_height
@@ -24894,21 +24938,33 @@ impl LiveBand {
     ) -> io::Result<()> {
         self.finish_thinking(out)?;
         self.review = None;
-        let rows = if session_viewport::diagnostics().owned {
+        let owned = session_viewport::diagnostics().owned;
+        let rows = if owned {
             ui::session_canonical_assistant(&self.session_text, &self.theme)
         } else {
             self.styled_rows()
         };
         let attributes = self.kind.attributes_at(level);
-        self.erase(out)?;
-        for row in &rows {
-            write_band_line(row, level, attributes, out)?;
-        }
-        for row in extra {
-            write_band_line(row, level, &[], out)?;
+        if owned {
+            // No intermediate paint may expose an anchor whose permanent
+            // source has not been appended yet. Publish this whole seam once.
+            session_viewport::prepare_document_commit();
+            session_viewport::clear_overlay_deferred()?;
+            let mut committed = rows;
+            committed.extend_from_slice(extra);
+            session_viewport::append_deferred(committed, level)?;
+        } else {
+            self.erase(out)?;
+            for row in &rows {
+                write_band_line(row, level, attributes, out)?;
+            }
+            for row in extra {
+                write_band_line(row, level, &[], out)?;
+            }
         }
         self.text.clear();
         self.session_text.clear();
+        self.document_rows.take();
         self.wrapped_rows.take();
         self.kind = BandKind::Assistant;
         self.visible = 0;
@@ -25624,6 +25680,7 @@ fn write_interactive_answer_at(
 ) -> io::Result<()> {
     if session_viewport::diagnostics().owned {
         let rows = ui::session_canonical_assistant(text, &theme::current());
+        session_viewport::prepare_finished_document(text);
         return append_session_rows(out, rows, level).map(|_| ());
     }
     let rows = ui::assistant_rows(text, width, &theme::current());
@@ -25774,35 +25831,11 @@ fn page_stream_preview(direction: live_review::Direction) {
             } else {
                 -page
             };
-            // A permanent-history page owns its anchor until PgDn reaches the
-            // latest row. Background band paints only replace its hidden overlay.
-            if session_viewport::diagnostics().reviewing {
-                let _ = session_viewport::page(out, delta);
-                return;
-            }
-            if let Some(band) = slot.as_mut() {
-                if band.sync_terminal_size(&mut out).is_err() {
-                    return;
-                }
-                // In-flight assistant prose is still transient. Reuse the band's
-                // frozen UTF-8 review before looking behind it in permanent rows;
-                // otherwise PgUp would hide all not-yet-committed streamed text.
-                let at_oldest_preview = direction == live_review::Direction::Older
-                    && band
-                        .review
-                        .as_ref()
-                        .is_some_and(|review| review.range(band.budget).0 == 1);
-                if !at_oldest_preview && band.page(direction) {
-                    let _ = band.repaint(&mut out);
-                    return;
-                }
-                // Keep that frozen preview as the overlay while looking farther
-                // back. Returning from permanent history reveals it, so PgDn can
-                // continue through the preview and finally restore its live tail.
-            }
-            if direction == live_review::Direction::Older {
-                let _ = session_viewport::page(out, delta);
-            }
+            // The session viewport now owns the complete in-flight document as
+            // its overlay. Paging it directly keeps the live message available
+            // when returning to the latest page and lets PageUp reach permanent
+            // history instead of entering the old bounded band review.
+            let _ = session_viewport::page(out, delta);
             return;
         }
         let Some(band) = slot.as_mut() else { return };
@@ -26807,7 +26840,10 @@ fn run_tui(
     live_controls: Option<LiveControls>,
 ) -> Result<()> {
     use crossterm::event::{self, Event, KeyEventKind};
-    use crossterm::terminal::{disable_raw_mode, enable_raw_mode, size};
+    use crossterm::terminal::size;
+    use self::{
+        disable_composer_raw_mode as disable_raw_mode, enable_composer_raw_mode as enable_raw_mode,
+    };
 
     let project = std::env::current_dir()
         .map(|path| path.to_string_lossy().into_owned())
@@ -26928,6 +26964,13 @@ fn run_tui(
     // position as `MouseCaptureGuard` — see `diagnostics::install_panic_hook`,
     // which is a no-op on a non-TTY `-p` run (`gracefulShutdown.ts:59-140`).
     crate::diagnostics::arm_terminal_restore();
+    // Raw mode alone leaves Windows console input in legacy key-record mode.
+    // Keep VT input owned throughout the composer, including mouse mode resets,
+    // so the host can deliver bracketed Ctrl+V payloads without Enter events.
+    // The raw helpers temporarily release this bit for cooked handlers/editors.
+    #[cfg(windows)]
+    let input_mode = terminal_input_mode::InputGuard::new()
+        .context("could not enable terminal VT input")?;
     // Own the interactive viewport for the complete session; keep an explicit compatibility escape hatch.
     let mut session_viewport_guard =
         if !std::env::var_os("CODENESS_SESSION_VIEWPORT").is_some_and(|v| v == "0") {
@@ -27416,7 +27459,7 @@ fn run_tui(
                                 prompt_suggestion::now_ms(),
                             );
                             let welcome_rows = if state.chrome && state.show_welcome {
-                                ui::header_plain_rows(&state, now)
+                                ui::header_rows(&state, now)
                             } else {
                                 Vec::new()
                             };
@@ -27447,10 +27490,12 @@ fn run_tui(
                             if !welcome_rows.is_empty() {
                                 let mut stdout = io::stdout();
                                 if session_viewport::active() {
-                                    let rows = welcome_rows.iter().cloned().map(Line::raw).collect();
-                                    with_band_output(|out| session_viewport::append(out, rows, colour::level()))?;
+                                    with_band_output(|out| session_viewport::append(out, welcome_rows, colour::level()))?;
                                 } else {
-                                    for row in &welcome_rows { writeln!(stdout, "{row}")?; }
+                                    for row in &welcome_rows {
+                                        write_styled_line(row, colour::level(), &mut stdout)?;
+                                        writeln!(stdout)?;
+                                    }
                                 }
                                 stdout.flush()?;
                             }
@@ -27477,7 +27522,17 @@ fn run_tui(
                             }
                             // Keep a row for handoff below the editable band, regardless of the old footer's height.
                             let _band = starts_turn.then(|| {
-                                let band_rows = usize::from(state.size.1.saturating_sub(1)).min(STREAM_BAND_ROWS);
+                                // The alternate-screen session viewport owns the
+                                // complete document surface. Leave one row for
+                                // the handoff cursor, then let the live overlay
+                                // occupy every remaining row instead of clipping
+                                // it to a fixed twelve-line tail.
+                                let available = usize::from(state.size.1.saturating_sub(1));
+                                let band_rows = if session_viewport::diagnostics().owned {
+                                    available
+                                } else {
+                                    available.min(STREAM_BAND_ROWS)
+                                };
                                 StreamBandGuard::arm_for(state.size.0, band_rows, &state.user_bindings)
                             });
                             // Hand the busy footer to the band, and paint it once
@@ -28445,6 +28500,9 @@ fn run_tui(
     if let Some(viewport) = session_viewport_guard.as_mut() {
         with_band_output(|out| viewport.finish(out))?;
     }
+    // Restore the VT baseline before RawModeGuard performs its cooked restore.
+    #[cfg(windows)]
+    drop(input_mode);
     drop(_raw);
     // Orderly teardown wrote the disables; a later panic must not write a stale
     // restore sequence onto a terminal this process no longer owns.
@@ -33672,10 +33730,17 @@ mod interactive_tests {
                 effort.is_some(),
                 "the compact model-and-effort label must survive every usable width: {rows:?}"
             );
-            assert!(
-                rows.iter().any(|row| row.contains("—% ~200k")),
-                "the compact context indicator must survive every usable width: {rows:?}"
-            );
+            if ui::design::is_compact_width(width) {
+                assert!(
+                    !rows.iter().any(|row| row.contains("—% ~200k")),
+                    "a compact width hides the context reading: {rows:?}"
+                );
+            } else {
+                assert!(
+                    rows.iter().any(|row| row.contains("—% ~200k")),
+                    "the context indicator must survive a roomy width: {rows:?}"
+                );
+            }
             let identity_row = &rows[effort.unwrap()];
             assert!(identity_row.ends_with("Balance high"), "{rows:?}");
             assert_eq!(band_width(identity_row), usize::from(width), "{rows:?}");
@@ -37433,7 +37498,7 @@ mod interactive_tests {
     }
 
     #[test]
-    fn chrome_rules_span_the_full_terminal_width() {
+    fn composer_has_one_inset_separator_above_the_editable_prompt() {
         for columns in [80, 99, 100, 120, 132] {
             let mut state = state();
             state.chrome = true;
@@ -37442,13 +37507,14 @@ mod interactive_tests {
             let rendered = ui::render(&state, columns, Instant::now());
             let rows = ui::plain_rows(&rendered.buffer);
             let prompt = rendered.caret.expect("editable welcome screen").1 as usize;
-            for row in [prompt - 1, prompt + 1] {
-                assert_eq!(
-                    rows[row].chars().filter(|c| *c == '─').count(),
-                    columns as usize,
-                    "width={columns} row={row}: {rows:?}"
-                );
-            }
+            let separator = &rows[prompt - 1];
+            assert!(separator.starts_with("  "));
+            assert_eq!(
+                separator.chars().filter(|c| *c == '─').count(),
+                usize::from(columns).saturating_sub(4),
+                "width={columns}: {rows:?}"
+            );
+            assert!(!rows[prompt + 1].contains('─'));
             assert!(
                 rows.iter()
                     .all(|row| !row.contains("Buddy") && !row.contains("-+-")),
@@ -38558,15 +38624,15 @@ mod interactive_tests {
             !out.iter().any(|byte| *byte == b'w'),
             "an inert band leaked text to the terminal"
         );
-        // A request above the ceiling is capped, not honoured.
+        // A larger caller budget must be honoured. The production fallback
+        // applies its twelve-row cap at the call site, not inside this model.
         let mut wide = LiveBand::with_rows(40, 999);
-        wide.apply(&mut Vec::new(), &TurnEvent::AssistantText("x".repeat(400)))
+        wide.apply(&mut Vec::new(), &TurnEvent::AssistantText("x".repeat(800)))
             .unwrap();
-        // At 40 columns, 400 `x`s are exactly ten full rows, so there is no
-        // 11th partial row to paint: the cap shows as "at most the ceiling",
-        // and the ten rows are the tail of the wrapped answer.
+        // Two gutter cells leave 38 columns for each payload row.
         let wide_rows = wide.rows();
-        assert_eq!(wide_rows.len(), STREAM_BAND_ROWS - 1);
+        assert_eq!(wide_rows.len(), 800_usize.div_ceil(38));
+        assert!(wide_rows.len() > STREAM_BAND_ROWS);
         assert!(
             wide_rows
                 .iter()

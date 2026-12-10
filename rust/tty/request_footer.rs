@@ -403,7 +403,7 @@ mod tests {
     }
 
     #[test]
-    fn compact_footer_keeps_effort_next_to_model_and_wraps_only_when_needed() {
+    fn a_standard_width_keeps_the_context_and_a_compact_one_hides_it() {
         let now = Instant::now();
         let theme = Theme::from_name("dark");
         let footer = RequestFooter::new("部署[128k]", ProviderKind::OpenAiResponses);
@@ -419,10 +419,18 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n");
             assert!(rows.len() <= budget && rows.iter().all(|row| row.width() <= width as usize));
-            for expected in ["部署[128k] max", "1% 128k"] {
+            assert!(text.contains("max"), "max missing at {width}: {text}");
+            if super::super::ui::design::is_compact_width(width) {
+                // A Compact terminal keeps only what is needed to type and act:
+                // the context reading is telemetry and must not claim a row.
                 assert!(
-                    text.contains(expected),
-                    "{expected} missing at {width}: {text}"
+                    !text.contains('%'),
+                    "the context reading must be hidden at {width}: {text}"
+                );
+            } else {
+                assert!(
+                    text.contains("1% 128k"),
+                    "context missing at {width}: {text}"
                 );
             }
             for obsolete in [
@@ -438,14 +446,137 @@ mod tests {
                 assert!(!text.contains(obsolete), "{obsolete}: {text}");
             }
             let inset = super::super::ui::design::content_inset(width);
+            let compact = super::super::ui::design::is_compact_width(width);
             let fits = inset + band_width("1% 128k") + 2 + band_width("部署[128k] max")
                 <= usize::from(width);
-            assert_eq!(rows.len(), if fits { 1 } else { 2 });
-            assert!(rows[0].to_string().trim_start().starts_with("1% 128k"));
             let identity = rows.last().unwrap();
-            assert!(identity.to_string().ends_with("部署[128k] max"), "{text}");
+            assert!(identity.to_string().ends_with(" max"), "{text}");
+            assert!(text.contains("部署[128k] max"), "{text}");
             assert_eq!(identity.width(), usize::from(width), "{text}");
+            if compact {
+                // Only the identity remains, so it never needs a second row.
+                assert_eq!(rows.len(), 1, "{width}: {text}");
+            } else {
+                assert_eq!(rows.len(), if fits { 1 } else { 2 });
+                assert!(rows[0].to_string().trim_start().starts_with("1% 128k"));
+            }
         }
+    }
+
+    #[test]
+    fn footer_preserves_raw_model_ids_and_context_suffixes() {
+        for model in [
+            "raccoon/sn-deepseek-v4-1-flash-1017",
+            "raccoon/sn-qwen4-max",
+            "anthropic/claude-sonnet-4-5-20250929",
+            "openai/gpt-4.1-mini",
+            "openai/gpt-5[1m]",
+            "my-router/my-production-model-1017",
+            "my-router/gpt-5-custom",
+            "部署[128k]",
+        ] {
+            assert_eq!(footer_model_label(model), model);
+            let footer = RequestFooter::new(model, ProviderKind::OpenAiChat);
+            assert_eq!(footer.model(), model);
+            let rows = footer.rows(
+                &EffortReport::Requested("max".into()),
+                Instant::now(),
+                120,
+                2,
+                &Theme::from_name("dark"),
+            );
+            assert_eq!(rows.len(), 1);
+            assert!(rows[0].to_string().ends_with(&format!("{model} max")));
+        }
+        assert_eq!(
+            footer_model_label("router/模型\r\n[1m]\t"),
+            "router/模型[1m]"
+        );
+    }
+
+    #[test]
+    fn raw_model_footer_is_bounded_and_keeps_full_identity_at_normal_widths() {
+        let footer = RequestFooter::new(
+            "raccoon/sn-deepseek-v4-1-flash-1017",
+            ProviderKind::OpenAiChat,
+        );
+        let theme = Theme::from_name("dark");
+        for width in 0..100 {
+            for budget in 0..3 {
+                let rows = footer.rows(
+                    &EffortReport::Requested("max".into()),
+                    Instant::now(),
+                    width,
+                    budget,
+                    &theme,
+                );
+                assert_eq!(rows.is_empty(), width == 0 || budget == 0);
+                assert!(rows.len() <= budget);
+                assert!(rows.iter().all(|row| row.width() <= usize::from(width)));
+                if width >= 18 && budget > 0 {
+                    let text = rows
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    assert!(text.contains("max"), "{width}: {text}");
+                    if super::super::ui::design::is_compact_width(width) {
+                        assert!(!text.contains('%'), "{width}: {text}");
+                    } else {
+                        assert!(text.contains("—%"), "{width}: {text}");
+                    }
+                }
+            }
+        }
+        for width in [70, 100, 140] {
+            let capacity = footer.capacity.clone();
+            let rows = footer.rows(
+                &EffortReport::Requested("max".into()),
+                Instant::now(),
+                width,
+                2,
+                &theme,
+            );
+            assert_eq!(rows.len(), 1);
+            assert!(
+                rows[0]
+                    .to_string()
+                    .ends_with("raccoon/sn-deepseek-v4-1-flash-1017 max")
+            );
+            assert_eq!(footer.model(), "raccoon/sn-deepseek-v4-1-flash-1017");
+            assert_eq!(footer.capacity, capacity);
+        }
+    }
+
+    #[test]
+    fn a_long_identity_wraps_without_ellipsis_when_the_row_budget_can_hold_it() {
+        let footer = RequestFooter::new(
+            "raccoon/sn-deepseek-v4-1-flash-1017",
+            ProviderKind::OpenAiChat,
+        );
+        let rows = footer.rows(
+            &EffortReport::Requested("max".into()),
+            Instant::now(),
+            24,
+            3,
+            &Theme::from_name("dark"),
+        );
+        assert!(rows.len() <= 3);
+        assert!(rows.iter().all(|row| row.width() <= 24));
+        let text = rows
+            .iter()
+            .map(|row| row.to_string().trim_start().to_owned())
+            .collect::<String>();
+        assert!(
+            text.contains("raccoon/sn-deepseek-v4-1-flash-1017"),
+            "{text}"
+        );
+        assert!(text.ends_with(" max"), "{text}");
+        assert!(!text.contains('…'), "{text}");
+        assert!(
+            !text.contains('%'),
+            "a compact width hides the context: {text}"
+        );
     }
 
     #[test]
@@ -459,11 +590,18 @@ mod tests {
                 let rows = footer.rows(&effort, now, width, budget, &theme);
                 assert!(rows.len() <= budget);
                 assert!(rows.iter().all(|row| row.width() <= usize::from(width)));
-                assert!(rows[0].to_string().trim_start().starts_with("—% 1M"));
                 let last = rows.last().unwrap();
-                assert!(last.to_string().ends_with(" max"), "{width}: {rows:?}");
+                let text = rows
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(text.contains("max"), "{width}: {rows:?}");
                 assert_eq!(last.width(), usize::from(width), "{width}: {rows:?}");
-                if width >= 32 {
+                if super::super::ui::design::is_compact_width(width) {
+                    assert!(!text.contains('%'), "{width}: {rows:?}");
+                } else {
+                    assert!(rows[0].to_string().trim_start().starts_with("—% 1M"));
                     assert!(last.to_string().ends_with("scnet/SCNet-Max[1m] max"));
                 }
             }
@@ -477,17 +615,23 @@ mod tests {
         let footer = RequestFooter::new("部署[1m]", ProviderKind::OpenAiChat);
         let effort = EffortReport::Requested("max".into());
         let group = "—% 1M  部署[1m] max";
+        let identity = "部署[1m] max";
         for width in [125, 80, 40, 24, 40, 125] {
             let rows = footer.rows(&effort, now, width, 2, &theme);
             assert_eq!(rows.len(), 1, "{width}: {rows:?}");
             let text = rows[0].to_string();
-            assert_eq!(text.trim_start(), group, "{width}: {text:?}");
             assert_eq!(rows[0].width(), usize::from(width));
-            assert_eq!(
-                band_width(text.split_once('—').unwrap().0),
-                usize::from(width) - band_width(group),
-                "capacity must move with the right-hand group"
-            );
+            if super::super::ui::design::is_compact_width(width) {
+                // A Compact terminal keeps the identity alone.
+                assert_eq!(text.trim_start(), identity, "{width}: {text:?}");
+            } else {
+                assert_eq!(text.trim_start(), group, "{width}: {text:?}");
+                assert_eq!(
+                    band_width(text.split_once('—').unwrap().0),
+                    usize::from(width) - band_width(group),
+                    "capacity must move with the right-hand group"
+                );
+            }
         }
     }
 
@@ -507,7 +651,7 @@ mod tests {
     }
 
     #[test]
-    fn a_million_token_window_and_the_context_field_survive_a_one_row_budget() {
+    fn a_million_token_window_is_known_and_a_compact_one_row_budget_hides_the_context() {
         let now = Instant::now();
         let theme = Theme::from_name("dark");
         // The catalog gives this deployment a 1M window; no env override is
@@ -518,7 +662,7 @@ mod tests {
         footer.observe(&json!({"input_tokens":999_000,"output_tokens":1000}), now);
         let observed = now + std::time::Duration::from_secs(2);
         let effort = EffortReport::Requested("max".into());
-        for width in [20u16, 24, 40] {
+        for width in [20u16, 24, 40, 60] {
             let rows = footer.rows(&effort, observed, width, 1, &theme);
             assert_eq!(rows.len(), 1);
             let text = rows[0].to_string();
@@ -526,31 +670,37 @@ mod tests {
                 rows.iter().all(|row| row.width() <= usize::from(width)),
                 "{width}: {text:?}"
             );
-            assert!(text.contains("100% 1M"), "{width}: {text:?}");
-            if width >= 40 {
+            if super::super::ui::design::is_compact_width(width) {
+                assert!(!text.contains('%'), "{width}: {text:?}");
+            } else {
+                assert!(text.contains("100% 1M"), "{width}: {text:?}");
                 assert!(text.contains("max"), "{width}: {text:?}");
             }
         }
     }
 
     #[test]
-    fn a_cjk_model_id_is_clipped_by_display_width_without_losing_the_context_field() {
+    fn a_cjk_model_id_is_clipped_by_display_width_and_a_compact_width_hides_the_context() {
         let now = Instant::now();
         let theme = Theme::from_name("dark");
         let footer = RequestFooter::new("模型部署名称很长[128k]", ProviderKind::OpenAiResponses);
         let observed = now;
         let effort = EffortReport::Auto;
-        for width in [12u16, 16, 20, 32] {
+        for width in [12u16, 16, 20, 32, 60] {
             let rows = footer.rows(&effort, observed, width, 1, &theme);
             assert!(
                 rows.iter().all(|row| row.width() <= usize::from(width)),
                 "{width}: {rows:?}"
             );
             let text = rows[0].to_string();
-            assert!(
-                text.contains("…") || text.contains("—% 128k"),
-                "{width}: {text:?}"
-            );
+            if super::super::ui::design::is_compact_width(width) {
+                assert!(!text.contains('%'), "{width}: {text:?}");
+            } else {
+                assert!(
+                    text.contains("…") || text.contains("—% 128k"),
+                    "{width}: {text:?}"
+                );
+            }
         }
     }
 
@@ -636,6 +786,11 @@ pub(super) struct RequestFooter {
     wire: ProviderKind,
     pub(super) capacity: String,
     pub(super) usage: RequestUsage,
+}
+
+/// Keep the exact request identity on screen, excluding terminal controls.
+pub(super) fn footer_model_label(model: &str) -> String {
+    model.chars().filter(|c| !c.is_control()).collect()
 }
 
 impl RequestFooter {
@@ -737,7 +892,7 @@ impl RequestFooter {
         let indent = " ".repeat(inset);
         let room = usize::from(width).saturating_sub(inset);
         let (used, _) = self.usage.snapshot(now);
-        let model: String = self.model.chars().filter(|c| !c.is_control()).collect();
+        let model = footer_model_label(&self.model);
         let capacity = compact_capacity(&self.capacity);
         let percentage = used
             .zip(self.capacity.trim_start_matches('~').parse::<u64>().ok())
@@ -777,19 +932,95 @@ impl RequestFooter {
                 " ".repeat(room.saturating_sub(band_width(&text)))
             )
         };
-        let rail = |right: String| right_aligned(format!("{context}  {right}"));
         let full_identity = format!("{model} {effort}");
-        let rows = if band_width(&context) + 2 + band_width(&full_identity) <= room {
-            vec![rail(full_identity)]
-        } else if budget >= 2 {
+        // A Compact terminal keeps only what the operator needs to type and act:
+        // the deployment id and its effort. The context reading is telemetry,
+        // not a control, so it is hidden here rather than given a row of its
+        // own — that row used to push the composer down on the narrowest window
+        // a user can actually work in.
+        let hide_context = super::ui::design::is_compact_width(width);
+        // The cells the context group occupies ahead of the identity. Zero when
+        // it is hidden, so every width below resolves through the same rules
+        // with the identity alone.
+        let lead = if hide_context {
+            0
+        } else {
+            band_width(&context) + 2
+        };
+        let group = |right: &str| {
+            if hide_context {
+                right.to_owned()
+            } else {
+                format!("{context}  {right}")
+            }
+        };
+        let rows = if lead + band_width(&full_identity) <= room {
+            vec![right_aligned(group(&full_identity))]
+        } else if !hide_context && budget >= 2 && band_width(&full_identity) <= room {
             vec![
                 right_aligned(truncate_to_width(&context, room)),
-                right_aligned(identity(room)),
+                right_aligned(full_identity),
             ]
+        } else if budget >= 2 {
+            // Wrap the complete raw identity when the available rows can hold
+            // it, rather than replacing a router-qualified id with a nickname.
+            let complete = group(&full_identity);
+            let mut wrapped = Vec::new();
+            let mut row = String::new();
+            let mut used = 0;
+            for glyph in ratatui::text::Span::raw(&complete)
+                .styled_graphemes(ratatui::style::Style::default())
+            {
+                let cells = band_width(glyph.symbol);
+                if used + cells > room && !row.is_empty() {
+                    wrapped.push(std::mem::take(&mut row));
+                    used = 0;
+                }
+                let symbol = if cells > room { "…" } else { glyph.symbol };
+                row.push_str(symbol);
+                used += cells.min(room);
+            }
+            if !row.is_empty() {
+                wrapped.push(row);
+            }
+            if wrapped.len() <= budget {
+                wrapped.into_iter().map(right_aligned).collect()
+            } else {
+                // A tiny terminal can have fewer cells than the identity.
+                // Keep the leading facts and use the remaining rows for the id.
+                let facts = group(&effort);
+                let mut rows = vec![right_aligned(truncate_to_width(&facts, room))];
+                let model_room = room.saturating_mul(budget - 1);
+                let visible = truncate_to_width(&model, model_room);
+                let mut rest = visible.as_str();
+                while rows.len() < budget && !rest.is_empty() {
+                    let mut end = 0;
+                    let mut cells = 0;
+                    for glyph in ratatui::text::Span::raw(rest)
+                        .styled_graphemes(ratatui::style::Style::default())
+                    {
+                        let width = band_width(glyph.symbol);
+                        if cells + width > room {
+                            break;
+                        }
+                        cells += width;
+                        end += glyph.symbol.len();
+                    }
+                    if end == 0 {
+                        rows.push(right_aligned("…".to_owned()));
+                        break;
+                    }
+                    rows.push(right_aligned(rest[..end].to_owned()));
+                    rest = &rest[end..];
+                }
+                rows
+            }
         } else {
-            let available = room.saturating_sub(band_width(&context) + 2);
+            let available = room.saturating_sub(lead);
             if available > 0 && available >= band_width(&effort) {
-                vec![rail(identity(available))]
+                vec![right_aligned(group(&identity(available)))]
+            } else if hide_context {
+                vec![right_aligned(truncate_to_width(&effort, room))]
             } else {
                 vec![right_aligned(truncate_to_width(&context, room))]
             }

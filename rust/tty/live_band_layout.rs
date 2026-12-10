@@ -9,6 +9,40 @@ use super::{
     truncate_to_width,
 };
 
+fn session_document_rows(
+    kind: BandKind,
+    text: &str,
+    theme: &super::theme::Theme,
+) -> Vec<Line<'static>> {
+    match kind {
+        BandKind::Assistant => super::ui::session_canonical_assistant(text, theme),
+        BandKind::Reasoning => {
+            let rail_style = theme
+                .style("permission")
+                .unwrap_or_default()
+                .remove_modifier(Modifier::ITALIC)
+                .add_modifier(Modifier::BOLD);
+            let body_style = theme
+                .style("inactive")
+                .unwrap_or_default()
+                .remove_modifier(Modifier::ITALIC);
+            text.split('\n')
+                .map(|row| {
+                    Line::from(vec![
+                        Span::styled("  ┆ ", rail_style),
+                        Span::styled(row.to_owned(), body_style),
+                    ])
+                })
+                .collect()
+        }
+    }
+}
+
+fn composer_rule(row: &str) -> bool {
+    let trimmed = row.trim();
+    !trimmed.is_empty() && trimmed.chars().all(|c| c == '─')
+}
+
 struct Slots<'a> {
     live_room: usize,
     mode_below: bool,
@@ -55,16 +89,29 @@ pub(super) fn page_keys_available(bindings: &[keybindings::Binding]) -> bool {
 }
 
 impl LiveBand {
+    /// The alternate-screen viewport owns a document, not a fixed preview
+    /// window. Keep the complete in-flight segment in the overlay and let
+    /// `session_viewport` choose the visible page. The inline fallback still
+    /// uses the bounded `LiveTextRows` path below, so its erase accounting and
+    /// scrollback behaviour remain unchanged.
+    fn session_overlay_rows(&self) -> Option<Vec<Line<'static>>> {
+        if !super::session_viewport::diagnostics().owned || self.session_text.is_empty() {
+            return None;
+        }
+        Some(
+            self.document_rows
+                .get_or_init(|| session_document_rows(self.kind, &self.session_text, &self.theme))
+                .clone(),
+        )
+    }
+
     fn slots(&self) -> Slots<'_> {
         let draft_rows = self.draft.len().min(self.budget);
         let prose_reserve =
             usize::from(draft_rows < self.budget && !self.text.raw().trim().is_empty());
         let draft = &self.draft[self.draft.len() - draft_rows..];
         // Locate the editor row the idle frame published in the tail. A live
-        // draft replaces that prompt row, but the chrome *below* it (the bottom
-        // rule and any trailing status) must stay on screen: clearing the whole
-        // tail here used to drop the input box's lower edge as soon as the user
-        // typed during a turn.
+        // draft replaces its prompt and keeps only the upper separator.
         let tail_prompt_at = self
             .tail
             .iter()
@@ -72,7 +119,7 @@ impl LiveBand {
             .or_else(|| {
                 self.composer.as_ref()?;
                 let end = self.tail.len().checked_sub(1)?;
-                let at = if self.tail[end].starts_with('─') {
+                let at = if composer_rule(&self.tail[end]) {
                     end.checked_sub(1)?
                 } else {
                     end
@@ -82,12 +129,15 @@ impl LiveBand {
         let idle: &[String] = if self.draft.is_empty() {
             &self.tail
         } else {
-            // Keep everything after the prompt row: the bottom rule and any
-            // trailing status. The prompt row itself was replaced by `draft`.
-            let below = tail_prompt_at.map_or(self.tail.len(), |at| at + 1);
-            &self.tail[below..]
+            tail_prompt_at
+                .and_then(|prompt| {
+                    self.tail[..prompt]
+                        .iter()
+                        .rposition(|row| composer_rule(row))
+                })
+                .map_or(&[][..], |at| &self.tail[at..at + 1])
         };
-        let mode_below = self.turn_chrome.as_ref().is_some_and(|c| {
+        let mut mode_below = self.turn_chrome.as_ref().is_some_and(|c| {
             c.mode.is_some()
                 || (!self.draft_multiline
                     && self.can_review()
@@ -95,7 +145,7 @@ impl LiveBand {
         }) && self.frame.is_some()
             && self.budget >= 5
             && self.budget - draft_rows - prose_reserve >= 3;
-        let remaining = self.budget - draft_rows - prose_reserve - usize::from(mode_below);
+        let mut remaining = self.budget - draft_rows - prose_reserve - usize::from(mode_below);
         let metrics = self
             .turn_chrome
             .as_ref()
@@ -116,24 +166,39 @@ impl LiveBand {
                     &self.theme,
                 )
             });
+        if mode_below
+            && let Some(chrome) = self.turn_chrome.as_ref()
+            && chrome.mode.as_ref().is_some_and(|mode| {
+                mode.to_string().trim_start().starts_with("⏵⏵ bypass")
+            })
+            && super::ui::bypass_needs_separate_row(
+                &chrome.controls(usize::from(self.width)),
+                &metrics,
+                self.width,
+            )
+        {
+            mode_below = false;
+            remaining += 1;
+        }
         let chrome_room = remaining - metrics.len();
-        // The published tail ends at the editor, plus at most its bottom rule. At
-        // <5 columns the prompt has no marker, so its plain row is empty.
+        // The published tail ends at the editor. At <5 columns the prompt has
+        // no marker, so its plain row is empty. Accept an older tail's lower
+        // rule too, since queued turns can retain a submit-time snapshot.
         let prompt_at = idle
             .iter()
             .rposition(|row| row.starts_with(['❯', '>']))
             .or_else(|| {
                 self.composer.as_ref()?;
                 let end = idle.len().checked_sub(1)?;
-                let at = if idle[end].starts_with('─') {
+                let at = if composer_rule(&idle[end]) {
                     end.checked_sub(1)?
                 } else {
                     end
                 };
                 idle[at].is_empty().then_some(at)
             });
-        // A live draft owns the editor row; only the tail's bottom chrome is
-        // relevant, so it must never claim a second prompt slot.
+        // A live draft owns the editor row; its separator must never claim a
+        // second prompt slot.
         let prompt_at = if self.draft.is_empty() {
             prompt_at
         } else {
@@ -235,14 +300,8 @@ impl LiveBand {
                         .unwrap_or_default()
                         .add_modifier(Modifier::BOLD),
                 )
-            } else if self.composer.is_some()
-                && row.starts_with('─')
-                && row.chars().all(|c| c == '─')
-            {
-                Line::styled(
-                    "─".repeat(width),
-                    self.theme.style("promptBorder").unwrap_or_default(),
-                )
+            } else if self.composer.is_some() && composer_rule(row) {
+                super::ui::composer_separator(self.width, &self.theme)
             } else {
                 fit_draft(row)
             }
@@ -282,19 +341,38 @@ impl LiveBand {
                 caret,
             };
         }
-        let mut rows = self.styled_text_rows(slots.live_room);
+        let session_rows = self.session_overlay_rows();
+        let full_session_document = session_rows.is_some();
+        let mut rows = session_rows.unwrap_or_else(|| self.styled_text_rows(slots.live_room));
         if let Some(start) = self.turn_chrome.as_ref().and_then(|c| c.thinking)
             && self.kind == BandKind::Reasoning
-            && slots.live_room > 0
+            && (full_session_document || slots.live_room > 0)
         {
-            rows = self.styled_text_rows(slots.live_room - 1);
-            rows.insert(
-                0,
-                Line::from(truncate_to_width(
-                    &format!("  Thinking for {}s…", start.elapsed().as_secs()),
-                    width,
-                )),
-            );
+            if full_session_document {
+                // This heading is part of the document, so keep it stable as
+                // tokens arrive. Its elapsed state belongs to the dock below.
+                let label = truncate_to_width("◇ REASONING", width);
+                rows.insert(
+                    0,
+                    Line::styled(
+                        label,
+                        self.theme
+                            .style("permission")
+                            .unwrap_or_default()
+                            .remove_modifier(Modifier::ITALIC)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                );
+            } else {
+                rows = self.styled_text_rows(slots.live_room - 1);
+                rows.insert(
+                    0,
+                    Line::from(truncate_to_width(
+                        &format!("  Thinking for {}s…", start.elapsed().as_secs()),
+                        width,
+                    )),
+                );
+            }
         }
         let placeholder = rows.is_empty()
             && slots.live_room > 0
@@ -353,6 +431,16 @@ impl LiveBand {
         };
         for (i, text) in slots.footer.iter().enumerate() {
             let line = match (&self.turn_chrome, &self.frame) {
+                (Some(chrome), Some(f))
+                    if full_session_document
+                        && self.kind == BandKind::Reasoning
+                        && i == 0
+                        && f.show_status =>
+                {
+                    // One live phase row stays beside the editor; it does not
+                    // become a changing first row in the reasoning document.
+                    chrome.reasoning_status(f.ticked_at, width, &self.theme)
+                }
                 (Some(chrome), Some(f)) if i == 0 && f.show_status => {
                     chrome.status(f, f.ticked_at, width, &self.theme)
                 }
@@ -364,8 +452,6 @@ impl LiveBand {
             };
             rows.push(line);
         }
-        let draft_start = rows.len();
-        rows.extend(slots.draft.iter().map(fit_draft));
         let tail_start = rows.len();
         rows.extend(
             slots
@@ -374,6 +460,8 @@ impl LiveBand {
                 .enumerate()
                 .map(|(i, row)| fit_tail(row, slots.tail_prompt == Some(i))),
         );
+        let draft_start = rows.len();
+        rows.extend(slots.draft.iter().map(fit_draft));
         let caret = self.composer_caret(
             draft_start,
             &slots,
@@ -413,7 +501,7 @@ impl LiveBand {
             }
             if metrics.len() == 1
                 && let Some(joined) =
-                    super::ui::join_footer_status(line.clone(), &metrics[0], self.width)
+                    super::ui::join_compact_footer_status(line.clone(), &metrics[0], self.width)
             {
                 rows.push(joined);
                 metrics.clear();
@@ -438,6 +526,48 @@ mod tests {
         write_interactive_answer_at,
     };
     use std::time::Instant;
+
+    #[test]
+    fn session_reasoning_is_an_open_rail_and_keeps_the_whole_document() {
+        let theme = super::super::theme::Theme::from_name("dark");
+        let source = (1..=40)
+            .map(|line| format!("reasoning line {line:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let rows = session_document_rows(BandKind::Reasoning, &source, &theme);
+        assert_eq!(rows.len(), 40);
+        assert!(
+            rows.first()
+                .unwrap()
+                .to_string()
+                .contains("reasoning line 01")
+        );
+        assert!(
+            rows.last()
+                .unwrap()
+                .to_string()
+                .contains("reasoning line 40")
+        );
+        assert!(rows.iter().all(|row| row.to_string().starts_with("  ┆ ")));
+        assert!(!rows[0].style.add_modifier.contains(Modifier::ITALIC));
+        assert!(rows.iter().flat_map(|row| &row.spans).all(|span| {
+            !span.style.add_modifier.contains(Modifier::ITALIC)
+                && span.style.sub_modifier.contains(Modifier::ITALIC)
+        }));
+    }
+
+    #[test]
+    fn session_assistant_document_is_not_reduced_to_the_live_tail_budget() {
+        let theme = super::super::theme::Theme::from_name("dark");
+        let source = (1..=40)
+            .map(|line| format!("answer line {line:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let rows = session_document_rows(BandKind::Assistant, &source, &theme);
+        assert!(rows.len() > crate::tty::STREAM_BAND_ROWS);
+        assert!(rows.first().unwrap().to_string().contains("answer line 01"));
+        assert!(rows.last().unwrap().to_string().contains("answer line 40"));
+    }
 
     fn fixture(width: u16, budget: usize) -> LiveBand {
         let mut band = LiveBand::with_rows(width, budget);
@@ -501,25 +631,49 @@ mod tests {
             band.resize_for(&mut Vec::new(), width, 24).unwrap();
             let painted = band.block_parts();
             let rows: Vec<_> = painted.rows.iter().map(ToString::to_string).collect();
-            let at = rows.iter().position(|row| row.ends_with(group)).unwrap();
-            let permission = rows
+            let compact = super::super::ui::design::is_compact_width(width);
+            let at = rows
                 .iter()
-                .position(|row| row.contains("bypass permissions"))
+                .position(|row| {
+                    if compact {
+                        row.ends_with("max") && !row.contains('%')
+                    } else {
+                        row.contains("—% 1M") && row.ends_with("max")
+                    }
+                })
                 .unwrap();
+            let permission = rows.iter().position(|row| row.contains("bypass"));
             assert!(painted.rows.len() <= band.budget);
             assert!(painted.rows.iter().all(|row| row.width() <= width as usize));
             assert_eq!(painted.rows[at].width(), usize::from(width));
-            assert_eq!(rows.iter().filter(|row| row.contains("—% 1M")).count(), 1);
-            if width >= just_fit {
-                assert_eq!(permission, at, "{width}: {rows:?}");
+            assert_eq!(
+                rows.iter().filter(|row| row.contains("—% 1M")).count(),
+                usize::from(!compact),
+                "{width}: {rows:?}"
+            );
+            if compact {
+                // A Compact terminal hides the context reading, so the metadata
+                // row carries the identity alone and the permission badge cannot
+                // share it — the layout drops the badge instead of adding a row.
+                assert!(
+                    permission.is_none() || permission == Some(at),
+                    "{width}: {rows:?}"
+                );
+                assert!(rows[at].ends_with("部署[1m] max"), "{width}: {rows:?}");
+            } else if width >= just_fit {
+                assert_eq!(permission, Some(at), "{width}: {rows:?}");
+                assert!(rows[at].ends_with(group));
             } else {
-                assert_eq!(permission + 1, at, "{width}: {rows:?}");
+                assert!(
+                    permission.is_none() || permission == Some(at),
+                    "{width}: {rows:?}"
+                );
             }
             if width == just_fit {
                 assert!(!rows[at].contains("PgUp to review"), "{rows:?}");
             }
             let (_, caret_row) = painted.caret.unwrap();
-            assert!(caret_row >= painted.answer_rows && caret_row < permission);
+            assert!(caret_row >= painted.answer_rows && caret_row < at);
         }
     }
 
@@ -702,7 +856,7 @@ mod tests {
     }
 
     #[test]
-    fn a_live_draft_keeps_the_composers_bottom_rule() {
+    fn a_live_draft_keeps_one_separator_above_its_caret() {
         let mut band = with_composer(40, 8);
         band.set_editor(
             &mut Vec::new(),
@@ -717,11 +871,15 @@ mod tests {
             .position(|row| row == "draft under the turn")
             .expect("the live draft is painted");
         assert!(
-            rows[draft_row + 1..]
-                .iter()
-                .any(|row| row.starts_with('─') && row.chars().all(|c| c == '─')),
-            "a live draft must keep the composer's bottom rule: {rows:?}"
+            rows[..draft_row].iter().any(|row| composer_rule(row)),
+            "a live draft must keep the upper separator: {rows:?}"
         );
+        assert!(
+            !rows[draft_row + 1..].iter().any(|row| composer_rule(row)),
+            "{rows:?}"
+        );
+        let frame = band.block_parts();
+        assert_eq!(frame.caret, Some((2, draft_row)));
         // The erase count has to stay exactly the painted rows, or the next
         // repaint corrupts scrollback.
         assert_eq!(band.visible_rows(), rows.len());
@@ -757,9 +915,10 @@ mod tests {
         assert!(band.block_rows().iter().any(|r| r.contains("newest")));
         let rows = band.block_rows();
         assert!(rows.iter().any(|row| row == "> draft"));
+        let draft = rows.iter().position(|row| row == "> draft").unwrap();
         assert!(
-            rows.last().is_some_and(|row| row.starts_with('─')),
-            "the composer's bottom rule must survive a live draft: {rows:?}"
+            rows[..draft].iter().any(|row| composer_rule(row)),
+            "{rows:?}"
         );
     }
 
@@ -816,7 +975,7 @@ mod tests {
             assert!(
                 rows.last()
                     .is_some_and(|row| { row == "> 中文" || row.starts_with('─') }),
-                "the draft is followed only by the composer's bottom rule: {rows:?}"
+                "the caret must stay in the final draft row: {rows:?}"
             );
             assert!(!band.page(Direction::Older));
             band.set_draft_mode(&mut out, Vec::new(), false).unwrap();

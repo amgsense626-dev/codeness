@@ -5939,11 +5939,16 @@ fn session_has_credential(client: &ApiClient) -> bool {
 }
 
 /// Optional startup metadata discovery. It may perform one bounded `/models`
-/// request against a self-hosted endpoint, so it must not run for a session
-/// that has no credential to send: a fresh launch has nothing to learn from a
-/// 401 and should paint the editor immediately. A request signer (Bedrock or
-/// Vertex) is deliberately excluded too: those endpoints do not publish an
-/// OpenAI-style `/models` listing, so probing one only burns its timeout.
+/// request against a self-hosted endpoint.
+///
+/// A first-party endpoint needs a credential before the listing can answer,
+/// so a fresh launch with no key must not spend the probe timeout on a 401 and
+/// should paint the editor immediately. An operator-run gateway is different:
+/// a local proxy or a keyless relay routinely serves `/models` without any
+/// auth, and it is the ONLY source of that deployment's real window. Skipping
+/// the probe there left a published 1M deployment reading as the conservative
+/// 200k default for the whole session — the footer, `/context` and auto-compact
+/// all believed it had a fifth of its real room.
 fn warm_startup_deployment_limits(client: &ApiClient) {
     if startup_probe_allowed(client) {
         client.warm_deployment_limits(&client.model());
@@ -5951,7 +5956,15 @@ fn warm_startup_deployment_limits(client: &ApiClient) {
 }
 
 fn startup_probe_allowed(client: &ApiClient) -> bool {
-    resolved_key_is_present(&client.api_key())
+    // A request signer (Bedrock or Vertex) is deliberately excluded: those
+    // endpoints do not publish an OpenAI-style `/models` listing, so probing
+    // one only burns its timeout. The check comes first because such a client
+    // also counts as self-hosted, and letting it through would reintroduce the
+    // probe this gate used to skip.
+    if client.request_signer().is_some() {
+        return false;
+    }
+    resolved_key_is_present(&client.api_key()) || client.is_self_hosted()
 }
 
 fn credential_marks_onboarding(status: tty::CredentialStatus) -> bool {
@@ -6193,28 +6206,37 @@ mod turn_credential_tests {
     }
 
     #[test]
-    fn keyless_clients_are_detected_before_metadata_probes() {
+    fn only_a_keyless_first_party_endpoint_skips_the_metadata_probe() {
         let dir = scratch("keyless-probe");
-        let settings = super::config::Settings {
+        let settings = |base_url: &str, api_key: &str| super::config::Settings {
             api_format: super::ApiFormat::Openai,
             provider: None,
-            base_url: "http://127.0.0.1:9/v1".to_owned(),
+            base_url: base_url.to_owned(),
             model: "fixture".to_owned(),
             max_tokens: None,
-            api_key: String::new(),
+            api_key: api_key.to_owned(),
             bearer_auth: false,
             headers: Default::default(),
             config_dir: dir.path().join("config"),
             state_dir: dir.path().join("state"),
             data_dir: dir.path().join("data"),
         };
-        let client = super::ApiClient::new(settings).unwrap();
-        assert!(!super::session_has_credential(&client));
-        assert!(!super::startup_probe_allowed(&client));
 
-        let mut keyed = client.settings_snapshot();
-        keyed.api_key = "fixture-key".to_owned();
-        let keyed = super::ApiClient::new(keyed).unwrap();
+        // A first-party endpoint rejects an unauthenticated listing, so a
+        // keyless session there must not spend the probe timeout on a 401.
+        let keyless = super::ApiClient::new(settings("https://api.openai.com/v1", "")).unwrap();
+        assert!(!super::session_has_credential(&keyless));
+        assert!(!super::startup_probe_allowed(&keyless));
+
+        // An operator-run gateway routinely serves `/models` with no auth, and
+        // that listing is the only source of its real window — skipping the
+        // probe left a published 1M deployment reading as the 200k default.
+        let gateway = super::ApiClient::new(settings("http://127.0.0.1:9/v1", "")).unwrap();
+        assert!(!super::session_has_credential(&gateway));
+        assert!(super::startup_probe_allowed(&gateway));
+
+        let keyed =
+            super::ApiClient::new(settings("https://api.openai.com/v1", "fixture-key")).unwrap();
         assert!(super::session_has_credential(&keyed));
         assert!(super::startup_probe_allowed(&keyed));
     }

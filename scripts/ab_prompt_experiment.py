@@ -20,7 +20,8 @@ import argparse
 import hashlib
 import json
 import statistics
-from pathlib import Path
+import stat
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 
@@ -53,7 +54,7 @@ def plan() -> dict[str, Any]:
         "replicates_per_condition": MIN_REPLICATES,
         "rubric": RUBRIC,
         "maximum_score": sum(RUBRIC.values()),
-        "prune_rule": "retain the larger instruction set only when its median score beats the smaller set by at least 2 points",
+        "prune_rule": "starting at C, retain each next larger candidate only when its median score beats the current retained baseline by at least 2 points; update the baseline when retained",
         "input_schema": {
             "replicates": [
                 {
@@ -91,10 +92,17 @@ def validate_paths(row: dict[str, Any]) -> None:
     if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
         fail("opened_files must be a list of strings")
     for raw in paths:
-        path = Path(raw)
-        if path.is_absolute() or ".." in path.parts:
+        posix_path = PurePosixPath(raw.replace("\\", "/"))
+        windows_path = PureWindowsPath(raw)
+        if (
+            posix_path.is_absolute()
+            or windows_path.is_absolute()
+            or windows_path.drive
+            or ".." in posix_path.parts
+            or ".." in windows_path.parts
+        ):
             fail(f"opened_files contains an unsafe path: {raw!r}")
-        lowered = {part.lower() for part in path.parts}
+        lowered = {part.lower() for part in posix_path.parts}
         if lowered & FORBIDDEN_PATH_PARTS:
             fail(f"opened_files contains a credential/session path: {raw!r}")
 
@@ -105,9 +113,17 @@ def validate_scorecard_path(path: Path) -> None:
         fail(f"scorecard path contains a credential/session marker: {path}")
     if path.suffix.lower() != ".json":
         fail("scorecard path must have a .json suffix")
-    if path.is_symlink():
-        fail("scorecard path must not be a symbolic link or reparse point")
-    if not path.is_file():
+    for component in (path, *path.parents):
+        try:
+            metadata = component.lstat()
+        except OSError as error:
+            fail(f"could not inspect scorecard path: {error}")
+        if stat.S_ISLNK(metadata.st_mode) or getattr(
+            metadata, "st_file_attributes", 0
+        ) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
+            fail("scorecard path must not traverse a symbolic link or reparse point")
+    metadata = path.lstat()
+    if not stat.S_ISREG(metadata.st_mode):
         fail(f"scorecard path is not a regular file: {path}")
 
 
@@ -161,25 +177,32 @@ def evaluate(payload: Any) -> dict[str, Any]:
             ),
         }
     medians = {name: summaries[name]["median"] for name in CONDITIONS}
-    highest = max(CONDITIONS, key=lambda name: medians[name])
-    lowest = min(CONDITIONS, key=lambda name: medians[name])
-    margin = medians[highest] - medians[lowest]
+    retained = ["C"]
+    comparisons = []
+    for larger in ("B", "A"):
+        smaller = retained[-1]
+        margin = medians[larger] - medians[smaller]
+        keep_larger = margin >= PRUNE_MARGIN
+        comparisons.append(
+            {
+                "larger": larger,
+                "smaller": smaller,
+                "median_margin": margin,
+                "retain_larger": keep_larger,
+            }
+        )
+        if keep_larger:
+            retained.append(larger)
     return {
         "schema": 1,
         "rubric": RUBRIC,
         "maximum_score": sum(RUBRIC.values()),
-        "prune_rule": f"median margin >= {PRUNE_MARGIN}",
+        "prune_rule": f"retain each larger set only when it beats the smallest currently retained set by at least {PRUNE_MARGIN} median points",
         "summary": summaries,
         "decision": {
-            "highest_condition": highest,
-            "lowest_condition": lowest,
-            "median_margin": margin,
-            "prune_rule_met": margin >= PRUNE_MARGIN,
-            "action": (
-                f"retain {highest} and prune lower-scoring instruction sets"
-                if margin >= PRUNE_MARGIN
-                else "retain the current instruction sets and gather more evidence"
-            ),
+            "comparisons": comparisons,
+            "retained_conditions": retained,
+            "pruned_conditions": [name for name in CONDITIONS if name not in retained],
         },
     }
 
@@ -196,8 +219,9 @@ def main() -> int:
         print(json.dumps(plan(), indent=2, sort_keys=True))
         return 0
     assert args.evaluate is not None
-    source = args.evaluate.resolve()
+    source = args.evaluate.absolute()
     validate_scorecard_path(source)
+    source = source.resolve(strict=True)
     raw = source.read_bytes()
     result = evaluate(json.loads(raw.decode("utf-8")))
     result["input_sha256"] = hashlib.sha256(raw).hexdigest()

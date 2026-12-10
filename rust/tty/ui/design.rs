@@ -130,6 +130,17 @@ pub(super) fn tool_status(theme: &Theme, success: Option<bool>) -> Option<(Strin
     }
 }
 
+/// Whether `width` is a Compact terminal: below this the surface keeps only
+/// what the operator needs to type and act, and optional telemetry (the
+/// request context reading) gives way before the composer does.
+///
+/// [`ViewportClass`] itself stays module-private; this is the one question
+/// the footer asks of the shared breakpoint, so the class cannot be
+/// reconstructed by a second copy of the threshold elsewhere.
+pub(in crate::tty) fn is_compact_width(width: u16) -> bool {
+    ViewportClass::from_width(width).is_compact()
+}
+
 /// A single horizontal inset used by the composer and transient status area.
 pub(in crate::tty) fn content_inset(width: u16) -> usize {
     if width < 18 {

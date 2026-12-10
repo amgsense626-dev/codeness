@@ -1799,11 +1799,19 @@ impl OnboardingWizard {
             OnboardingStage::Custom | OnboardingStage::Success => Some(0),
             _ => None,
         };
-        let frame = super::ui::dialog_frame_with_text_caret(
+        let frame = if matches!(self.stage, OnboardingStage::Custom | OnboardingStage::Success) {
+            super::ui::dialog_frame_with_text_caret(
             lines.into_iter().map(Line::from).collect(),
             width,
             focus,
-        );
+            )
+        } else {
+            super::ui::dialog_frame_with_focus(
+                lines.into_iter().map(Line::from).collect(),
+                width,
+                None,
+            )
+        };
         super::ui::fit_to_viewport(
             frame,
             super::ui::inline_row_limit(height),

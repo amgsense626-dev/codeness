@@ -108,6 +108,7 @@ impl Guard {
         }
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let mut view = Viewport::new(id, width, height);
+        view.document_flow = true;
         if let Err(error) = out.write_all(ENTER).and_then(|()| view.repaint(out)) {
             // Entry can fail after 1049 was accepted. Always try to restore the
             // primary screen and leave the global slot available for a retry.
@@ -291,13 +292,59 @@ pub(crate) fn paint_with_links(
     Ok(true)
 }
 
+/// Paint a growing document followed by a bottom dock. `body_rows` counts
+/// logical rows, before terminal wrapping; input and status never enter history.
+pub(crate) fn paint_document(
+    out: &mut dyn Write,
+    rows: Vec<Line<'static>>,
+    body_rows: usize,
+    caret: Option<(u16, usize)>,
+    width: u16,
+    height: u16,
+    level: i8,
+) -> io::Result<bool> {
+    let mut guard = lock_slot();
+    let Some(view) = guard.as_mut() else {
+        return Ok(false);
+    };
+    view.ensure_open()?;
+    view.set_document(rows, body_rows, caret, width, height, level);
+    view.repaint(out)?;
+    Ok(true)
+}
+
+/// Preserve a reader's live source position when the host commits that same
+/// canonical document as permanent rows immediately after removing its frame.
+pub(crate) fn prepare_document_commit() {
+    if let Some(view) = lock_slot().as_mut() {
+        view.prepare_document_commit();
+    }
+}
+
+/// A finished turn can be followed by its answer, an error, or cancellation.
+/// Park the source anchor until the host identifies the actual final text.
+pub(crate) fn finish_document_deferred(text: &str) -> io::Result<()> {
+    let mut guard = lock_slot();
+    if let Some(view) = guard.as_mut() {
+        view.ensure_open()?;
+        view.finish_document(text);
+    }
+    Ok(())
+}
+
+pub(crate) fn prepare_finished_document(text: &str) {
+    if let Some(view) = lock_slot().as_mut() {
+        view.prepare_finished_document(text);
+    }
+}
+
 pub(crate) fn clear_overlay(out: &mut dyn Write) -> io::Result<bool> {
     let mut guard = lock_slot();
     let Some(view) = guard.as_mut() else {
         return Ok(false);
     };
     view.ensure_open()?;
-    view.overlay = Overlay::default();
+    view.clear_overlay();
     view.repaint(out)?;
     Ok(true)
 }
@@ -310,13 +357,12 @@ pub(crate) fn clear_overlay_deferred() -> io::Result<bool> {
         return Ok(false);
     };
     view.ensure_open()?;
-    view.overlay = Overlay::default();
+    view.clear_overlay();
     Ok(true)
 }
 
-/// Scroll permanent history by physical rows: positive is older, negative is
-/// newer. While reviewing, the live overlay is retained but hidden, making all
-/// committed history reachable even when the overlay fills the screen.
+/// Scroll document rows: positive is older, negative is newer. The input/status
+/// dock stays visible while both committed and streaming prose can be reviewed.
 pub(crate) fn page(out: &mut dyn Write, delta: isize) -> io::Result<bool> {
     let mut guard = lock_slot();
     let Some(view) = guard.as_mut() else {
@@ -335,6 +381,8 @@ pub(crate) fn resume_latest(out: &mut dyn Write) -> io::Result<bool> {
     };
     view.ensure_open()?;
     view.review = None;
+    view.review_overlay = false;
+    view.finished_review = None;
     view.repaint(out)?;
     Ok(true)
 }
@@ -432,6 +480,7 @@ struct WrapCache {
 #[derive(Default)]
 struct Overlay {
     rows: Vec<Line<'static>>,
+    body_rows: usize,
     links: Vec<super::ui::Hyperlink>,
     caret: Option<(u16, usize)>,
     level: i8,
@@ -464,6 +513,14 @@ struct Viewport {
     painted: Option<PaintCache>,
     hyperlink_restore_pending: bool,
     review: Option<SourcePosition>,
+    /// A review anchor can live in permanent history or in the current live
+    /// document overlay. Keeping the owner beside the source position avoids
+    /// collisions when both documents use line zero.
+    review_overlay: bool,
+    /// Session-wide so the busy-to-idle handoff keeps the same document origin.
+    /// Legacy standalone overlays retain their caret-first clipping contract.
+    document_flow: bool,
+    finished_review: Option<(String, SourcePosition)>,
     suspended: bool,
     left_screen: bool,
     finishing: bool,
@@ -481,6 +538,9 @@ impl Viewport {
             painted: None,
             hyperlink_restore_pending: false,
             review: None,
+            review_overlay: false,
+            document_flow: false,
+            finished_review: None,
             suspended: false,
             left_screen: false,
             finishing: false,
@@ -506,6 +566,70 @@ impl Viewport {
             .extend(rows.into_iter().map(|line| PermanentRow { line, level }));
     }
 
+    fn prepare_document_commit(&mut self) {
+        if self.review_overlay
+            && let Some(anchor) = self.review.as_mut()
+        {
+            anchor.line += self.permanent.len();
+            self.review_overlay = false;
+        }
+    }
+
+    fn finish_document(&mut self, text: &str) {
+        self.finished_review = self
+            .review
+            .filter(|_| self.review_overlay)
+            .map(|anchor| (text.to_owned(), anchor));
+        self.clear_overlay();
+    }
+
+    fn prepare_finished_document(&mut self, text: &str) {
+        if let Some((expected, mut anchor)) = self.finished_review.take()
+            && expected == text
+        {
+            anchor.line += self.permanent.len();
+            self.review = Some(anchor);
+            self.review_overlay = false;
+        }
+    }
+
+    fn clear_live_review(&mut self) {
+        if self.review_overlay {
+            // A discarded reasoning segment has no equivalent permanent body.
+            // Stay at its history boundary rather than following new tokens.
+            self.review = self.wrapped.rows.last().map(|row| row.source);
+            self.review_overlay = false;
+        }
+    }
+
+    fn clear_overlay(&mut self) {
+        self.clear_live_review();
+        self.overlay = Overlay::default();
+    }
+
+    fn set_document(
+        &mut self,
+        rows: Vec<Line<'static>>,
+        body_rows: usize,
+        caret: Option<(u16, usize)>,
+        width: u16,
+        height: u16,
+        level: i8,
+    ) {
+        if !self.document_flow {
+            self.wrapped = WrapCache::default();
+        }
+        // Temporarily detach the boundary: ordinary overlays replace documents,
+        // whereas streaming paints extend the same source coordinates.
+        self.overlay.body_rows = 0;
+        self.set_overlay_with_links(rows, caret, width, height, level, &[]);
+        self.document_flow = true;
+        self.overlay.body_rows = body_rows.min(self.overlay.rows.len());
+        if self.overlay.body_rows == 0 {
+            self.clear_live_review();
+        }
+    }
+
     #[cfg(test)]
     fn set_overlay(
         &mut self,
@@ -527,6 +651,11 @@ impl Viewport {
         level: i8,
         links: &[super::ui::Hyperlink],
     ) {
+        self.finished_review = None;
+        if self.overlay.body_rows > 0 {
+            self.clear_live_review();
+        }
+        self.overlay.body_rows = 0;
         let width = width.max(1);
         let shared_prefix = if self.overlay.level == level
             && self.overlay.wrapped.width == width
@@ -578,13 +707,23 @@ impl Viewport {
             .enumerate()
             .skip(self.wrapped.source_rows)
         {
-            wrap_line(
-                &row.line,
-                index,
-                self.width,
-                row.level,
-                &mut self.wrapped.rows,
-            );
+            if self.document_flow {
+                wrap_document_line(
+                    &row.line,
+                    index,
+                    self.width,
+                    row.level,
+                    &mut self.wrapped.rows,
+                );
+            } else {
+                wrap_line(
+                    &row.line,
+                    index,
+                    self.width,
+                    row.level,
+                    &mut self.wrapped.rows,
+                );
+            }
         }
         self.wrapped.source_rows = self.permanent.len();
 
@@ -602,13 +741,23 @@ impl Viewport {
             .skip(self.overlay.wrapped.source_rows)
         {
             let first_row = self.overlay.wrapped.rows.len();
-            wrap_line(
-                row,
-                index,
-                self.width,
-                self.overlay.level,
-                &mut self.overlay.wrapped.rows,
-            );
+            if self.document_flow && index < self.overlay.body_rows {
+                wrap_document_line(
+                    row,
+                    index,
+                    self.width,
+                    self.overlay.level,
+                    &mut self.overlay.wrapped.rows,
+                );
+            } else {
+                wrap_line(
+                    row,
+                    index,
+                    self.width,
+                    self.overlay.level,
+                    &mut self.overlay.wrapped.rows,
+                );
+            }
             for physical in &mut self.overlay.wrapped.rows[first_row..] {
                 let start = physical.source_column;
                 let end = start + physical.line.width();
@@ -634,16 +783,22 @@ impl Viewport {
 
     fn review_top(&self) -> usize {
         let Some(anchor) = self.review else {
-            return self
-                .wrapped
-                .rows
-                .len()
-                .saturating_sub(usize::from(self.height));
+            return self.document_len().saturating_sub(self.document_room());
         };
-        self.wrapped
-            .rows
-            .partition_point(|row| row.source <= anchor)
-            .saturating_sub(1)
+        if self.review_overlay {
+            self.wrapped.rows.len()
+                + self
+                    .overlay
+                    .wrapped
+                    .rows
+                    .partition_point(|row| row.source <= anchor)
+                    .saturating_sub(1)
+        } else {
+            self.wrapped
+                .rows
+                .partition_point(|row| row.source <= anchor)
+                .saturating_sub(1)
+        }
     }
 
     fn page(&mut self, delta: isize) {
@@ -651,26 +806,45 @@ impl Viewport {
         if delta == 0 {
             return;
         }
-        let latest = self
-            .wrapped
-            .rows
-            .len()
-            .saturating_sub(usize::from(self.height));
+        // A keypress during the final host handoff supersedes its parked
+        // position; publishing the answer must never undo that navigation.
+        self.finished_review = None;
+        if self.document_flow && self.document_room() == 0 {
+            return;
+        }
+        let permanent_rows = self.wrapped.rows.len();
+        let latest = self.document_len().saturating_sub(self.document_room());
+        // There is nothing to review when the whole document fits. In
+        // particular PgUp on an empty prompt must not hide its input caret.
+        if self.document_flow && latest == 0 && self.review.is_none() {
+            return;
+        }
         let top = self.review_top();
         let next = if delta >= 0 {
             top.saturating_sub(delta.unsigned_abs())
         } else {
             top.saturating_add(delta.unsigned_abs()).min(latest)
         };
-        // Older input must also expose history shorter than one screen: its
-        // latest physical start is zero, but a tall live overlay can still
-        // cover every committed row. Newer input or resume_latest leaves that
-        // review; repeated older input stays anchored at the first row.
-        self.review = if next < latest || delta > 0 {
-            self.wrapped.rows.get(next).map(|row| row.source)
+        // Standalone legacy frames hide their overlay to reveal short history.
+        // Document sessions already reserve a separate dock, so only actual
+        // overflow enters review mode.
+        if next < latest || (!self.document_flow && delta > 0) {
+            if next < permanent_rows {
+                self.review = self.wrapped.rows.get(next).map(|row| row.source);
+                self.review_overlay = false;
+            } else {
+                self.review = self
+                    .overlay
+                    .wrapped
+                    .rows
+                    .get(next - permanent_rows)
+                    .map(|row| row.source);
+                self.review_overlay = self.review.is_some();
+            }
         } else {
-            None
-        };
+            self.review = None;
+            self.review_overlay = false;
+        }
     }
 
     fn overlay_caret(&self) -> Option<(u16, usize)> {
@@ -704,19 +878,84 @@ impl Viewport {
         {
             overlay_start = row;
         }
+        if self.document_flow {
+            overlay_start = overlay_start.max(self.body_physical_rows());
+        }
         let overlay_end = overlay_start.saturating_add(height).min(overlay.len());
         (overlay_start, overlay_end)
     }
 
     fn overlay_origin(&self) -> Option<u16> {
-        if !self.active() || self.review.is_some() || self.overlay.wrapped.rows.is_empty() {
+        if !self.active()
+            || (!self.document_flow && self.review.is_some())
+            || self.overlay.wrapped.rows.is_empty()
+        {
             return None;
         }
         let (start, end) = self.overlay_window();
-        Some(self.height - (end - start) as u16)
+        (start < end).then_some(self.height - (end - start) as u16)
+    }
+
+    fn body_physical_rows(&self) -> usize {
+        self.overlay
+            .wrapped
+            .rows
+            .partition_point(|row| row.source.line < self.overlay.body_rows)
+    }
+
+    fn document_len(&self) -> usize {
+        self.wrapped.rows.len()
+            + if self.document_flow {
+                self.body_physical_rows()
+            } else {
+                0
+            }
+    }
+
+    fn document_room(&self) -> usize {
+        let height = usize::from(self.height);
+        if self.document_flow {
+            let (start, end) = self.overlay_window();
+            height.saturating_sub(end - start)
+        } else {
+            height
+        }
+    }
+
+    fn document_visible_rows(&self) -> (Vec<Option<&PhysicalRow>>, Option<(u16, usize)>) {
+        let height = usize::from(self.height);
+        let (dock_start, dock_end) = self.overlay_window();
+        let room = height.saturating_sub(dock_end - dock_start);
+        let body = self.body_physical_rows();
+        let start = self.review_top();
+        let mut rows: Vec<_> = self
+            .wrapped
+            .rows
+            .iter()
+            .chain(self.overlay.wrapped.rows[..body].iter())
+            .skip(start)
+            .take(room)
+            .map(Some)
+            .collect();
+        // Short conversations begin at the top; unused space sits before the
+        // bottom dock instead of pushing the whole conversation downward.
+        rows.resize(room, None);
+        rows.extend(
+            self.overlay.wrapped.rows[dock_start..dock_end]
+                .iter()
+                .map(Some),
+        );
+        let caret = self.overlay_caret().and_then(|(column, row)| {
+            (self.review.is_none() && (dock_start..dock_end).contains(&row))
+                .then_some((column, room + row.saturating_sub(dock_start)))
+        });
+        (rows, caret)
     }
 
     fn visible_rows(&self) -> (Vec<Option<&PhysicalRow>>, Option<(u16, usize)>) {
+        if self.document_flow {
+            return self.document_visible_rows();
+        }
         let height = usize::from(self.height);
         if self.review.is_some() {
             return (
@@ -960,6 +1199,118 @@ fn write_linked_line(row: &PhysicalRow, out: &mut dyn Write) -> io::Result<()> {
         out.write_all(super::ink::hyperlink("").as_bytes())?;
     }
     Ok(())
+}
+
+/// Give the conversation a reading column while keeping its source rows intact.
+/// The dock and dialogs continue to use the terminal's complete width. Soft
+/// continuations retain the message gutter, and prose breaks between words.
+fn wrap_document_line(
+    line: &Line<'static>,
+    source_line: usize,
+    width: u16,
+    level: i8,
+    rows: &mut Vec<PhysicalRow>,
+) {
+    if width < 72 {
+        wrap_line(line, source_line, width, level, rows);
+        return;
+    }
+    let inset = 2;
+    let reading_width = usize::from(width).saturating_sub(inset * 2).min(104);
+    let prefix = line.spans.first().filter(|span| {
+        let text = span.content.as_ref();
+        text.len() <= 12
+            && (matches!(text.trim(), "❯" | "●" | "·" | "┆")
+                || (!text.is_empty() && text.chars().all(|c| c == ' ')))
+    });
+    let prefix_width = prefix.map_or(0, Span::width);
+    let prefix_glyphs = prefix.map_or(0, |span| span.styled_graphemes(line.style).count());
+    let room = reading_width.saturating_sub(prefix_width).max(1);
+    let repeat_rail = prefix.is_some_and(|span| span.content.contains('┆'));
+    let literal = line.style.bg.is_some() || line.spans.iter().any(|span| span.style.bg.is_some());
+    let mut source_column = 0;
+    let glyphs: Vec<_> = line
+        .spans
+        .iter()
+        .flat_map(|span| span.styled_graphemes(line.style))
+        .enumerate()
+        .filter_map(|(grapheme, glyph)| {
+            if glyph.symbol.chars().any(char::is_control) {
+                return None;
+            }
+            let column = source_column;
+            let cells = super::band_width(glyph.symbol);
+            source_column += cells;
+            Some((glyph, grapheme, column, cells))
+        })
+        .skip(prefix_glyphs)
+        .collect();
+    let mut at = 0;
+    loop {
+        let mut end = at;
+        let mut cells = 0;
+        while let Some((_, _, _, glyph_width)) = glyphs.get(end) {
+            let painted = (*glyph_width).min(room);
+            if end > at && cells + painted > room {
+                break;
+            }
+            cells += painted;
+            end += 1;
+        }
+        if !literal && end < glyphs.len() {
+            if let Some(gap) = (at..end).rev().find(|&i| glyphs[i].0.symbol == " ")
+                && gap > at
+            {
+                end = gap + 1;
+            }
+        }
+        let mut spans = vec![Span::raw(" ".repeat(inset))];
+        if let Some(prefix) = prefix {
+            spans.push(if at == 0 || repeat_rail {
+                prefix.clone()
+            } else {
+                Span::raw(" ".repeat(prefix_width))
+            });
+        }
+        for (glyph, _, _, glyph_width) in &glyphs[at..end] {
+            let text = if *glyph_width > room {
+                " "
+            } else {
+                glyph.symbol
+            };
+            if let Some(previous) = spans.last_mut().filter(|span| span.style == glyph.style) {
+                previous.content.to_mut().push_str(text);
+            } else {
+                spans.push(Span::styled(text.to_owned(), glyph.style));
+            }
+        }
+        let (grapheme, column) = if at == 0 {
+            (0, 0)
+        } else {
+            (glyphs[at].1, glyphs[at].2)
+        };
+        let mut wrapped = Line::from(spans);
+        wrapped.style = line.style;
+        // Code backgrounds belong to the displayed code cells. Setting a
+        // native row background before erase-to-EOL paints a full-screen slab
+        // beyond the reading column, even when the code itself is short.
+        wrapped.style.bg = None;
+        wrapped.alignment = line.alignment;
+        rows.push(PhysicalRow {
+            line: wrapped,
+            level,
+            source: SourcePosition {
+                line: source_line,
+                grapheme,
+            },
+            source_column: column,
+            links: Vec::new(),
+        });
+        if end == glyphs.len() {
+            break;
+        }
+        at = end;
+    }
 }
 
 /// Hard-wrap grapheme clusters, preserving their patched span/line styles.
@@ -2706,5 +3057,476 @@ mod tests {
             .unwrap()
             .finish(&mut out)
             .unwrap();
+    }
+
+    #[cfg(test)]
+    mod document_flow {
+        use super::*;
+        use std::collections::BTreeSet;
+
+        fn plain(s: impl Into<String>) -> Line<'static> {
+            Line::raw(s.into())
+        }
+        fn body(count: usize) -> Vec<Line<'static>> {
+            (0..count).map(|n| plain(format!("LIVE-{n:03}"))).collect()
+        }
+        fn document(count: usize) -> Vec<Line<'static>> {
+            body(count)
+                .into_iter()
+                .chain([plain("STATUS"), plain("PROMPT")])
+                .collect()
+        }
+        fn screen(view: &mut Viewport) -> (Vec<Option<String>>, Option<(u16, usize)>) {
+            view.ensure_wrapped();
+            let (rows, caret) = view.visible_rows();
+            (
+                rows.into_iter()
+                    .map(|row| row.map(|row| row.line.to_string()))
+                    .collect(),
+                caret,
+            )
+        }
+        fn visible(view: &mut Viewport) -> Vec<String> {
+            screen(view).0.into_iter().flatten().collect()
+        }
+        fn export(view: &Viewport) -> String {
+            let mut out = Vec::new();
+            Export::new(&view.permanent).drain(&mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        }
+        fn history(view: &mut Viewport) {
+            view.append(
+                (0..3).map(|n| plain(format!("HISTORY-{n:03}"))).collect(),
+                0,
+            );
+        }
+        fn set_live(view: &mut Viewport, count: usize, width: u16, height: u16) {
+            view.set_document(
+                document(count),
+                count,
+                Some((3, count + 1)),
+                width,
+                height,
+                0,
+            );
+        }
+
+        #[test]
+        fn long_live_document_pages_every_body_row_and_history_while_dock_stays_current() {
+            let mut view = Viewport::new(0, 40, 8);
+            history(&mut view);
+            set_live(&mut view, 45, 40, 8);
+            let latest = visible(&mut view);
+            assert_eq!(
+                latest,
+                [
+                    "LIVE-039", "LIVE-040", "LIVE-041", "LIVE-042", "LIVE-043", "LIVE-044",
+                    "STATUS", "PROMPT"
+                ]
+            );
+            let mut seen = BTreeSet::new();
+            for _ in 0..80 {
+                let rows = visible(&mut view);
+                assert_eq!(&rows[rows.len() - 2..], &["STATUS", "PROMPT"]);
+                assert_eq!(
+                    rows.iter().filter(|row| row.as_str() == "STATUS").count(),
+                    1
+                );
+                seen.extend(rows);
+                view.page(1);
+            }
+            for n in 0..45 {
+                assert!(
+                    seen.contains(&format!("LIVE-{n:03}")),
+                    "live row {n} cannot be reached"
+                );
+            }
+            for n in 0..3 {
+                assert!(
+                    seen.contains(&format!("HISTORY-{n:03}")),
+                    "history row {n} cannot be reached"
+                );
+            }
+            assert_eq!(visible(&mut view)[0], "HISTORY-000");
+            view.page(isize::MIN);
+            assert!(view.review.is_none());
+            assert_eq!(visible(&mut view), latest);
+            assert_eq!(screen(&mut view).1, Some((3, 7)));
+        }
+
+        #[test]
+        fn incoming_deltas_preserve_body_reading_anchor_and_update_the_dock() {
+            let mut view = Viewport::new(0, 40, 8);
+            history(&mut view);
+            set_live(&mut view, 45, 40, 8);
+            view.page(12);
+            let held = visible(&mut view);
+            let anchor = view.review;
+            assert!(view.review_overlay);
+            let mut next = document(90);
+            next[90] = plain("STATUS updated");
+            next[91] = plain("PROMPT updated");
+            view.set_document(next, 90, Some((3, 91)), 40, 8, 0);
+            assert_eq!(view.review, anchor);
+            let refreshed = visible(&mut view);
+            assert_eq!(&refreshed[..6], &held[..6]);
+            assert_eq!(&refreshed[6..], &["STATUS updated", "PROMPT updated"]);
+            view.page(isize::MIN);
+            assert!(visible(&mut view).join("\n").contains("LIVE-089"));
+        }
+
+        #[test]
+        fn resizing_while_reading_live_text_keeps_its_source_position() {
+            let mut rows: Vec<_> = (0..50)
+                .map(|n| plain(format!("LIVE-{n:03} 中文 e\u{301} 👩‍💻 right edge")))
+                .collect();
+            rows.extend([plain("STATUS"), plain("PROMPT")]);
+            let mut view = Viewport::new(0, 12, 8);
+            history(&mut view);
+            view.set_document(rows.clone(), 50, Some((3, 51)), 12, 8, 0);
+            view.page(30);
+            let anchor = view.review.unwrap();
+            assert!(view.review_overlay);
+            for width in [5, 30, 2, 12] {
+                view.set_document(rows.clone(), 50, Some((3, 51)), width, 8, 0);
+                view.ensure_wrapped();
+                let top = view.review_top() - view.wrapped.rows.len();
+                let physical = &view.overlay.wrapped.rows[top];
+                assert_eq!(physical.source.line, anchor.line, "width={width}");
+                assert!(physical.source.grapheme <= anchor.grapheme);
+                assert_eq!(view.review, Some(anchor));
+                assert!(
+                    view.overlay
+                        .wrapped
+                        .rows
+                        .iter()
+                        .all(|row| row.line.width() <= usize::from(width))
+                );
+            }
+        }
+
+        #[test]
+        fn short_document_starts_at_top_and_idle_prompt_keeps_the_dock_at_bottom() {
+            let mut view = Viewport::new(0, 40, 8);
+            set_live(&mut view, 1, 40, 8);
+            let rows = screen(&mut view).0;
+            assert_eq!(rows[0].as_deref(), Some("LIVE-000"));
+            assert!(rows[1..6].iter().all(Option::is_none));
+            assert_eq!(rows[6].as_deref(), Some("STATUS"));
+            assert_eq!(rows[7].as_deref(), Some("PROMPT"));
+            view.append(body(1), 0);
+            view.overlay = Overlay::default();
+            view.set_overlay(vec![plain("PROMPT idle")], Some((3, 0)), 40, 8, 0);
+            let rows = screen(&mut view).0;
+            assert_eq!(rows[0].as_deref(), Some("LIVE-000"));
+            assert!(rows[1..7].iter().all(Option::is_none));
+            assert_eq!(rows[7].as_deref(), Some("PROMPT idle"));
+        }
+
+        #[test]
+        fn tiny_terminal_budgets_stay_bounded_and_keep_the_prompt_caret_reachable() {
+            for width in [1, 2, 3, 8, 40] {
+                for height in [1, 2, 3, 8] {
+                    let mut view = Viewport::new(0, width, height);
+                    history(&mut view);
+                    set_live(&mut view, 45, width, height);
+                    for delta in [0, isize::MAX, isize::MIN] {
+                        view.page(delta);
+                        let (rows, caret) = screen(&mut view);
+                        assert!(
+                            rows.len() <= usize::from(height),
+                            "width={width}, height={height}, delta={delta}"
+                        );
+                        assert!(
+                            view.overlay
+                                .wrapped
+                                .rows
+                                .iter()
+                                .all(|row| row.line.width() <= usize::from(width))
+                        );
+                        if width == 40 && height <= 2 {
+                            assert!(
+                                view.review.is_none(),
+                                "paging must be a no-op while the dock fills the terminal"
+                            );
+                        }
+                        if view.review.is_some() {
+                            assert!(
+                                caret.is_none(),
+                                "reading mode deliberately hides the prompt caret"
+                            );
+                        } else {
+                            let (column, row) =
+                                caret.expect("latest mode must keep the prompt caret reachable");
+                            assert!(column < width && row < usize::from(height));
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn live_commit_preserves_anchor_through_clear_incremental_append_and_idle() {
+            let mut view = Viewport::new(0, 40, 8);
+            history(&mut view);
+            set_live(&mut view, 45, 40, 8);
+            view.page(12);
+            let held = visible(&mut view);
+            let mut canonical = view.review.unwrap();
+            canonical.line += view.permanent.len();
+            view.prepare_document_commit();
+            assert!(!view.review_overlay);
+            assert_eq!(view.review, Some(canonical));
+            view.clear_overlay();
+            for row in body(45) {
+                view.append(vec![row], 0);
+                view.ensure_wrapped();
+                assert_eq!(
+                    view.review,
+                    Some(canonical),
+                    "incremental commit must retain the future source anchor"
+                );
+            }
+            view.set_overlay(
+                vec![plain("STATUS"), plain("PROMPT")],
+                Some((3, 1)),
+                40,
+                8,
+                0,
+            );
+            assert_eq!(visible(&mut view), held);
+            assert_eq!(view.review, Some(canonical));
+            assert!(screen(&mut view).1.is_none());
+        }
+
+        #[test]
+        fn discarding_live_body_reanchors_at_history_instead_of_a_new_unrelated_segment() {
+            let mut view = Viewport::new(0, 40, 8);
+            history(&mut view);
+            set_live(&mut view, 45, 40, 8);
+            view.page(12);
+            assert!(view.review_overlay);
+            view.clear_overlay();
+            assert!(!view.review_overlay);
+            let anchor = view.review;
+            set_live(&mut view, 3, 40, 8);
+            assert_eq!(view.review, anchor);
+            assert!(!view.review_overlay);
+            assert_eq!(visible(&mut view)[0], "HISTORY-002");
+            view.page(isize::MIN);
+            assert!(view.review.is_none());
+        }
+
+        #[test]
+        fn finished_document_restores_parked_anchor_only_for_the_same_final_text() {
+            let mut view = Viewport::new(0, 40, 8);
+            history(&mut view);
+            set_live(&mut view, 45, 40, 8);
+            view.page(12);
+            let held = visible(&mut view);
+            let live_anchor = view.review.unwrap();
+            let final_text = body(45)
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let permanent_count = view.permanent.len();
+
+            view.finish_document(&final_text);
+            assert!(view.overlay.rows.is_empty());
+            assert_eq!(
+                view.finished_review,
+                Some((final_text.clone(), live_anchor))
+            );
+            assert!(!view.review_overlay);
+            assert_eq!(view.review.unwrap().line, permanent_count - 1);
+
+            view.prepare_finished_document(&final_text);
+            assert!(view.finished_review.is_none());
+            assert_eq!(
+                view.review,
+                Some(SourcePosition {
+                    line: permanent_count + live_anchor.line,
+                    grapheme: live_anchor.grapheme,
+                })
+            );
+            view.append(body(45), 0);
+            view.set_overlay(
+                vec![plain("STATUS"), plain("PROMPT")],
+                Some((3, 1)),
+                40,
+                8,
+                0,
+            );
+            assert_eq!(visible(&mut view), held);
+            assert!(!view.review_overlay);
+        }
+
+        #[test]
+        fn error_or_cancel_text_discards_parked_anchor_without_mapping_to_future_rows() {
+            for final_text in ["provider timeout", "request cancelled"] {
+                let mut view = Viewport::new(0, 40, 8);
+                history(&mut view);
+                set_live(&mut view, 45, 40, 8);
+                view.page(12);
+                let streamed_text = body(45)
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                view.finish_document(&streamed_text);
+                let history_boundary = view.review;
+                assert_eq!(history_boundary.unwrap().line, view.permanent.len() - 1);
+
+                view.prepare_finished_document(final_text);
+                assert!(view.finished_review.is_none());
+                assert_eq!(view.review, history_boundary);
+                assert!(!view.review_overlay);
+                view.append(vec![plain(final_text)], 0);
+                view.set_overlay(vec![plain("PROMPT")], Some((3, 0)), 40, 8, 0);
+                assert_eq!(visible(&mut view)[0], "HISTORY-002");
+                assert_eq!(view.review, history_boundary);
+                assert!(export(&view).contains(final_text));
+                assert!(!export(&view).contains("LIVE-"));
+            }
+        }
+
+        #[test]
+        fn idle_replacement_invalidates_a_parked_finished_document_anchor() {
+            let mut view = Viewport::new(0, 40, 8);
+            history(&mut view);
+            set_live(&mut view, 45, 40, 8);
+            view.page(12);
+            let final_text = body(45)
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            view.finish_document(&final_text);
+            assert!(view.finished_review.is_some());
+            let history_boundary = view.review;
+
+            view.set_overlay(vec![plain("PROMPT idle")], Some((3, 0)), 40, 8, 0);
+            assert!(view.finished_review.is_none());
+            view.prepare_finished_document(&final_text);
+            assert_eq!(view.review, history_boundary);
+            assert!(!view.review_overlay);
+            assert_eq!(visible(&mut view)[0], "HISTORY-002");
+            view.page(isize::MIN);
+            assert!(view.review.is_none());
+            assert_eq!(screen(&mut view).1, Some((3, 7)));
+        }
+
+        #[test]
+        fn navigation_during_finished_handoff_supersedes_the_parked_live_anchor() {
+            let mut view = Viewport::new(0, 40, 8);
+            history(&mut view);
+            set_live(&mut view, 45, 40, 8);
+            view.page(12);
+            let final_text = body(45)
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n");
+            view.finish_document(&final_text);
+            let parked = view.finished_review.clone();
+            assert!(parked.is_some());
+
+            view.page(0);
+            assert_eq!(
+                view.finished_review, parked,
+                "a no-op must preserve the host handoff anchor"
+            );
+            view.page(1);
+            assert!(view.finished_review.is_none());
+            let chosen_anchor = view.review;
+            assert!(
+                chosen_anchor.is_none(),
+                "all committed history fits after the live body is removed"
+            );
+
+            view.prepare_finished_document(&final_text);
+            assert_eq!(
+                view.review, chosen_anchor,
+                "publishing the answer must not undo the user's newer navigation"
+            );
+            assert!(!view.review_overlay);
+            view.append(body(45), 0);
+            view.set_overlay(vec![plain("PROMPT idle")], Some((3, 0)), 40, 8, 0);
+            assert_eq!(visible(&mut view)[0], "LIVE-038");
+            assert_eq!(
+                visible(&mut view).last().map(String::as_str),
+                Some("PROMPT idle")
+            );
+            assert_eq!(view.review, chosen_anchor);
+        }
+
+        #[test]
+        fn api_commit_and_repeated_finish_export_body_only_once() {
+            let _lock = super::global_test_lock();
+            let mut out = Vec::new();
+            let mut owner = Guard::enter(&mut out, 40, 8).unwrap();
+            append(&mut out, vec![plain("COMMITTED")], 0).unwrap();
+            paint_document(&mut out, document(45), 45, Some((3, 46)), 40, 8, 0).unwrap();
+            page(&mut out, 12).unwrap();
+            let held = {
+                let mut locked = lock_slot();
+                visible(locked.as_mut().unwrap())
+            };
+            let before_commit = out.len();
+            prepare_document_commit();
+            clear_overlay_deferred().unwrap();
+            assert!(diagnostics().reviewing);
+            assert_eq!(diagnostics().overlay_rows, 0);
+            for row in body(45) {
+                append_deferred(vec![row], 0).unwrap();
+                assert!(diagnostics().reviewing);
+            }
+            assert_eq!(
+                out.len(),
+                before_commit,
+                "a deferred commit must not paint intermediate history frames"
+            );
+            paint(
+                &mut out,
+                vec![plain("STATUS"), plain("PROMPT")],
+                Some((3, 1)),
+                40,
+                8,
+                0,
+            )
+            .unwrap();
+            let after = {
+                let mut locked = lock_slot();
+                visible(locked.as_mut().unwrap())
+            };
+            assert_eq!(after, held);
+            resume_latest(&mut out).unwrap();
+            paint_document(&mut out, document(45), 45, Some((3, 46)), 40, 8, 0).unwrap();
+            page(&mut out, 12).unwrap();
+            let before_finish_event = out.len();
+            finish_document_deferred("unfinished next response").unwrap();
+            assert_eq!(
+                out.len(),
+                before_finish_event,
+                "the turn-finished event must not paint before the host decides what to commit"
+            );
+            assert!(lock_slot().as_ref().unwrap().finished_review.is_some());
+            resume_latest(&mut out).unwrap();
+            assert!(lock_slot().as_ref().unwrap().finished_review.is_none());
+            assert!(!diagnostics().reviewing);
+            let start = out.len();
+            owner.finish(&mut out).unwrap();
+            let finished = out.len();
+            owner.finish(&mut out).unwrap();
+            assert_eq!(out.len(), finished);
+            let saved = String::from_utf8(out[start..].to_vec()).unwrap();
+            assert_eq!(saved.matches("COMMITTED").count(), 1);
+            for n in 0..45 {
+                assert_eq!(saved.matches(&format!("LIVE-{n:03}")).count(), 1);
+            }
+            assert!(!saved.contains("STATUS"));
+            assert!(!saved.contains("PROMPT"));
+        }
     }
 }

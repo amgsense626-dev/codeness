@@ -78,7 +78,7 @@ impl Call {
     ) -> Vec<Line<'static>> {
         let argument = self.argument.split('\n').map(band_width).max().unwrap_or(0);
         let status = design::tool_status(theme, failed.map(|failed| !failed))
-            .map_or(0, |(text, _)| band_width(&text).saturating_add(2));
+            .map_or(0, |(text, _)| band_width(&text).saturating_add(3));
         let room = band_width(TranscriptKind::ToolUse.marker())
             .saturating_add(band_width(&self.name))
             .saturating_add(argument)
@@ -110,7 +110,14 @@ impl Call {
         } else {
             None
         };
-        let status_width = status.as_ref().map_or(0, |(text, _)| band_width(text) + 2);
+        // Keep status attached to the call instead of stretching it to the
+        // terminal edge. A full-width, right-aligned chip made every tool
+        // invocation look like a fixed card and pushed the transcript away
+        // from its natural timeline. The separator is part of the reserved
+        // width so clipping never leaves a dangling dot.
+        let status_width = status
+            .as_ref()
+            .map_or(0, |(text, _)| band_width(text).saturating_add(3));
         let mut label_style = theme
             .style(match failed {
                 Some(true) => "error",
@@ -145,12 +152,13 @@ impl Call {
         let used: usize = spans.iter().map(Span::width).sum();
         if status_width > 0
             && let Some((text, style)) = status
+            && used.saturating_add(status_width) <= room
         {
-            let gap = room.saturating_sub(used + band_width(&text));
-            if gap >= 1 {
-                spans.push(Span::raw(" ".repeat(gap)));
-                spans.push(Span::styled(text, style));
-            }
+            spans.push(Span::styled(
+                " · ",
+                theme.style("inactive").unwrap_or_default(),
+            ));
+            spans.push(Span::styled(text, style));
         }
         let mut rows = vec![Line::from(spans)];
         if let Some(tail) = tail {
@@ -226,7 +234,7 @@ fn result_copy_rows_with_layout(
     let body = if entry.error {
         entry.body_style(theme)
     } else {
-        Style::default()
+        dim
     };
     let content = display_multiline_text(&entry.text);
     if content.trim().is_empty() && entry.created_file.is_none() {

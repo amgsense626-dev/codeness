@@ -160,7 +160,15 @@ impl ExportDialogState {
                 subtle.add_modifier(Modifier::ITALIC),
             )));
         }
-        picker_frame(lines, width)
+        if self.show_filename {
+            // Keep the hardware caret at the actual insertion point. The
+            // filename editor uses a byte cursor, while ratatui positions in
+            // terminal cells, so measure the prefix in display columns.
+            let column = 2 + ratatui::text::Span::raw(&self.filename[..self.cursor]).width();
+            ui::dialog_frame_with_text_caret_at(lines, width, 5, column)
+        } else {
+            picker_frame(lines, width)
+        }
     }
 }
 

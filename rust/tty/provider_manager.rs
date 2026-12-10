@@ -496,7 +496,21 @@ impl ProviderManagerState {
                 subtle.add_modifier(Modifier::ITALIC),
             ),
         ]));
-        picker_frame(lines, width)
+        if matches!(self.screen, ProviderManagerScreen::EditText { .. }) {
+            // The input owns a real caret (including middle-of-string edits).
+            // Keep its row/column in terminal cells instead of relying on the
+            // selectable-row marker heuristic used by picker_frame.
+            let input_width = usize::from(width.max(1)).saturating_sub(7).max(1);
+            let layout = self.input.visual_layout_for(input_width as u16, false);
+            ui::dialog_frame_with_text_caret_at(
+                lines,
+                width,
+                6 + layout.caret_row,
+                4 + layout.caret_column,
+            )
+        } else {
+            picker_frame(lines, width)
+        }
     }
 }
 

@@ -43,6 +43,10 @@ fn duration(d: Duration) -> String {
     }
 }
 
+fn completed_reasoning(elapsed: Duration) -> Option<String> {
+    (elapsed >= Duration::from_secs(2)).then(|| format!("  Thought · {}", duration(elapsed)))
+}
+
 impl TurnChrome {
     pub fn new(state: &super::InteractiveState, now: Instant) -> Self {
         Self {
@@ -101,16 +105,57 @@ impl TurnChrome {
         width: usize,
         theme: &Theme,
     ) -> Line<'static> {
-        let lead = truncate_to_width(
-            &super::ui::busy_footer_text(frame.spinner, &frame.verb),
+        self.phase_status(
+            Span::styled(
+                super::ui::busy_footer_text(frame.spinner, &frame.verb),
+                theme.style("claude").unwrap_or_default(),
+            ),
+            now.saturating_duration_since(self.started),
             width,
-        );
-        // What the row can say, most to least important, each entry as the
-        // widest-to-narrowest forms that all mean the same fact. The effort
-        // chip follows the duration so a shrinking row sheds "next request" and
-        // the token count before it sheds the thinking strength the request was
-        // actually sent with; within its own entry, the compact `● high` falls
-        // back to the bare symbol rather than vanishing.
+            theme,
+            !super::session_viewport::diagnostics().owned,
+        )
+    }
+
+    pub(super) fn reasoning_status(
+        &self,
+        now: Instant,
+        width: usize,
+        theme: &Theme,
+    ) -> Line<'static> {
+        let elapsed = now.saturating_duration_since(self.thinking.unwrap_or(self.started));
+        let frame = (elapsed.as_millis() / 200 % super::ui::SPINNER_FRAMES_LEN as u128) as usize;
+        let glyph = super::ui::spinner(frame);
+        self.phase_status(
+            Span::styled(
+                if width >= 22 {
+                    format!("  {glyph} Thinking")
+                } else {
+                    glyph.to_owned()
+                },
+                theme
+                    .style("permission")
+                    .unwrap_or_default()
+                    .remove_modifier(ratatui::style::Modifier::ITALIC),
+            ),
+            elapsed,
+            width,
+            theme,
+            false,
+        )
+    }
+
+    fn phase_status(
+        &self,
+        lead: Span<'static>,
+        elapsed: Duration,
+        width: usize,
+        theme: &Theme,
+        show_effort: bool,
+    ) -> Line<'static> {
+        let lead = Span::styled(truncate_to_width(&lead.content, width), lead.style);
+        // Each fact has widest-to-narrowest forms. Sessions keep effort in the
+        // identity footer; standalone output retains its existing effort chip.
         let token_part = (self.request_tokens.is_some() || self.prior_tokens > 0).then(|| {
             let n = self
                 .prior_tokens
@@ -122,11 +167,15 @@ impl TurnChrome {
             }
         });
         let parts: Vec<Vec<String>> = vec![
-            vec![duration(now.saturating_duration_since(self.started))],
-            vec![
-                super::identity::effort_compact(&self.effort),
-                super::identity::effort_badge(&self.effort).to_owned(),
-            ],
+            vec![duration(elapsed)],
+            if show_effort {
+                vec![
+                    super::identity::effort_compact(&self.effort),
+                    super::identity::effort_badge(&self.effort).to_owned(),
+                ]
+            } else {
+                Vec::new()
+            },
             self.live_effort
                 .as_ref()
                 .and_then(|live| live.next_change())
@@ -135,10 +184,7 @@ impl TurnChrome {
             token_part.map(|part| vec![part]).unwrap_or_default(),
         ];
         let dim = theme.style("inactive").unwrap_or_default();
-        let mut line = Line::from(Span::styled(
-            lead,
-            theme.style("claude").unwrap_or_default(),
-        ));
+        let mut line = Line::from(lead);
         let room = width.saturating_sub(line.width());
         let mut shown = String::new();
         let mut used = 3; // space and parentheses
@@ -165,7 +211,7 @@ impl TurnChrome {
             u16::try_from(width).unwrap_or(u16::MAX),
         ));
         let room = width.saturating_sub(indent.len());
-        let mut line = self.mode.clone().unwrap_or_default();
+        let mut line = super::ui::compact_permission_segment(self.mode.clone().unwrap_or_default());
         if line.width() > room {
             let label = line.to_string();
             let short = label.split(" (").next().unwrap_or(&label);
@@ -192,26 +238,25 @@ impl LiveBand {
         let Some(start) = self.turn_chrome.as_mut().and_then(|c| c.thinking.take()) else {
             return Ok(());
         };
+        let elapsed = start.elapsed();
         self.erase(out)?;
         self.printed = None;
         self.text.clear();
         self.session_text.clear();
+        self.document_rows.take();
         self.wrapped_rows.take();
         self.kind = BandKind::Assistant;
-        let text = truncate_to_width(
-            &format!(
-                "  Thought for {} (ctrl+o to expand)",
-                duration(start.elapsed())
-            ),
-            usize::from(self.width),
-        );
+        let Some(text) = completed_reasoning(elapsed) else {
+            return Ok(());
+        };
+        let text = truncate_to_width(&text, usize::from(self.width));
         if super::session_viewport::diagnostics().owned {
             return super::append_session_rows(
                 out,
-                vec![
-                    Line::styled(text, self.theme.style("inactive").unwrap_or_default()),
-                    Line::default(),
-                ],
+                vec![Line::styled(
+                    text,
+                    self.theme.style("inactive").unwrap_or_default(),
+                )],
                 colour::level(),
             )
             .map(|_| ());
@@ -221,7 +266,7 @@ impl LiveBand {
             colour::level(),
             out,
         )?;
-        out.write_all(b"\r\n\r\n")
+        out.write_all(b"\r\n")
     }
 }
 
@@ -267,7 +312,25 @@ mod tests {
         chrome.next_request(now);
         chrome.usage(&serde_json::json!({"completion_tokens": 3}), now);
         assert!(status(&chrome).contains("↓ 15 tokens"));
-        chrome.thinking = Some(now);
+        chrome.thinking = Some(now + Duration::from_secs(58));
+        let reasoning = chrome.reasoning_status(now + Duration::from_secs(63), 90, &theme);
+        assert!(reasoning.to_string().contains("Thinking (5s"));
+        assert!(!reasoning.to_string().contains("1m 3s"));
+        assert!(!reasoning.to_string().contains("high"));
+        assert!(reasoning.spans.iter().all(|span| {
+            !span
+                .style
+                .add_modifier
+                .contains(ratatui::style::Modifier::ITALIC)
+        }));
+        for width in 0..40 {
+            assert!(
+                chrome
+                    .reasoning_status(now + Duration::from_secs(63), width, &theme)
+                    .width()
+                    <= width
+            );
+        }
         assert_eq!(chrome.effort.requested_level(), Some("high"));
         use super::super::pending_effort::{EffortMirror, PendingEffort, RequestEffort};
         use crate::api::{EffortReport, RichOptions};
@@ -309,6 +372,20 @@ mod tests {
         chrome.restart(now);
         assert!(!status(&chrome).contains("tokens"));
         assert!(chrome.duration_line().is_none());
+    }
+
+    #[test]
+    fn completed_reasoning_only_keeps_meaningful_elapsed_time() {
+        assert_eq!(completed_reasoning(Duration::ZERO), None);
+        assert_eq!(completed_reasoning(Duration::from_millis(1_999)), None);
+        assert_eq!(
+            completed_reasoning(Duration::from_secs(2)).as_deref(),
+            Some("  Thought · 2s")
+        );
+        assert_eq!(
+            completed_reasoning(Duration::from_secs(88)).as_deref(),
+            Some("  Thought · 1m 28s")
+        );
     }
 
     #[test]

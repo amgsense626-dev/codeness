@@ -298,6 +298,35 @@ impl InputOwners {
         Ok(())
     }
 
+    fn suspend(
+        &mut self,
+        handle: isize,
+        current: u32,
+        mut write: impl FnMut(isize, u32) -> io::Result<()>,
+    ) -> io::Result<()> {
+        if self.count == 0 {
+            return Ok(());
+        }
+        if self.handle != Some(handle) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "console input handle changed while a mode lease is active",
+            ));
+        }
+        let original = self.original.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "console input mode baseline is missing",
+            )
+        })?;
+        // Crossterm's cooked transition only sets echo/line/processed flags.
+        // Release our VT bit as well before a child or cooked handler reads,
+        // preserving every other live flag and the original restore baseline.
+        write(handle, (current & !VT_INPUT) | (original & VT_INPUT))?;
+        self.reassert_pending = false;
+        Ok(())
+    }
+
     fn clear_baseline(&mut self) {
         self.original = None;
         self.handle = None;
@@ -473,6 +502,17 @@ mod windows {
         let current = read(handle)?;
         owners.reassert(handle, current, write)
     }
+
+    pub(crate) fn suspend_owned() -> io::Result<()> {
+        let mut owners = owners().lock().unwrap_or_else(|error| error.into_inner());
+        owners.recover_pending(read, write)?;
+        if owners.count == 0 {
+            return Ok(());
+        }
+        let handle = standard_input_handle()?;
+        let current = read(handle)?;
+        owners.suspend(handle, current, write)
+    }
 }
 
 #[cfg(windows)]
@@ -481,6 +521,8 @@ pub(super) use windows::InputGuard;
 pub(super) use windows::enabled as vt_input_enabled;
 #[cfg(windows)]
 pub(super) use windows::reassert_owned;
+#[cfg(windows)]
+pub(super) use windows::suspend_owned;
 
 #[cfg(test)]
 mod tests {
@@ -632,6 +674,103 @@ mod tests {
             .reassert(42, 7, |_, _| {
                 panic!("unowned console mode must remain untouched")
             })
+            .unwrap();
+    }
+
+    #[test]
+    fn composer_vt_input_survives_mouse_resets_nested_modals_and_editor_handoffs() {
+        for original in [0x8000_00f7, 0x8000_00f7 | VT_INPUT] {
+            let mut owners = InputOwners::default();
+            // The main loop acquires its input lease just after enabling raw.
+            let raw_baseline = original & !RAW_FLAGS;
+            let mode = Cell::new(raw_baseline);
+            let writes = Mutex::new(Vec::new());
+            owners
+                .acquire(42, read_mode(&mode), write_mode(&mode, &writes))
+                .unwrap();
+            assert_eq!(mode.get(), raw_baseline | VT_INPUT);
+
+            // Crossterm's mouse enable replaces the mode with 0x98. The
+            // composer must recover VT before it reads a bracketed paste.
+            mode.set(0x0098);
+            owners
+                .reassert(42, mode.get(), write_mode(&mode, &writes))
+                .unwrap();
+            assert_eq!(mode.get(), 0x0098 | VT_INPUT);
+
+            // Entering an external editor disables capture, then enables
+            // cooked flags. Its input mode must have the caller's original
+            // VT preference rather than our temporary VT bit.
+            mode.set(mode.get() | RAW_FLAGS);
+            let cooked_flags = mode.get() & !VT_INPUT;
+            owners
+                .suspend(42, mode.get(), write_mode(&mode, &writes))
+                .unwrap();
+            assert_eq!(mode.get(), cooked_flags | (original & VT_INPUT));
+            assert_eq!(owners.count, 1, "the handoff must retain the owner");
+
+            // Return to the composer and open/close a nested text modal.
+            mode.set(mode.get() & !RAW_FLAGS);
+            owners
+                .reassert(42, mode.get(), write_mode(&mode, &writes))
+                .unwrap();
+            assert_eq!(mode.get(), (cooked_flags & !RAW_FLAGS) | VT_INPUT);
+            owners
+                .acquire(42, read_mode(&mode), write_mode(&mode, &writes))
+                .unwrap();
+            owners
+                .release(42, read_mode(&mode), write_mode(&mode, &writes))
+                .unwrap();
+            assert_eq!(owners.count, 1);
+            assert_ne!(mode.get() & VT_INPUT, 0);
+            assert_eq!(mode.get() & RAW_FLAGS, 0);
+
+            // InputGuard restores its raw baseline before RawModeGuard sets
+            // cooked flags; together they restore the original console mode.
+            owners
+                .release(42, read_mode(&mode), write_mode(&mode, &writes))
+                .unwrap();
+            mode.set(mode.get() | RAW_FLAGS);
+            assert_eq!(mode.get(), original);
+        }
+    }
+
+    #[test]
+    fn failed_vt_handoff_preserves_the_owner_and_can_be_retried() {
+        let mut owners = InputOwners::default();
+        let mode = Cell::new(0x00f0);
+        let writes = Mutex::new(Vec::new());
+        owners
+            .acquire(42, read_mode(&mode), write_mode(&mode, &writes))
+            .unwrap();
+        mode.set(mode.get() | RAW_FLAGS);
+        assert!(
+            owners
+                .suspend(42, mode.get(), |_, _| Err(io::Error::other("set failed")))
+                .is_err()
+        );
+        assert_eq!(owners.count, 1);
+        assert_eq!(owners.original, Some(0x00f0));
+        owners
+            .suspend(42, mode.get(), write_mode(&mode, &writes))
+            .unwrap();
+        assert_eq!(mode.get(), 0x00f7);
+        assert!(
+            owners
+                .suspend(43, mode.get(), |_, _| panic!(
+                    "different handle was changed"
+                ))
+                .is_err()
+        );
+        owners
+            .reassert(42, mode.get(), write_mode(&mode, &writes))
+            .unwrap();
+        assert_eq!(mode.get(), 0x00f0 | VT_INPUT);
+        owners
+            .release(42, read_mode(&mode), write_mode(&mode, &writes))
+            .unwrap();
+        owners
+            .suspend(42, 7, |_, _| panic!("unowned console mode was changed"))
             .unwrap();
     }
 

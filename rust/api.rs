@@ -5159,7 +5159,11 @@ impl ApiClient {
     /// Whether this client talks to an operator-run endpoint whose published
     /// limits the catalogue cannot know (localhost, a LAN box, a custom
     /// gateway) rather than a first-party API.
-    fn is_self_hosted(&self) -> bool {
+    ///
+    /// Public to the crate so the startup probe gate can tell a keyless local
+    /// gateway (which may still publish `/models`) from a first-party endpoint
+    /// that would reject an unauthenticated request.
+    pub(crate) fn is_self_hosted(&self) -> bool {
         !matches!(
             self.base.host_str(),
             Some("api.anthropic.com" | "api.openai.com" | "generativelanguage.googleapis.com")
@@ -5187,9 +5191,25 @@ impl ApiClient {
             .build()
             .ok()?;
         let request = self.decorate(http.get(url.clone()).header("accept", "application/json"));
-        let request = self
-            .authorize(request, &url, &Value::Null, &self.credential())
-            .ok()?;
+        // A keyless gateway must be asked with no auth header at all: an empty
+        // `Authorization: Bearer ` is not the same as having no credential, and a
+        // strict gateway rejects it — which would cache a negative answer and leave
+        // the deployment on the 200k default. Only the schemes whose auth header is
+        // the whole of `authorize` are skipped: the Anthropic wire also carries
+        // `anthropic-version` there, and dropping it would break a permissive
+        // Anthropic-compatible proxy that ignores the empty key.
+        let credential = self.credential();
+        let keyless = credential.api_key.trim().is_empty() && self.signer.is_none();
+        let auth_is_the_only_header = matches!(
+            adapter_for(self.kind).auth_scheme(),
+            AuthScheme::Bearer | AuthScheme::GoogleApiKey
+        );
+        let request = if keyless && auth_is_the_only_header {
+            request
+        } else {
+            self.authorize(request, &url, &Value::Null, &credential)
+                .ok()?
+        };
         let response = send_request_cancelable(request, cancel).ok()?.ok()?;
         if !response.status().is_success() {
             return None;

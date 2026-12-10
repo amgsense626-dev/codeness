@@ -344,11 +344,12 @@ fn plain_copy_rows_with_layout(
     }
     let mut marker = entry.marker_style(theme);
     let mut body = entry.body_style(theme);
-    if user
-        && let (Some(fg), Some(bg)) = (theme.color("text"), theme.color("userMessageBackground"))
-    {
-        marker = design::message_marker(theme, MessageRole::User).bg(bg);
-        body = Style::default().fg(fg).bg(bg);
+    // The role marker provides identity without painting a full-width slab
+    // behind each prompt. Preserve that stable copy/layout anchor while the
+    // body stays on the same terminal surface as the reply below it.
+    if user {
+        marker = design::message_marker(theme, MessageRole::User);
+        body = theme.style("text").unwrap_or_default();
     }
     let mut rows = MessageRows::new(room, entry.kind.marker(), marker);
     rows.logical = logical;
@@ -358,11 +359,6 @@ fn plain_copy_rows_with_layout(
             None,
             Wrap::text(line),
         );
-    }
-    if user && let Some(bg) = body.bg {
-        for row in &mut rows.lines {
-            row.line.style = Style::default().bg(bg);
-        }
     }
     rows.lines
 }
@@ -377,13 +373,25 @@ pub(in crate::tty) fn session_canonical_assistant(text: &str, theme: &Theme) -> 
     // rules have their own 32-column cap. An unconstrained room selects the
     // table's ideal widths; it does not pad rows to this room. Actual wrapping
     // is disabled separately, so soft breaks never become journal hard lines.
-    into_lines(assistant_tail_rows_with_layout(
+    let mut rows = into_lines(assistant_tail_rows_with_layout(
         &display_text(text),
         usize::MAX,
         theme,
         Lead::default(),
         true,
-    ))
+    ));
+    // The user's accent identifies each turn. Assistant paragraphs need only
+    // a quiet start mark; repeating the large orange bullet over-emphasized
+    // every tool-separated segment in an otherwise open conversation.
+    for row in &mut rows {
+        if let Some(marker) = row.spans.first_mut()
+            && marker.content == TranscriptKind::Assistant.marker()
+        {
+            marker.content = "· ".into();
+            marker.style = theme.style("inactive").unwrap_or_default();
+        }
+    }
+    rows
 }
 
 #[cfg(test)]
@@ -611,10 +619,7 @@ mod tests {
         // The ordinary width-one rendering cannot hold a wide grapheme. It
         // must never be used as the journal's source for a later wider frame.
         assert_ne!(rows, plain_rows(&entry, &theme, 1));
-        assert!(
-            rows.iter()
-                .all(|row| row.style.bg == theme.color("userMessageBackground"))
-        );
+        assert!(rows.iter().all(|row| row.style.bg.is_none()));
     }
 
     #[test]
@@ -622,7 +627,11 @@ mod tests {
         let theme = Theme::from_name("dark");
         let source = "# 标题\n\n- **中文 👩‍💻** and `inline`\n\n> 引用 e\u{301} 😀\n\n```rust\nlet 中文 = \"😀\";\n```";
         let rows = session_canonical_assistant(source, &theme);
-        assert_eq!(rows, assistant_rows(source, 120, &theme));
+        let expected = assistant_rows(source, 120, &theme);
+        assert_eq!(rows[0].spans[0].content, "· ");
+        assert_eq!(rows[0].spans[0].style, theme.style("inactive").unwrap_or_default());
+        assert_eq!(rows[0].spans[1..], expected[0].spans[1..]);
+        assert_eq!(rows[1..], expected[1..]);
         let text = rows
             .iter()
             .map(Line::to_string)
@@ -646,7 +655,7 @@ mod tests {
                 session_canonical_prompt(&TranscriptEntry::user(&source), &theme),
                 "❯ ",
             ),
-            (session_canonical_assistant(&source, &theme), "● "),
+            (session_canonical_assistant(&source, &theme), "· "),
         ] {
             assert_eq!(
                 rows.len(),
@@ -659,7 +668,7 @@ mod tests {
         let marked = format!("**{source}**");
         let rows = session_canonical_assistant(&marked, &theme);
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].to_string(), format!("● {source}"));
+        assert_eq!(rows[0].to_string(), format!("· {source}"));
         assert!(rows[0].spans.iter().any(|span| {
             span.content.contains("👩‍💻") && span.style.add_modifier.contains(Modifier::BOLD)
         }));
@@ -670,7 +679,10 @@ mod tests {
         let theme = Theme::from_name("dark");
         let source = "| 名称 | 内容 |\n| --- | --- |\n| 中文 | 👩‍💻 e\u{301} |";
         let rows = session_canonical_assistant(source, &theme);
-        assert_eq!(rows, assistant_rows(source, 120, &theme));
+        let expected = assistant_rows(source, 120, &theme);
+        assert_eq!(rows[0].spans[0].content, "· ");
+        assert_eq!(rows[0].spans[1..], expected[0].spans[1..]);
+        assert_eq!(rows[1..], expected[1..]);
         assert!(rows.iter().all(|row| row.width() < 80));
         assert!(
             rows.iter()
@@ -1054,7 +1066,7 @@ mod tests {
             let assistant = &rows[4].line.spans;
             assert_eq!(user[0].style.fg, state.theme.color("suggestion"));
             assert_eq!(user[1].style.fg, state.theme.color("text"));
-            assert_eq!(user[1].style.bg, state.theme.color("userMessageBackground"));
+            assert_eq!(user[1].style.bg, None);
             assert!(!user[1].style.add_modifier.contains(Modifier::BOLD));
             assert!(assistant[1].style.add_modifier.contains(Modifier::BOLD));
             assert_eq!(assistant[1].style.bg, None);
@@ -1278,11 +1290,11 @@ mod tests {
                     "width {width}, level {level}"
                 );
                 assert!(!out.contains("\x1b[2J"));
-                match level {
-                    0 => assert_eq!(out, expected),
-                    1 => assert!(out.contains("\x1b[")),
-                    2 => assert!(out.contains(";48;5;")),
-                    _ => assert!(out.contains(";48;2;")),
+                assert!(!out.contains(";48;"), "prompts keep the terminal surface");
+                if level == 0 {
+                    assert_eq!(out, expected);
+                } else {
+                    assert!(out.contains("\x1b["));
                 }
             }
         }
@@ -1290,13 +1302,12 @@ mod tests {
     }
 
     #[test]
-    fn wrapped_user_cells_take_the_active_theme_background() {
+    fn wrapped_user_cells_keep_the_terminal_surface_and_the_role_accent() {
         let mut state = state();
         state.push_transcript(TranscriptEntry::user("abcdefghij\n  z"));
         state.push_transcript(TranscriptEntry::assistant("ok"));
         for name in ["dark", "light", "dark-ansi"] {
             state.theme = Theme::from_name(name);
-            let background = state.theme.color("userMessageBackground").unwrap();
             let frame = ui::render(&state, 8, std::time::Instant::now());
             assert_eq!(
                 &ui::plain_rows(&frame.buffer)[1..5],
@@ -1312,8 +1323,16 @@ mod tests {
                 (4, 3),
                 (7, 3),
             ] {
-                assert_eq!(frame.buffer[(x, y)].bg, background, "{name}: ({x}, {y})");
+                assert_eq!(
+                    frame.buffer[(x, y)].bg,
+                    ratatui::style::Color::Reset,
+                    "{name}: ({x}, {y})"
+                );
             }
+            assert_eq!(
+                frame.buffer[(0, 1)].fg,
+                state.theme.color("suggestion").unwrap()
+            );
             assert_eq!(frame.buffer[(2, 4)].bg, ratatui::style::Color::Reset);
         }
     }

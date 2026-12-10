@@ -537,7 +537,7 @@ pub(super) fn dialog_frame_with_focus(
     width: u16,
     source_focus: Option<usize>,
 ) -> Rendered {
-    dialog_frame_inner(lines, width, source_focus, false)
+    dialog_frame_inner(lines, width, source_focus, false, true, None)
 }
 
 /// Like [`dialog_frame_with_focus`] for TEXT-ENTRY dialogs: the hardware
@@ -550,7 +550,16 @@ pub(super) fn dialog_frame_with_text_caret(
     width: u16,
     source_focus: Option<usize>,
 ) -> Rendered {
-    dialog_frame_inner(lines, width, source_focus, true)
+    dialog_frame_inner(lines, width, source_focus, true, true, None)
+}
+
+pub(super) fn dialog_frame_with_text_caret_at(
+    lines: Vec<Line<'static>>,
+    width: u16,
+    source_focus: usize,
+    caret_column: usize,
+) -> Rendered {
+    dialog_frame_inner(lines, width, Some(source_focus), true, false, Some(caret_column))
 }
 
 fn dialog_frame_inner(
@@ -558,9 +567,11 @@ fn dialog_frame_inner(
     width: u16,
     source_focus: Option<usize>,
     text_caret: bool,
+    auto_focus: bool,
+    caret_column: Option<usize>,
 ) -> Rendered {
     let width = width.max(1);
-    let source_focus = source_focus.or_else(|| {
+    let source_focus = if auto_focus { source_focus.or_else(|| {
         lines.iter().position(|line| {
             line.spans
                 .iter()
@@ -570,7 +581,7 @@ fn dialog_frame_inner(
                     matches!(text, "❯" | ">") || text.starts_with("❯ ") || text.starts_with("> ")
                 })
         })
-    });
+    }) } else { source_focus };
     let mut focus = None;
     let mut caret = None;
     let mut rows = Vec::with_capacity(lines.len());
@@ -584,7 +595,7 @@ fn dialog_frame_inner(
             && let Some(last) = rows.last()
         {
             caret = Some((
-                u16::try_from(last.width()).unwrap_or(u16::MAX),
+                u16::try_from(caret_column.unwrap_or_else(|| last.width())).unwrap_or(u16::MAX),
                 u16::try_from(rows.len() - 1).unwrap_or(u16::MAX),
             ));
         }
@@ -715,9 +726,22 @@ fn prompt_layout(state: &InteractiveState, width: u16, now: Instant) -> PromptLa
         };
         status_rows(state, width, status_budget, &input)
     };
+    if state.status.is_none()
+        && state.permission_mode == crate::permissions::PermissionMode::BypassPermissions
+        && footer.first().is_some_and(|status| {
+            status.to_string().trim_start().starts_with("⏵⏵")
+                && bypass_needs_separate_row(status, &metrics, width)
+        })
+    {
+        footer.remove(0);
+    }
     if metrics.len() == 1
         && let Some(status) = footer.first_mut()
-        && let Some(joined) = join_footer_status(status.clone(), &metrics[0], width)
+        && let Some(joined) = if state.status.is_none() {
+            join_compact_footer_status(status.clone(), &metrics[0], width)
+        } else {
+            join_footer_status(status.clone(), &metrics[0], width)
+        }
     {
         *status = joined;
         metrics.clear();
@@ -755,14 +779,14 @@ fn prompt_layout(state: &InteractiveState, width: u16, now: Instant) -> PromptLa
         Vec::new()
     };
     spare = spare.saturating_sub(header.len());
-    let borders = state.chrome && design::show_editor_frame(width) && spare >= 2;
-    spare -= usize::from(borders) * 2;
+    let top_rule = state.chrome && design::show_editor_frame(width) && spare > 0;
+    spare -= usize::from(top_rule);
     let sections = design::PromptSections {
         preview: preview.len(),
         progress: progress_rows,
         panel: panel_rows,
         header: header.len(),
-        editor: input_rows + usize::from(borders) * 2,
+        editor: input_rows + usize::from(top_rule),
         footer: footer.len() + metrics.len(),
     }
     .compact_to(limit);
@@ -779,7 +803,7 @@ fn prompt_layout(state: &InteractiveState, width: u16, now: Instant) -> PromptLa
     lines.extend(preview);
     lines.extend(progress.into_iter().take(sections.progress));
     lines.extend(panel.into_iter().take(sections.panel));
-    if borders {
+    if top_rule {
         lines.push(chrome_rule(state, width));
     }
     let caret_y_offset = lines.len();
@@ -881,9 +905,6 @@ fn prompt_layout(state: &InteractiveState, width: u16, now: Instant) -> PromptLa
             prompt_spans.push(Span::styled(format!("  {hint}"), dim_style(state)));
         }
         lines.push(Line::from(prompt_spans));
-    }
-    if borders {
-        lines.push(chrome_rule(state, width));
     }
     if spare > 0
         && !state.help_open
@@ -1049,6 +1070,29 @@ pub(super) fn join_footer_status(
     left.spans
         .push(Span::styled(identity.to_owned(), right.style));
     Some(left)
+}
+
+/// Share one row when the complete controls and model metadata fit. Otherwise
+/// the caller keeps the metadata on its own row so a long deployment id is not
+/// shortened just to save a footer row.
+pub(super) fn join_compact_footer_status(
+    left: Line<'static>,
+    right: &Line<'static>,
+    width: u16,
+) -> Option<Line<'static>> {
+    join_footer_status(left, right, width)
+}
+
+/// Hide the optional bypass badge when it would need a row of its own beside
+/// the request metadata. The permission mode itself stays unchanged.
+pub(super) fn bypass_needs_separate_row(
+    controls: &Line<'static>,
+    metrics: &[Line<'static>],
+    width: u16,
+) -> bool {
+    !metrics.is_empty()
+        && (metrics.len() != 1
+            || join_compact_footer_status(controls.clone(), &metrics[0], width).is_none())
 }
 
 /// The status area is one fixed row: leading label, hint, and the optional
@@ -2951,6 +2995,80 @@ fn chrome_header(state: &InteractiveState, width: u16, budget: usize) -> Vec<Lin
     } else {
         budget
     };
+    if super::session_viewport::diagnostics().owned {
+        // Keep the brand and deployment on separate rows. They must retain
+        // their own contrast when the welcome frame becomes session history.
+        let room = width.saturating_sub(4).min(104).max(1);
+        let dim = state.theme.style("inactive").unwrap_or_default();
+        let primary = state.theme.style("text").unwrap_or_default();
+        let model = if credential_missing {
+            "Not selected".to_owned()
+        } else {
+            super::request_footer::footer_model_label(state.identity.concrete_model())
+        };
+        let title = super::main_header::title(env!("CARGO_PKG_VERSION"));
+        let brand = state
+            .theme
+            .style("claude")
+            .unwrap_or_default()
+            .add_modifier(Modifier::BOLD);
+        if budget == 1 {
+            let title = "CodeNess · ";
+            let model_room = usize::from(room).saturating_sub(Span::raw(title).width());
+            return vec![if model_room > 0 {
+                Line::from(vec![
+                    Span::styled(title, brand),
+                    Span::styled(
+                        super::main_header::elide_middle(&model, model_room),
+                        primary,
+                    ),
+                ])
+            } else {
+                Line::styled(truncate_to_width("CodeNess", usize::from(room)), brand)
+            }];
+        }
+        let labelled = room >= 32;
+        let label = if labelled { "Model   " } else { "" };
+        let model_budget = budget - 1 - usize::from(budget >= 3);
+        let model_room = usize::from(room) * model_budget - label.len();
+        let model = super::main_header::elide_middle(&model, model_room);
+        let mut rows = vec![Line::styled(
+            truncate_to_width(&title, usize::from(room)),
+            brand,
+        )];
+        rows.extend(wrap_dialog_lines(
+            Line::from(vec![
+                Span::styled(label, dim),
+                Span::styled(model, primary.add_modifier(Modifier::BOLD)),
+            ]),
+            room,
+        ));
+        if rows.len() < budget {
+            let label = if labelled { "Project " } else { "" };
+            let cwd = super::clean_multiline_text(&state.project).replace(['\n', '\t'], " ");
+            rows.push(Line::from(vec![
+                Span::styled(label, dim),
+                Span::styled(
+                    super::main_header::truncate_path(&cwd, usize::from(room) - label.len()),
+                    primary,
+                ),
+            ]));
+        }
+        if rows.len() < budget
+            && !editing_overlay
+            && !credential_missing
+            && let Some(tip) = state.welcome_tips.iter().find(|tip| {
+                !tip.trim_start().starts_with('/')
+                    || !crate::commands::slash_disable_slash_commands()
+            })
+        {
+            rows.push(Line::styled(
+                truncate_to_width(tip, usize::from(room)),
+                dim,
+            ));
+        }
+        return rows;
+    }
     let data = super::logo_full::FullLogoData {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         cwd: state.project.clone(),
@@ -3000,9 +3118,8 @@ fn chrome_header(state: &InteractiveState, width: u16, budget: usize) -> Vec<Lin
     super::logo_full::rows(&data, width, budget, &state.theme)
 }
 
-/// Flatten just the startup header so the submit path can re-commit it
-/// after `renderer.clear()` has erased the frame above the handler output.
-pub fn header_plain_rows(state: &InteractiveState, now: Instant) -> Vec<String> {
+/// Retain the startup header's styles when committing it after the first submit.
+pub(super) fn header_rows(state: &InteractiveState, now: Instant) -> Vec<Line<'static>> {
     let width = state.size.0.max(1);
     let layout = prompt_layout(state, width, now);
     layout
@@ -3010,6 +3127,13 @@ pub fn header_plain_rows(state: &InteractiveState, now: Instant) -> Vec<String> 
         .into_iter()
         .skip(layout.header.start)
         .take(layout.header.len())
+        .collect()
+}
+
+#[cfg(test)]
+pub fn header_plain_rows(state: &InteractiveState, now: Instant) -> Vec<String> {
+    header_rows(state, now)
+        .into_iter()
         .map(|line| {
             line.spans
                 .iter()
@@ -3018,15 +3142,27 @@ pub fn header_plain_rows(state: &InteractiveState, now: Instant) -> Vec<String> 
                 .trim_end()
                 .to_owned()
         })
-        .map(|row| truncate_to_width(&row, usize::from(width)))
+        .map(|row| truncate_to_width(&row, usize::from(state.size.0.max(1))))
         .collect()
 }
 
-/// A full-width rule row for the prompt box border.
+/// A quiet upper separator for the composer.
 fn chrome_rule(state: &InteractiveState, width: u16) -> Line<'static> {
+    composer_separator(width, &state.theme)
+}
+
+pub(in crate::tty) fn composer_separator(width: u16, theme: &super::theme::Theme) -> Line<'static> {
+    let inset = usize::from(width >= 40) * 2;
     Line::from(Span::styled(
-        "\u{2500}".repeat(usize::from(width)),
-        state.theme.style("promptBorder").unwrap_or_default(),
+        format!(
+            "{}{}",
+            " ".repeat(inset),
+            "─".repeat(usize::from(width).saturating_sub(inset * 2))
+        ),
+        theme
+            .style("promptBorder")
+            .unwrap_or_default()
+            .add_modifier(Modifier::DIM),
     ))
 }
 
@@ -3406,11 +3542,33 @@ fn status_line_with_hint(
 /// map to the ansi theme's magenta / cyan / red
 /// (`src/utils/theme.ts:198-206`).
 pub(super) fn permission_mode_segment(state: &InteractiveState) -> Option<Line<'static>> {
-    mode_segment(
+    let line = mode_segment(
         state.permission_mode,
         &shortcut(state, "chat:cycleMode", "Chat", "shift+tab"),
         &state.theme,
-    )
+    )?;
+    Some(if super::session_viewport::diagnostics().owned {
+        compact_permission_segment(line)
+    } else {
+        line
+    })
+}
+
+/// The session footer needs the current mode; the help menu owns its shortcut.
+pub(super) fn compact_permission_segment(line: Line<'static>) -> Line<'static> {
+    let text = line.to_string();
+    let label = text.split(" on (").next().unwrap_or(&text);
+    let label = match label {
+        "⏵⏵ bypass permissions" => "⏵⏵ bypass",
+        "⏵⏵ accept edits" => "⏵⏵ edits",
+        "⏸ plan mode" => "⏸ plan",
+        other => other,
+    };
+    let style = line
+        .spans
+        .first()
+        .map_or(line.style, |span| line.style.patch(span.style));
+    Line::styled(label.to_owned(), style)
 }
 
 pub(super) fn mode_segment(
@@ -4197,7 +4355,7 @@ mod composer_frame_tests {
     }
 
     #[test]
-    fn the_compact_model_effort_and_context_are_visible_below_the_editor() {
+    fn the_model_effort_and_a_roomy_context_are_visible_below_the_editor() {
         use crate::api::EffortReport;
         let mut state = editor();
         state.identity.model = "opus".into();
@@ -4207,13 +4365,23 @@ mod composer_frame_tests {
             let (frame, rows) = draw(&state);
             let below = &rows[usize::from(frame.caret.unwrap().1) + 1..];
             assert!(
-                below.iter().any(|row| row.contains("opus high")),
+                below.iter().any(|row| row.ends_with("high")),
                 "{width}: {rows:?}"
             );
-            assert!(
-                below.iter().any(|row| row.contains('%')),
-                "{width}: {rows:?}"
-            );
+            if width >= 40 {
+                assert!(below.iter().any(|row| row.contains("opus high")), "{rows:?}");
+            }
+            if design::is_compact_width(width) {
+                assert!(
+                    !below.iter().any(|row| row.contains('%')),
+                    "a compact width hides the context reading: {width}: {rows:?}"
+                );
+            } else {
+                assert!(
+                    below.iter().any(|row| row.contains('%')),
+                    "{width}: {rows:?}"
+                );
+            }
             assert!(!rows.iter().any(|row| row.contains("ctrl+o history")));
         }
     }
@@ -4254,7 +4422,7 @@ mod composer_frame_tests {
     }
 
     #[test]
-    fn permission_and_request_metadata_share_a_row_and_wrap_as_a_group() {
+    fn permission_and_request_metadata_stay_on_one_row_as_space_shrinks() {
         use crate::{api::EffortReport, permissions::PermissionMode};
         let mut state = editor();
         state.permission_mode = PermissionMode::BypassPermissions;
@@ -4267,33 +4435,92 @@ mod composer_frame_tests {
             let (frame, rows) = draw(&state);
             let caret = frame.caret.unwrap();
             assert!(rows[usize::from(caret.1)].contains("可编辑😀"));
+            let compact = design::is_compact_width(width);
             let at = rows
                 .iter()
-                .position(|row| row.contains("—% 1M") && row.ends_with("部署[1m] max"))
+                .position(|row| {
+                    if compact {
+                        row.ends_with("max") && !row.contains('%')
+                    } else {
+                        row.contains("—% 1M") && row.ends_with("max")
+                    }
+                })
                 .unwrap_or_else(|| panic!("request metadata row missing at {width}: {rows:?}"));
-            let permission = rows
-                .iter()
-                .position(|row| row.contains("bypass permissions"))
-                .unwrap();
+            let permission = rows.iter().position(|row| row.contains("bypass"));
             assert!(at > usize::from(caret.1), "{width}: {rows:?}");
-            assert_eq!(rows.iter().filter(|row| row.contains("—% 1M")).count(), 1);
             assert_eq!(
-                rows.iter()
-                    .filter(|row| row.contains("部署[1m] max"))
-                    .count(),
-                1
+                rows.iter().filter(|row| row.contains("—% 1M")).count(),
+                usize::from(!compact),
+                "{width}: {rows:?}"
             );
             assert_eq!(Span::raw(&rows[at]).width(), usize::from(width));
-            if width >= 90 {
+            if let Some(permission) = permission {
                 assert_eq!(permission, at, "{width}: {rows:?}");
-                assert!(rows[at].contains("  —% 1M") && rows[at].ends_with("部署[1m] max"));
+                let cell = &frame.buffer[(design::content_inset(width) as u16, permission as u16)];
+                assert_eq!(cell.fg, state.theme.style("error").unwrap().fg.unwrap());
             } else {
-                assert_eq!(permission + 1, at, "{width}: {rows:?}");
+                assert!(width < 64, "{width}: {rows:?}");
             }
-            let cell = &frame.buffer[(design::content_inset(width) as u16, permission as u16)];
-            assert_eq!(cell.fg, state.theme.style("error").unwrap().fg.unwrap());
+            if width >= 90 {
+                assert!(rows[at].contains("  —% 1M") && rows[at].ends_with("部署[1m] max"));
+            }
             assert!(!rows.iter().any(|row| row.contains("上下文")));
         }
+    }
+
+    #[test]
+    fn the_composer_has_one_inset_upper_separator_and_an_accurate_caret() {
+        let mut state = editor();
+        state.input.set_text("可编辑😀");
+        for (width, height) in [(40, 12), (90, 16), (150, 30), (8, 4), (2, 2)] {
+            state.resize(width, height);
+            let (frame, rows) = draw(&state);
+            let (x, y) = frame.caret.expect("the input keeps a visible caret");
+            assert!(x < width && usize::from(y) < rows.len(), "{rows:?}");
+            let rules: Vec<_> = rows.iter().enumerate().filter(|(_, row)| {
+                let trimmed = row.trim();
+                !trimmed.is_empty() && trimmed.chars().all(|c| c == '─')
+            }).collect();
+            assert!(rules.len() <= 1, "{width}x{height}: {rows:?}");
+            if width >= 40 {
+                let (rule, text) = rules.first().expect("a roomy composer keeps its upper separator");
+                assert!(*rule < usize::from(y), "{rows:?}");
+                assert!(text.starts_with("  ─"));
+                assert_eq!(Span::raw(text).width(), usize::from(width) - 2);
+            }
+        }
+    }
+
+    #[test]
+    fn compact_footer_keeps_the_complete_model_or_uses_a_separate_row() {
+        let theme = Theme::from_name("dark");
+        let full = mode_segment(crate::permissions::PermissionMode::BypassPermissions, "shift+tab", &theme).unwrap();
+        let mode = compact_permission_segment(full);
+        assert_eq!(mode.to_string(), "⏵⏵ bypass");
+        assert!(!mode.to_string().contains("shift+tab"));
+        let model = "raccoon/sn-deepseek-v4-1-flash-1017";
+        let metadata = Line::raw(format!("—% 1M  {model} max"));
+        let minimum = mode.width() + 2 + Span::raw("—% 1M").width() + 2
+            + Span::raw(format!("{model} max")).width();
+        for width in 14..140 {
+            let joined = join_compact_footer_status(mode.clone(), &metadata, width);
+            if usize::from(width) < minimum {
+                assert!(joined.is_none(), "metadata needs its own row at {width}");
+            } else {
+                let joined = joined.unwrap();
+                assert!(joined.width() <= usize::from(width));
+                assert!(joined.to_string().contains("—% 1M"));
+                assert!(joined.to_string().contains(model));
+                assert!(joined.to_string().ends_with("max"));
+            }
+        }
+        let budget = Line::raw(format!("—% 1M  {model} 32k tokens"));
+        assert!(join_compact_footer_status(mode.clone(), &budget, 24).is_none());
+        let joined = join_compact_footer_status(mode, &budget, 100).unwrap();
+        assert!(joined.to_string().contains("—% 1M"));
+        assert!(joined.to_string().contains(model));
+        assert!(joined.to_string().ends_with("32k tokens"));
+        assert!(joined.width() <= 100);
     }
 
     #[test]
@@ -4368,7 +4595,9 @@ mod composer_frame_tests {
                             .iter()
                             .any(|row| row.contains("Sonnet 4.6 · Team API"))
                     );
-                    assert!(rows.iter().any(|row| row.contains('%')));
+                    // 32 columns is a Compact terminal: the context reading is
+                    // hidden there so the identity keeps its rows.
+                    assert!(!rows.iter().any(|row| row.contains('%')));
                     assert!(!rows.iter().any(|row| row.contains("Start ·")));
                 }
                 5 => assert_eq!(header, ["Sonnet 4.6 · Team API", state.project.as_str()]),

@@ -1062,7 +1062,12 @@ impl PermissionsDialogState {
             text,
             subtle.add_modifier(Modifier::ITALIC),
         )));
-        ui::dialog_frame_with_text_caret(lines, width, input_row)
+        match input_row {
+            Some(row) => ui::dialog_frame_with_text_caret(lines, width, Some(row)),
+            // Selectable lists/header rows may expose focus styling, but must
+            // not request a blinking hardware caret.
+            None => ui::dialog_frame_with_focus(lines, width, None),
+        }
     }
 
     fn render_rule_source(
