@@ -99,6 +99,14 @@ def validate_paths(row: dict[str, Any]) -> None:
             fail(f"opened_files contains a credential/session path: {raw!r}")
 
 
+def validate_scorecard_path(path: Path) -> None:
+    lowered = {part.lower() for part in path.parts}
+    if lowered & FORBIDDEN_PATH_PARTS:
+        fail(f"scorecard path contains a credential/session marker: {path}")
+    if not path.is_file():
+        fail(f"scorecard path is not a regular file: {path}")
+
+
 def score(row: dict[str, Any]) -> int:
     return sum(weight for field, weight in RUBRIC.items() if bool_field(row, field))
 
@@ -126,9 +134,12 @@ def evaluate(payload: Any) -> dict[str, Any]:
         enriched = dict(row)
         enriched["score"] = score(row)
         by_condition[condition].append(enriched)
-    missing = [name for name, values in by_condition.items() if len(values) < MIN_REPLICATES]
-    if missing:
-        fail(f"each condition needs at least {MIN_REPLICATES} replicates; missing {', '.join(missing)}")
+    invalid = [name for name, values in by_condition.items() if len(values) != MIN_REPLICATES]
+    if invalid:
+        fail(
+            f"each condition needs exactly {MIN_REPLICATES} replicates; "
+            f"invalid counts for {', '.join(invalid)}"
+        )
 
     summaries: dict[str, Any] = {}
     for condition, values in by_condition.items():
@@ -182,6 +193,7 @@ def main() -> int:
         return 0
     assert args.evaluate is not None
     source = args.evaluate.resolve()
+    validate_scorecard_path(source)
     raw = source.read_bytes()
     result = evaluate(json.loads(raw.decode("utf-8")))
     result["input_sha256"] = hashlib.sha256(raw).hexdigest()
