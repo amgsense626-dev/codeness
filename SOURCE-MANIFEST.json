@@ -372,7 +372,7 @@
     "rust/words.rs": "e806c8fbc4d6d6e62b5fc0e9ca13005e04aa1840b03ec85c6bb3021a626637ef",
     "rust/workspace_trust.rs": "788daa5bc25fd70e951fbbd74bc62899d8588662a77d27b4e99f3cbf0e539fb6",
     "rust/workspaces.rs": "2ba51ff3164b914e70f1a475a9fa25733bbbd568ac315fd0442d8b90bb1b403a",
-    "scripts/ab_prompt_experiment.py": "11cfcb700428534d502c1fca8e776734baf4a5e503f182cd303ce120463ca621",
+    "scripts/ab_prompt_experiment.py": "a60f772ec74382ef561d7abd1a43c5d9674e32a7750e15f04f730cc3a2721ef5",
     "scripts/archive-source.py": "f05ad6ff002b280551494aa4984576108712a7b8214f55941cb3e403223f56c4",
     "scripts/disk.ps1": "e8eaf651bdf127a279b9c3454a67a6a411025b91cd2319b89de2577d83e460e8",
     "scripts/export-source.py": "ed6e2c26aaddd3c2b1d4b6ae1d5e2c7098cff9a32664127f2e5ccfa2e14e0517"
