@@ -949,7 +949,7 @@ fn create_collapsed_group(
         hook_count: None,
         hook_infos: None,
         relevant_memories: None,
-        messages: group.messages.clone(),
+        messages: group.messages,
         display_message: first_msg,
     };
     // :729
@@ -1006,15 +1006,13 @@ pub fn collapse_read_search_groups(
     macro_rules! flush_group {
         () => {
             if !current_group.messages.is_empty() {
+                let completed_group =
+                    std::mem::replace(&mut current_group, GroupAccumulator::new());
                 result.push(CollapseOutput::Group(create_collapsed_group(
-                    current_group.clone(),
+                    completed_group,
                     fullscreen,
                 )));
                 result.extend(deferred_skippable.drain(..).map(CollapseOutput::Pass));
-                #[allow(unused_assignments)]
-                {
-                    current_group = GroupAccumulator::new();
-                }
             }
         };
     }
